@@ -35,7 +35,17 @@ impl Desktop {
             true,
             c.ink,
         );
-        let caption = if need_key {
+        let key_hint = if need_key && !self.secret.trim().is_empty() {
+            Some(light_qwen_cloud::access::checked(&self.secret).map(|_| ()))
+        } else {
+            None
+        };
+        let caption = if let Some(check) = &key_hint {
+            match check {
+                Ok(()) => "格式已识别，首次发送任务时才会在线验证。",
+                Err(_) => "请核对完整密钥，点击「使用密钥」查看具体原因。",
+            }
+        } else if need_key {
             "使用新加坡区 Token Plan 的专属密钥开始编程"
         } else if need_folder {
             "选择可信任的文件夹，或切换到仅对话模式"
@@ -51,7 +61,11 @@ impl Desktop {
             caption,
             14.5,
             false,
-            c.hint,
+            if matches!(key_hint, Some(Ok(()))) {
+                c.good
+            } else {
+                c.hint
+            },
         );
         let y = y + if compact { 59. } else { 73. };
         if need_key {
@@ -62,18 +76,34 @@ impl Desktop {
             symbol(&p, Glyph::Key, pos2(x + 23., row.center().y), 19., c.soft);
             let mut child = sub(
                 ui,
-                rect(x + 42., y + 10., w - 148., 31.),
+                rect(x + 42., y + 10., w - 177., 31.),
                 "first-secret-input",
             );
             let res = child.add(
                 TextEdit::singleline(&mut self.secret)
                     .id(key_id)
-                    .desired_width(w - 150.)
+                    .desired_width(w - 179.)
                     .password(true)
-                    .hint_text("sk-sp-…")
+                    .hint_text("sk-sp-… 或 sk-spd-…")
                     .font(font(16., false))
                     .frame(Frame::NONE),
             );
+            if res.changed() {
+                self.notice = None;
+            }
+            if !self.secret.is_empty()
+                && icon(
+                    ui,
+                    c,
+                    pos2(row.right() - 112., row.center().y),
+                    Glyph::X,
+                    "清空密钥输入框",
+                )
+            {
+                self.secret.zeroize();
+                self.notice = None;
+                res.request_focus();
+            }
             let go = button(
                 ui,
                 c,
@@ -202,7 +232,7 @@ impl Desktop {
         let result = self.app.key(&self.secret, self.save_secret);
         if self.done(result).is_some() {
             self.close();
-            self.alert("已设置密钥，发送第一条消息时会验证。", false);
+            self.alert("已识别 Token Plan 格式，首次发送时由服务端验证。", false);
         }
     }
 

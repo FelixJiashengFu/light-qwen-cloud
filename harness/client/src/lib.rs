@@ -4,6 +4,9 @@
 mod binding;
 #[cfg(any(target_arch = "wasm32", test))]
 mod model;
+#[cfg(any(target_arch = "wasm32", test))]
+#[path = "../../../src/plan_key.rs"]
+mod plan_key;
 #[cfg(target_arch = "wasm32")]
 mod runtime;
 #[cfg(any(target_arch = "wasm32", test))]

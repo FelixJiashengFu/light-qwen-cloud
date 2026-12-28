@@ -180,9 +180,12 @@ impl Desktop {
                 .hint_text(if has_key {
                     "输入新密钥以替换当前密钥"
                 } else {
-                    "sk-sp-…"
+                    "sk-sp-… 或 sk-spd-…"
                 }),
         );
+        if key.changed() {
+            self.error.clear();
+        }
         if key.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !self.ime {
             self.save_key();
         }
@@ -307,7 +310,7 @@ impl Desktop {
         for (s, detail) in [
             (
                 "1   连接套餐",
-                "进入新加坡 API Keys 页面，在 Token Plan 区域复制 sk-sp- 开头的个人专属密钥。应用不会读取浏览器的登录信息。",
+                "进入新加坡 API Keys 页面，在 Token Plan 区域复制完整的个人专属密钥。支持 sk-sp- 和 sk-spd-，请勿改写前缀。应用不会读取浏览器的登录信息。",
             ),
             (
                 "2   选择项目",

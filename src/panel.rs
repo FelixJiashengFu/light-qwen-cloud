@@ -335,6 +335,10 @@ mod tests {
         let id = panel.controller.chat.id;
         let s=panel.handle(&json!({"action":"key","value":"sk-sp-test-only-value","expectedSessionId":"one","expectedConversationId":id}))?;
         assert!(!s.to_string().contains("sk-sp-"));
+        let updated=panel.handle(&json!({"action":"key","value":"sk-spd-synthetic.part_one.part-two","expectedSessionId":"one","expectedConversationId":id}))?;
+        assert_eq!(updated["snapshot"]["configured"], true);
+        assert!(!updated.to_string().contains("synthetic"));
+        assert!(panel.handle(&json!({"action":"tool","name":"qwen_draft","text":"sk-spd-synthetic.part_one.part-two","sessionId":"one"})).is_err());
         let draft =
             json!({"action":"tool","name":"qwen_draft","text":"check tests","sessionId":"one"});
         panel.handle(&draft)?;

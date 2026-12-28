@@ -1,6 +1,6 @@
 [package]
 name = "light-qwen-cloud"
-version = "0.2.0"
+version = "0.2.2"
 edition = "2024"
 license = "MIT"
 description = "A native, interactive coding workspace for QwenCloud Individual Token Plan"

@@ -6,8 +6,10 @@ Light QwenCloud  ·  macOS 13 或更高版本  ·  Apple Silicon 与 Intel 通�
 https://support.apple.com/zh-cn/guide/mac-help/mh40616/mac
 
 1. 到 https://home.qwencloud.com/api-keys?region=ap-southeast-1
-   在 Token Plan 区域复制 sk-sp- 开头的个人专属密钥，只粘贴到应用的密码框。
-   默认只在本次运行中使用，也可以选择保存到系统钥匙串。
+   在 Token Plan 区域复制个人专属密钥，只粘贴到应用的密码框。
+   客户端支持 sk-sp- 和 sk-spd- 两种前缀，请保留原值。
+   可粘贴完整密钥或一条带引号、Bearer 标记的配置。显示「格式已识别」后点击「使用密钥」。
+   默认只在本次运行中使用，也可以选择保存到系统钥匙串。首次主动发送任务才会在线验证。
 2. 按 ⌘ O 选择可信项目。仅聊天时可改用「仅对话」。
 3. 点击 Auto 选择具体模型，再点「推理强度」选择档位。各模型分别保存选择。
 4. Enter 发送，Shift + Enter 换行，⌘ N 新建对话，⌘ , 打开设置。

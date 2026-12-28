@@ -267,9 +267,9 @@ impl Runtime {
                 }
                 Ok(reply) => {
                     let error = if action == "key" {
-                        "无法设置密钥，请使用 Token Plan 的 sk-sp- 专属密钥。".into()
+                        "未能应用密钥，请检查当前项目和插件版本，稍后重试。".into()
                     } else if reply.error.is_empty()
-                        || reply.error.to_ascii_lowercase().contains("sk-sp-")
+                        || crate::plan_key::contains_plan_key(&reply.error)
                     {
                         "操作未完成，请重试。".into()
                     } else {

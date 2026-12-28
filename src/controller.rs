@@ -473,6 +473,12 @@ mod tests {
             app.access = Access::empty(&app.store.root);
             app.project(tmp.path())?;
             assert!(app.send("sk-sp-example00000000").is_err());
+            assert!(
+                app.send("sk-spd-synthetic.part_one.part-two")
+                    .unwrap_err()
+                    .to_string()
+                    .contains("密钥设置")
+            );
             assert!(app.send("no key").is_err());
             app.chat
                 .messages

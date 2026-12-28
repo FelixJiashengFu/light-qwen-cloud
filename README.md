@@ -10,8 +10,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/FelixJiashengFu/light-qwen-cloud/releases/download/v0.2.0/Light-QwenCloud-v0.2.0-macOS-universal.dmg"><strong>下载 Mac 通用版</strong></a> ·
-  <a href="https://github.com/FelixJiashengFu/light-qwen-cloud/releases/download/v0.2.0/Light-QwenCloud-v0.2.0-Windows-x64.zip"><strong>下载 Windows 版</strong></a> ·
+  <a href="https://github.com/FelixJiashengFu/light-qwen-cloud/releases/download/v0.2.2/Light-QwenCloud-v0.2.2-macOS-universal.dmg"><strong>下载 Mac 通用版</strong></a> ·
+  <a href="https://github.com/FelixJiashengFu/light-qwen-cloud/releases/download/v0.2.2/Light-QwenCloud-v0.2.2-Windows-x64.zip"><strong>下载 Windows 版</strong></a> ·
   <a href="#downloads">Harness 插件</a> ·
   <a href="docs/user-guide.md">使用指南</a> ·
   <a href="docs/protocol.md">开发与验证</a>
@@ -27,20 +27,20 @@
 <a id="downloads"></a>
 ## 下载
 
-**Harness 插件 v0.2.1** 修复了桌面端显示「仅限本机的 Harness 所有者页面调用」的问题。已安装独立桌面版 v0.2.0 的用户只需更新插件。
+**v0.2.2** 桌面版和侧栏新增 `sk-spd-` 格式兼容，改进密钥粘贴与脱敏，保留 v0.2.1 的 Harness 桌面连接修复。旧包仍在[历史版本](https://github.com/FelixJiashengFu/light-qwen-cloud/releases)。
 
-| 系统 | 独立桌面版 v0.2.0 | DeepSeek Harness 0.4.x 侧栏 v0.2.1 |
+| 系统 | 独立桌面版 v0.2.2 | DeepSeek Harness 0.4.x 侧栏 v0.2.2 |
 | --- | --- | --- |
-| **macOS 13+** · Apple Silicon 和 Intel | [通用 DMG](https://github.com/FelixJiashengFu/light-qwen-cloud/releases/download/v0.2.0/Light-QwenCloud-v0.2.0-macOS-universal.dmg) | [通用 ZIP](https://github.com/FelixJiashengFu/light-qwen-cloud/releases/download/v0.2.1/dsh-light-qwen-cloud-v0.2.1-macOS-universal.zip) |
-| **Windows x64** | [桌面 ZIP](https://github.com/FelixJiashengFu/light-qwen-cloud/releases/download/v0.2.0/Light-QwenCloud-v0.2.0-Windows-x64.zip) | [插件 ZIP](https://github.com/FelixJiashengFu/light-qwen-cloud/releases/download/v0.2.1/dsh-light-qwen-cloud-v0.2.1-Windows-x64.zip) |
+| **macOS 13+** · Apple Silicon 和 Intel | [通用 DMG](https://github.com/FelixJiashengFu/light-qwen-cloud/releases/download/v0.2.2/Light-QwenCloud-v0.2.2-macOS-universal.dmg) | [通用 ZIP](https://github.com/FelixJiashengFu/light-qwen-cloud/releases/download/v0.2.2/dsh-light-qwen-cloud-v0.2.2-macOS-universal.zip) |
+| **Windows x64** | [桌面 ZIP](https://github.com/FelixJiashengFu/light-qwen-cloud/releases/download/v0.2.2/Light-QwenCloud-v0.2.2-Windows-x64.zip) | [插件 ZIP](https://github.com/FelixJiashengFu/light-qwen-cloud/releases/download/v0.2.2/dsh-light-qwen-cloud-v0.2.2-Windows-x64.zip) |
 
 **Mac** 打开 DMG，将 `Light QwenCloud.app` 拖入「应用程序」。**Windows** 完整解压，双击 `Light QwenCloud.exe`。两种桌面版都无需安装 Qwen Code、Node.js、Electron、Rust 或 Harness。
 
-请核对下载文件的 SHA-256。对应的校验值见[桌面版 v0.2.0](https://github.com/FelixJiashengFu/light-qwen-cloud/releases/download/v0.2.0/SHA256SUMS.txt) 和[插件 v0.2.1](https://github.com/FelixJiashengFu/light-qwen-cloud/releases/download/v0.2.1/SHA256SUMS.txt)。Mac 程序和助手使用 ad-hoc 签名，未经 Apple 公证。Windows 文件没有发布者签名。遇到安全提示时，请先核对来源和校验值，参阅 [Apple 说明](https://support.apple.com/zh-cn/guide/mac-help/mh40616/mac)。
+请核对[发布页](https://github.com/FelixJiashengFu/light-qwen-cloud/releases/tag/v0.2.2)中的 [SHA-256](https://github.com/FelixJiashengFu/light-qwen-cloud/releases/download/v0.2.2/SHA256SUMS.txt)。Mac 程序和助手使用 ad-hoc 签名，未经 Apple 公证。Windows 文件没有发布者签名。遇到安全提示时，请先核对来源和校验值，参阅 [Apple 说明](https://support.apple.com/zh-cn/guide/mac-help/mh40616/mac)。
 
 ## 第一次使用
 
-1. 在 [QwenCloud 新加坡区 API Keys](https://home.qwencloud.com/api-keys?region=ap-southeast-1) 的 **Token Plan** 区域复制个人专属密钥，开头为 `sk-sp-`。只把它粘贴到密码框。点 **使用密钥** 做本地格式检查，首次发送任务时才验证服务端权限。
+1. 在 [QwenCloud 新加坡区 API Keys](https://home.qwencloud.com/api-keys?region=ap-southeast-1) 的 **Token Plan** 区域复制完整的个人专属密钥。客户端兼容 `sk-sp-` 与 `sk-spd-` 两种前缀，请勿自行改写。只把它粘贴到密码框。可直接粘贴或带上引号、Bearer 前缀。点击 **使用密钥** 做本地格式检查，首次发送任务时才验证服务端权限。[粘贴问题排查](docs/user-guide.md#key-input)
 2. 选择可信项目文件夹。只想提问时可切到 **仅对话**。选择 **了解项目** 只会填入草稿，按 Enter 发送，Shift + Enter 换行。
 3. 默认使用 Auto 和 **逐项确认**。每次操作前都能核对路径、差异或命令，决定允许一次还是拒绝。想调整思考深度，先点 Auto 改选具体模型。
 

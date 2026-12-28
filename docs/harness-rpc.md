@@ -17,7 +17,7 @@
 |---|---|---|
 | state | 无 | 取当前快照。面板可见时轮询。 |
 | workspace | sessionId 字符串 | 宿主解析为 path 字符串和 sessionId 传给子进程。每次需要跟随当前项目时调用，重复传同一项目不会清空会话。 |
-| key | value 字符串 | 只在当前进程使用。空字符串清除。 |
+| key | value 字符串，规范化后至多 4096 字节 | 只在当前进程使用。空字符串清除。前端与原生助手使用相同的本地校验。 |
 | configure | model 字符串或 mode 字符串或 thinking 字符串或 share 布尔值，都是可选字段。不能用 configure 开启 YOLO | 配置个人套餐。share 表示允许绑定会话的主聊天读取当前对话正文，默认关闭。 |
 | new | 无 | 当前项目新建会话。 |
 | resume | conversationId 字符串 | 选择当前项目的本机记录。 |

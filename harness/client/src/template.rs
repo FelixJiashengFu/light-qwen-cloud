@@ -178,7 +178,7 @@ pub fn panel() -> String {
          <p>新加坡 · ap-southeast-1</p>
          <div data-ui="source" class="lqc-code"></div>
          <label><span>专属 API Key</span>
-           <input type="password" aria-label="Token Plan 专属密钥" data-ui="secret" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="sk-sp-…" maxlength="280"/>
+           <input type="password" aria-label="Token Plan 专属密钥" data-ui="secret" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="sk-sp-… 或 sk-spd-…"/>
          </label>
          <p>仅本次运行有效。请勿在主聊天发送密钥。</p>
          <div class="lqc-row lqc-actions"><button type="button" data-act="forget">清除密钥</button><button type="button" data-act="save" class="lqc-primary">本次使用</button></div>

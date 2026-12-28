@@ -142,7 +142,7 @@ impl View {
         }
         let text = self.text("prompt");
         let mut drafts = app.drafts.borrow_mut();
-        if text.is_empty() || text.contains("sk-sp-") {
+        if text.is_empty() || crate::plan_key::contains_plan_key(&text) {
             drafts.remove(&key);
         } else if drafts.len() < 64 || drafts.contains_key(&key) {
             drafts.insert(key, text);
@@ -787,13 +787,16 @@ impl View {
                 let Some(secret) = self.input("secret") else {
                     return;
                 };
-                let value = secret.value();
-                if !value.trim().starts_with("sk-sp-") || value.trim().len() < 14 {
-                    app.fail("请输入 sk-sp- 开头的 Token Plan 专属密钥。");
-                    return;
-                }
+                let raw = zeroize::Zeroizing::new(secret.value());
+                let value = match crate::plan_key::parse(&raw) {
+                    Ok(value) => value,
+                    Err(reason) => {
+                        app.fail(reason);
+                        return;
+                    }
+                };
                 secret.set_value("");
-                app.act(self, json!({"action":"key","value":value.trim()}))
+                app.act(self, json!({"action":"key","value":value.as_str()}))
             }
             "forget" => app.act(self, json!({"action":"key","value":""})),
             "send" => {
@@ -809,7 +812,7 @@ impl View {
                     app.fail("任务超过 60,000 字节，请分段提交。");
                     return;
                 }
-                if draft.contains("sk-sp-") {
+                if crate::plan_key::contains_plan_key(&draft) {
                     app.fail("请勿发送套餐密钥，请将它填入连接设置。");
                     return;
                 }
@@ -839,7 +842,7 @@ impl View {
                 if allow && a.question && answer.trim().is_empty() {
                     return;
                 }
-                if answer.contains("sk-sp-") {
+                if crate::plan_key::contains_plan_key(&answer) {
                     app.fail("请勿在回答中发送套餐密钥。");
                     return;
                 }

@@ -129,6 +129,29 @@ fn onboarding_and_selecting_models_do_not_spend() {
 }
 
 #[test]
+fn onboarding_cleans_single_key_and_reports_mask_without_leaking_it() {
+    let mut screen = Screen::new(1160., 788.);
+    screen.app.secret = "sk-sp-SYNTHETIC***hidden".to_owned();
+    screen.click("使用密钥");
+    let error = &screen.app.notice.as_ref().unwrap().0;
+    assert!(error.contains("掩码") && !error.contains("SYNTHETIC"));
+    assert!(!screen.app.app.access.configured());
+    screen.app.secret = "\u{feff}Bearer \"sk-spd-SYNTHETIC.part+aa/b_~==\"".to_owned();
+    screen.frames();
+    assert!(screen.labels.iter().any(|(s, _)| s.contains("格式已识别")));
+    assert!(!screen.app.app.access.configured());
+    screen.click("使用密钥");
+    assert!(screen.app.secret.is_empty());
+    assert!(screen.app.app.access.configured());
+    assert!(
+        screen.app.app.access.credential().unwrap().as_str() == "sk-spd-SYNTHETIC.part+aa/b_~=="
+    );
+    assert_eq!(screen.app.app.chat.usage.requests, 0);
+    assert!(!screen.app.app.chat.markdown().contains("SYNTHETIC"));
+    assert!(!screen.labels.iter().any(|(s, _)| s.contains("SYNTHETIC")));
+}
+
+#[test]
 fn compact_window_history_is_scoped_to_project() {
     let mut screen = Screen::new(760., 560.);
     let path = screen.temp.path().join("中文项目");

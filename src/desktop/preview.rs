@@ -22,6 +22,9 @@ pub(super) fn configure(app: &mut Desktop, ctx: &Context) {
         app.app.prefs.dark = true;
         theme(ctx, Palette::new(true));
     }
+    if name.starts_with("welcome-recognized") {
+        app.secret = "Bearer sk-spd-local-preview+example/abc==".to_owned();
+    }
     if !name.starts_with("welcome") {
         app.app.key("sk-sp-local-preview-only", false).unwrap();
         app.app.chat.project = Some(std::path::PathBuf::from(if cfg!(windows) {

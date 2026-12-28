@@ -1,4 +1,4 @@
-Light QwenCloud 0.2.0  |  Third-party notices
+Light QwenCloud 0.2.2  |  Third-party notices
 
 macOS Universal and Windows x64 desktop + Harness plugin. Includes transitive packages in the
 normal dependency trees, including some shared/build-time components that

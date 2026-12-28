@@ -2,6 +2,10 @@
 
 适用于新加坡区域的 [QwenCloud Individual Token Plan](https://docs.qwencloud.com/token-plan/personal/token-plan-personal-overview)。仅供订阅者本人在编程工具中交互使用。此社区插件独立于桌面应用，可单独安装。
 
+## 0.2.2 更新
+
+修复部分专属密钥粘贴后被本地误判的问题。客户端兼容 `sk-sp-` 与 `sk-spd-` 两种前缀，不改写密钥。服务端决定密钥是否有效。可以直接粘贴密钥，或粘贴一条带引号、Bearer 标记或常见环境变量名称的配置。不会把完整密钥回显到错误提示里。提示有掩码时，请使用创建密钥时保留的完整副本。请勿把密钥粘贴到聊天框。格式通过后，首次主动发送任务才会验证服务端权限。
+
 ## 0.2.1 更新
 
 修复 Harness 桌面窗口显示「仅限本机的 Harness 所有者页面调用」的问题。插件和桌面应用独立更新，已有 Light QwenCloud 0.2.0 桌面应用可继续使用。替换插件前请先退出 Harness，保留原来安装目录的路径，完整替换插件文件再启动。无需删除历史和配置。
@@ -11,7 +15,7 @@
 1. 从 [Releases](https://github.com/FelixJiashengFu/light-qwen-cloud/releases) 下载名称以 `dsh-light-qwen-cloud` 开头的 ZIP。Mac 选 `macOS-universal`（macOS 13+，Apple Silicon 和 Intel 通用），Windows 选 `Windows-x64`。完整解压到固定位置，保留目录里的 `lib` 文件夹和所有文件。
 2. 在本机 DeepSeek Harness 0.4.x 的「插件 → 添加插件」选择包含 `package.json` 和 `cordis.patch.yml` 的 `dsh-light-qwen-cloud` 目录，确认启用。如果 Harness 提示重启，请重新打开。
 3. 选择可信项目，点输入框旁的 Qwen 按钮，核对侧栏显示的项目目录。
-4. 在 [API Keys](https://home.qwencloud.com/api-keys?region=ap-southeast-1) 的 Token Plan 栏取得 `sk-sp-` 开头的个人专属密钥。在侧栏的密钥输入框填写。勿把密钥发到聊天里。也可以在启动 Harness 前通过环境变量 `QWENCLOUD_TOKEN_PLAN_API_KEY` 提供。
+4. 在 [API Keys](https://home.qwencloud.com/api-keys?region=ap-southeast-1) 的 Token Plan 栏取得个人专属密钥。在侧栏的密钥输入框填写。勿把密钥发到聊天里。也可以在启动 Harness 前通过环境变量 `QWENCLOUD_TOKEN_PLAN_API_KEY` 提供。
 5. 选择模型和操作模式。先试试「只读分析」，输入「帮我了解项目结构」，核对每个待确认操作。运行命令使用当前用户权限，可访问项目外的文件和网络。
 
 使用 Web 版命令行时，也可以在解压后的 `dsh-light-qwen-cloud` 目录中运行以下 PowerShell 命令。完成后重新打开 Web 版。

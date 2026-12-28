@@ -2,13 +2,13 @@
 
 ## 先选入口
 
-根据需要下载[独立应用 v0.2.0](https://github.com/FelixJiashengFu/light-qwen-cloud/releases/tag/v0.2.0) 或 [Harness 插件 v0.2.1](https://github.com/FelixJiashengFu/light-qwen-cloud/releases/tag/v0.2.1)，核对所在发布页的 `SHA256SUMS.txt`。
+从 [v0.2.2 发布页](https://github.com/FelixJiashengFu/light-qwen-cloud/releases/tag/v0.2.2) 下载独立应用或 Harness 插件，核对同一发布页的 `SHA256SUMS.txt`。
 
-- **Mac** 使用 `Light-QwenCloud-v0.2.0-macOS-universal.dmg`，适用于 macOS 13 及以上系统。Apple Silicon 和 Intel 使用同一个包。打开镜像，把 `Light QwenCloud.app` 拖到「应用程序」，从那里启动。
-- **Windows x64** 完整解压 `Light-QwenCloud-v0.2.0-Windows-x64.zip`，双击 `Light QwenCloud.exe`。
-- **DeepSeek Harness** 使用文件名以 `dsh-light-qwen-cloud-v0.2.1` 开头、与系统匹配的插件 ZIP。[安装侧栏插件](../harness/package/README.md) 后可单独使用。
+- **Mac** 使用 `Light-QwenCloud-v0.2.2-macOS-universal.dmg`，适用于 macOS 13 及以上系统。Apple Silicon 和 Intel 使用同一个包。打开镜像，把 `Light QwenCloud.app` 拖到「应用程序」，从那里启动。
+- **Windows x64** 完整解压 `Light-QwenCloud-v0.2.2-Windows-x64.zip`，双击 `Light QwenCloud.exe`。
+- **DeepSeek Harness** 使用文件名以 `dsh-light-qwen-cloud-v0.2.2` 开头、与系统匹配的插件 ZIP。[安装侧栏插件](../harness/package/README.md) 后可单独使用。
 
-Mac 可在下载目录执行 `shasum -a 256 Light-QwenCloud-v0.2.0-macOS-universal.dmg`，Windows 可在 PowerShell 执行 `Get-FileHash .\Light-QwenCloud-v0.2.0-Windows-x64.zip`。Mac 版只有本地 ad-hoc 签名，未经 Apple 公证。系统提示无法验证开发者时，请先检查下载来源与校验值，阅读 [Apple 关于未知开发者的说明](https://support.apple.com/zh-cn/guide/mac-help/mh40616/mac)。不确定来源时请勿运行。
+Mac 可在下载目录执行 `shasum -a 256 Light-QwenCloud-v0.2.2-macOS-universal.dmg`，Windows 可在 PowerShell 执行 `Get-FileHash .\Light-QwenCloud-v0.2.2-Windows-x64.zip`。Mac 版只有本地 ad-hoc 签名，未经 Apple 公证。系统提示无法验证开发者时，请先检查下载来源与校验值，阅读 [Apple 关于未知开发者的说明](https://support.apple.com/zh-cn/guide/mac-help/mh40616/mac)。不确定来源时请勿运行。
 
 ## 使用个人 Pro 套餐
 
@@ -19,6 +19,21 @@ Mac 可在下载目录执行 `shasum -a 256 Light-QwenCloud-v0.2.0-macOS-univers
 | macOS | Windows |
 | --- | --- |
 | ![Mac 首次使用](images/mac-welcome.png) | ![Windows 首次使用](images/welcome.png) |
+
+<a id="key-input"></a>
+### 粘贴密钥时遇到提示
+
+客户端兼容 `sk-sp-` 和 `sk-spd-` 两种前缀，不要删掉或手动补入任何字符。官方文档列出 `sk-sp-`，`sk-spd-` 是本客户端新增的输入兼容。是否可用由套餐服务端验证。若密钥曾发到聊天或公开位置，请按[官方泄露处理说明](https://docs.qwencloud.com/developer-guides/administration/api-keys)重置该密钥，使用新值更新已配置的客户端。重置后旧值会立即失效。
+
+v0.2.2 起，桌面和侧栏都支持纯密钥、引号包裹、Bearer、Authorization 请求头，以及单条常见的 API Key 环境变量赋值。客户端会清除复制时夹带的零宽字符，保留密钥大小写和受支持的符号。只粘贴一个值，不要粘贴整份配置。
+
+| 提示 | 处理方法 |
+| --- | --- |
+| 格式已识别 | 点击「使用密钥」。这只说明本地格式通过，首次发送任务后才知道权限是否有效 |
+| 有掩码或省略号 | 控制台隐藏过的文本不能用于请求。请使用创建时保存的完整副本 |
+| 含多条内容、内部空白或异常字符 | 清空输入框后，重新粘贴完整的一条，避免复制说明文字或多行配置 |
+| 未识别前缀或工作区密钥 | 请按[官方密钥类型](https://docs.qwencloud.com/api-reference/preparation/api-key)确认复制的是新加坡 Token Plan 栏的专属密钥。不要手工补前缀 |
+| HTTP 401/403 | 已到达服务端，请分别核对密钥是否有效、所选模型是否有权限 |
 
 <a id="effort"></a>
 ## 按模型调节推理强度
@@ -103,7 +118,7 @@ Mac 可在下载目录执行 `shasum -a 256 Light-QwenCloud-v0.2.0-macOS-univers
 | 429 提示额度耗尽 | 请到官方用量页核对额度和重置时间 |
 | 429 提示请求频繁 | 减少并发，稍后再试 |
 | 网络中断 | 核对已经完成的操作，按需继续。客户端不会自动重发 |
-| Harness 桌面端提示仅限本机所有者 | 退出 Harness，更新到 v0.2.1 的完整插件目录，再重新启动。仍需使用本人已登录的本机窗口。无需修改全局网络或安全设置 |
+| Harness 桌面端提示仅限本机所有者 | 退出 Harness，更新到 v0.2.2 的完整插件目录，再重新启动。仍需使用本人已登录的本机窗口。无需修改全局网络或安全设置 |
 | 另一窗口已切换会话 | 回到目标 Harness 主聊天，重新跟随项目并核对路径 |
 | 未检测到 CLI 会话 | 确认选择的是原始项目目录，日志未移动或删除，且包含可见问答 |
 | 系统阻止运行 | 核对发布页、文件哈希与本机应用控制要求。Mac 版未经公证，Windows 版没有发布者签名 |

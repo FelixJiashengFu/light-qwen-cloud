@@ -1,10 +1,11 @@
-Light QwenCloud  v0.2.0  ·  Windows x64
+Light QwenCloud  v0.2.2  ·  Windows x64
 
 完整解压后运行 Light QwenCloud.exe，无需安装其他软件。
 
 1. 进入 https://home.qwencloud.com/api-keys?region=ap-southeast-1
-   从 Token Plan 区域复制个人专属密钥（sk-sp- 开头）。
-2. 只把密钥粘贴到应用的密码框。按需勾选「在本机加密保存」。
+   从 Token Plan 区域复制个人专属密钥（本客户端支持 sk-sp- 和 sk-spd-，请保留原前缀）。
+2. 只把密钥粘贴到应用的密码框，也支持一条带引号、Bearer 标记的配置。
+   显示「格式已识别」后点击「使用密钥」。按需勾选「在本机加密保存」。
 3. 选择可信任的文件夹，或者使用「仅对话」。点快捷任务只会填入草稿。
 4. 点击 Auto 选择具体模型，再点「推理强度」选择档位，各模型分别记忆。
 5. 按 Enter 发送，Shift + Enter 换行。默认逐项确认读写操作。

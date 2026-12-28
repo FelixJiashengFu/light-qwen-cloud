@@ -1,6 +1,6 @@
 //! Exercise the production request encoder, HTTP stream parser, approval
 //! channel and project operations together. Cloud::url admits only loopback
-//! addresses and this specific non-secret fixture key in test builds.
+//! addresses and these fixed non-secret fixtures in test builds.
 use crate::{
     access::checked,
     agent::turn,
@@ -21,7 +21,8 @@ use tokio::{
     time::{sleep, timeout},
 };
 
-const FIXTURE: &str = "sk-sp-loopback-only";
+pub(crate) const FIXTURE: &str = "sk-sp-loopback-only";
+pub(crate) const ALT_FIXTURE: &str = "sk-spd-test.mock+part/demo==";
 const DEADLINE: Duration = Duration::from_secs(12);
 
 async fn fixture() -> Result<(Cloud, TcpListener)> {
@@ -32,6 +33,10 @@ async fn fixture() -> Result<(Cloud, TcpListener)> {
 }
 
 async fn request(listener: &TcpListener) -> Result<(TcpStream, Value)> {
+    request_with_token(listener, FIXTURE).await
+}
+
+async fn request_with_token(listener: &TcpListener, expected: &str) -> Result<(TcpStream, Value)> {
     let (mut stream, peer) = listener.accept().await?;
     ensure!(peer.ip().is_loopback(), "nonlocal test peer");
     let mut r = BufReader::new(&mut stream);
@@ -55,7 +60,7 @@ async fn request(listener: &TcpListener) -> Result<(TcpStream, Value)> {
             continue;
         };
         if k.eq_ignore_ascii_case("authorization") {
-            authorized = v.trim() == format!("Bearer {FIXTURE}")
+            authorized = v.trim() == format!("Bearer {expected}")
         }
         if k.eq_ignore_ascii_case("content-length") {
             size = v.trim().parse::<usize>()?
@@ -68,7 +73,7 @@ async fn request(listener: &TcpListener) -> Result<(TcpStream, Value)> {
     let body: Value = serde_json::from_slice(&bytes)?;
     assert_eq!(body["stream"], true);
     assert_eq!(body["stream_options"]["include_usage"], true);
-    assert!(!body.to_string().contains(FIXTURE));
+    assert!(!body.to_string().contains(expected));
     Ok((stream, body))
 }
 
@@ -109,6 +114,30 @@ async fn sse(
     wire.extend_from_slice(b"0\r\n\r\n");
     stream.write_all(&wire).await?;
     stream.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn alternate_prefix_reaches_only_the_authorization_header_unchanged() -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let mut api = Cloud::new(checked(&format!("Bearer '{ALT_FIXTURE}'"))?)?;
+    api.loopback = Some(listener.local_addr()?);
+    let (tx, events) = mpsc::channel();
+    let payload = crate::cloud::request_body(
+        &Preferences::default(),
+        &[json!({"role":"user","content":"local transport check"})],
+        &[],
+    );
+    let server = async {
+        let (stream, _) = request_with_token(&listener, ALT_FIXTURE).await?;
+        sse(stream, vec![json!({"content":"done"})], "stop", true, true).await
+    };
+    let (reply, ()) = timeout(DEADLINE, async {
+        tokio::try_join!(api.complete(&payload, &tx), server)
+    })
+    .await??;
+    assert_eq!(reply.text, "done");
+    assert!(!format!("{:?}", events.try_iter().collect::<Vec<_>>()).contains(ALT_FIXTURE));
     Ok(())
 }
 

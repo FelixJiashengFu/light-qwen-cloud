@@ -3,7 +3,9 @@
 use crate::model::TOKEN_ENV;
 #[cfg(not(target_os = "macos"))]
 use crate::storage::atomic_write;
-use anyhow::{Context, Result, ensure};
+#[cfg(windows)]
+use anyhow::ensure;
+use anyhow::{Context, Result};
 use regex::Regex;
 #[cfg(target_os = "macos")]
 use security_framework::passwords::{
@@ -25,25 +27,26 @@ use zeroize::Zeroizing;
 
 pub type Secret = Zeroizing<String>;
 pub fn checked(value: &str) -> Result<Secret> {
-    let v = value.trim();
-    ensure!(
-        v.starts_with("sk-sp-")
-            && (14..=280).contains(&v.len())
-            && v.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)),
-        "请输入 Token Plan 专属密钥（sk-sp- 开头）。此应用不接受按量付费密钥。"
-    );
-    Ok(Zeroizing::new(v.to_owned()))
+    crate::plan_key::parse(value).map_err(anyhow::Error::msg)
 }
 
-static KEY_LIKE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\bsk-(?:sp-|ws-)?[a-z0-9._-]{8,}").unwrap());
+static KEY_LIKE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:sk-(?:spd?-|ws-)[a-z0-9._~+/=-]+|\bsk-[a-z0-9._~+/=-]{8,})").unwrap()
+});
 pub fn redact(s: &str) -> String {
+    if s.chars().any(crate::plan_key::invisible) {
+        let clean = Zeroizing::new(
+            s.chars()
+                .filter(|&ch| !crate::plan_key::invisible(ch))
+                .collect::<String>(),
+        );
+        if KEY_LIKE.is_match(&clean) {
+            return KEY_LIKE.replace_all(&clean, "[密钥已隐藏]").into_owned();
+        }
+    }
     KEY_LIKE.replace_all(s, "[密钥已隐藏]").into_owned()
 }
-pub fn has_plan_key(s: &str) -> bool {
-    s.to_ascii_lowercase().contains("sk-sp-") && KEY_LIKE.is_match(s)
-}
+pub use crate::plan_key::contains_plan_key as has_plan_key;
 
 pub struct Access {
     secret: Option<Secret>,
@@ -245,6 +248,21 @@ mod tests {
             redact("token sk-sp-example01234 done"),
             "token [密钥已隐藏] done"
         );
+    }
+    #[test]
+    fn redaction_and_chat_guard_cover_bearer_punctuation_and_hidden_chars() {
+        for value in [
+            "sk-sp-Demo/.+~_a==",
+            "sk-spd-synthetic.part_one.part-two",
+            "sk-spd-synthetic\u{200b}.part_one.part-two",
+            "sk-sp-D\u{200b}emo/.+~_a==",
+            "sk-\u{feff}sp-Demo/.+~_a==",
+        ] {
+            let text = format!("密钥{value} end");
+            assert!(has_plan_key(&text));
+            assert_eq!(redact(&text), "密钥[密钥已隐藏] end");
+        }
+        assert_eq!(redact("task-description"), "task-description");
     }
     #[test]
     fn ephemeral_does_not_write() {

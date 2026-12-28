@@ -226,7 +226,8 @@ impl Cloud {
     fn url(&self) -> String {
         #[cfg(test)]
         if let Some(addr) = self.loopback {
-            assert!(addr.ip().is_loopback() && self.key.as_str() == "sk-sp-loopback-only");
+            use crate::roundtrip_tests::{ALT_FIXTURE, FIXTURE};
+            assert!(addr.ip().is_loopback() && matches!(self.key.as_str(), FIXTURE | ALT_FIXTURE));
             return format!("http://{addr}/compatible-mode/v1/chat/completions");
         }
         format!("{BASE}/chat/completions")

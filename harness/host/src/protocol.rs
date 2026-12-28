@@ -187,7 +187,7 @@ pub fn body(raw: &[u8]) -> Check<Value> {
             "confirmed" => data == true,
             "text" => valid_string(data, BODY_LIMIT),
             "answer" => valid_string(data, 8192),
-            "value" => valid_string(data, 320),
+            "value" => valid_string(data, 4096),
             _ => valid_string(data, 512),
         };
         if !valid {
@@ -410,6 +410,16 @@ mod tests {
             assert_eq!(body(value.to_string().as_bytes()), Err(INVALID))
         }
         assert_eq!(body(&vec![0; BODY_LIMIT + 1]), Err(TOO_BIG));
+    }
+    #[test]
+    fn key_frames_match_the_shared_input_limit() {
+        let frame = |n| {
+            json!({"action":"key","value":"x".repeat(n),
+            "expectedConversationId":"demo", "expectedSessionId":"work"})
+            .to_string()
+        };
+        assert!(body(frame(4096).as_bytes()).is_ok());
+        assert_eq!(body(frame(4097).as_bytes()), Err(INVALID));
     }
     #[test]
     fn valid_panel_and_tool_actions() {

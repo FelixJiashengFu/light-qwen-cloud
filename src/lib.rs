@@ -8,6 +8,7 @@ pub mod controller;
 pub mod import;
 pub mod model;
 pub mod panel;
+mod plan_key;
 #[cfg(test)]
 mod roundtrip_tests;
 pub mod storage;
