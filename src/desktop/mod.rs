@@ -35,6 +35,7 @@ enum Overlay {
     Delete(Uuid),
     Approval,
     Mode,
+    Yolo(Uuid),
     Thinking,
     Guide,
 }

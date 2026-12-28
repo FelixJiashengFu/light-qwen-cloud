@@ -72,6 +72,19 @@ fn bounded_read(path: &Path, limit: usize) -> Result<Vec<u8>> {
     Ok(data)
 }
 
+pub(crate) fn data_path(flavor: &str) -> Result<PathBuf> {
+    #[cfg(windows)]
+    if let Some(root) = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+    {
+        return Ok(root.join("JiashengFu/LightQwenCloud/data").join(flavor));
+    }
+    let dirs =
+        ProjectDirs::from("com", "JiashengFu", "LightQwenCloud").context("本地应用目录不可用。")?;
+    Ok(dirs.data_local_dir().join(flavor))
+}
+
 pub struct Store {
     pub root: PathBuf,
     sessions: PathBuf,
@@ -79,16 +92,7 @@ pub struct Store {
 }
 impl Store {
     pub fn open(flavor: &str) -> Result<Self> {
-        #[cfg(windows)]
-        if let Some(root) = std::env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-        {
-            return Self::at(root.join("JiashengFu/LightQwenCloud/data").join(flavor));
-        }
-        let dirs = ProjectDirs::from("com", "JiashengFu", "LightQwenCloud")
-            .context("本地应用目录不可用。")?;
-        Self::at(dirs.data_local_dir().join(flavor))
+        Self::at(data_path(flavor)?)
     }
     pub fn at(root: PathBuf) -> Result<Self> {
         private_dir(&root)?;
@@ -113,16 +117,19 @@ impl Store {
         if !path.try_exists()? {
             return Ok(Preferences::default());
         }
-        let p: Preferences =
+        let mut p: Preferences =
             serde_json::from_slice(&bounded_read(&path, 256 * 1024)?).context("本地设置损坏。")?;
+        p.normalize_loaded();
         p.validate()?;
         Ok(p)
     }
     pub fn save_preferences(&self, p: &Preferences) -> Result<()> {
         p.validate()?;
+        let mut p = p.clone();
+        p.mode.reset_yolo();
         atomic_write(
             &self.root.join("settings.json"),
-            &serde_json::to_vec_pretty(p)?,
+            &serde_json::to_vec_pretty(&p)?,
         )
     }
     fn path(&self, id: Uuid) -> PathBuf {

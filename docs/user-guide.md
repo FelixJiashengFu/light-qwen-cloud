@@ -2,15 +2,46 @@
 
 ## 先选入口
 
-Windows 桌面版可以独立运行。解压后双击 `Light QwenCloud.exe`，不要在压缩文件预览窗口里打开。若你正在用 DeepSeek Harness，可直接[安装侧栏插件](../harness/package/README.md)。桌面版和插件不需要同时运行。
+从 [GitHub 发布页](https://github.com/FelixJiashengFu/light-qwen-cloud/releases/tag/v0.2.0) 下载对应平台的文件，核对同一版本的 `SHA256SUMS.txt`。
+
+- **Mac** 使用 `Light-QwenCloud-v0.2.0-macOS-universal.dmg`，适用于 macOS 13 及以上系统。Apple Silicon 和 Intel 使用同一个包。打开镜像，把 `Light QwenCloud.app` 拖到「应用程序」，从那里启动。
+- **Windows x64** 完整解压 `Light-QwenCloud-v0.2.0-Windows-x64.zip`，双击 `Light QwenCloud.exe`。
+- **DeepSeek Harness** 使用文件名以 `dsh-light-qwen-cloud` 开头、与系统匹配的插件 ZIP。[安装侧栏插件](../harness/package/README.md) 后可单独使用。
+
+Mac 可在下载目录执行 `shasum -a 256 Light-QwenCloud-v0.2.0-macOS-universal.dmg`，Windows 可在 PowerShell 执行 `Get-FileHash .\Light-QwenCloud-v0.2.0-Windows-x64.zip`。Mac 版只有本地 ad-hoc 签名，未经 Apple 公证。系统提示无法验证开发者时，请先检查下载来源与校验值，阅读 [Apple 关于未知开发者的说明](https://support.apple.com/zh-cn/guide/mac-help/mh40616/mac)。不确定来源时请勿运行。
 
 ## 使用个人 Pro 套餐
 
 进入[新加坡区的 API Keys](https://home.qwencloud.com/api-keys?region=ap-southeast-1)，选择 **Token Plan** 下的 Individual 专属密钥。在应用的密钥栏粘贴。点击 **使用密钥** 只做本地格式检查，发送第一条任务时才会验证服务端权限。登录控制台本身不会把密钥交给应用。
 
-初次使用可保留默认的临时密钥。勾选「在本机加密保存」后，桌面版用 Windows 当前用户的系统加密保护密钥。要替换或清除，打开右上角设置。两端都可从进程环境变量 `QWENCLOUD_TOKEN_PLAN_API_KEY` 读取。清除临时密钥不会改动系统环境变量。
+初次使用可保留默认的临时密钥。Mac 桌面版可以勾选「保存到系统钥匙串」，系统可能要求确认访问。Windows 桌面版勾选「在本机加密保存」使用当前用户的 DPAPI。插件不会读取桌面版保存的密钥。要替换或清除，打开右上角设置。两端都可从进程环境变量 `QWENCLOUD_TOKEN_PLAN_API_KEY` 读取。清除临时密钥不会改动系统环境变量。
 
-![首次使用](images/welcome.png)
+| macOS | Windows |
+| --- | --- |
+| ![Mac 首次使用](images/mac-welcome.png) | ![Windows 首次使用](images/welcome.png) |
+
+<a id="effort"></a>
+## 按模型调节推理强度
+
+在输入框下方点 **Auto** 选择具体模型，再点 **推理强度**。桌面和侧栏也能在设置中调整。选择即时保存，下一条任务生效。每个模型都有自己的记录，桌面和侧栏独立保存。服务端可能因套餐和模型版本限制部分选项。
+
+| 个人版模型 | 可选强度 | 关闭思考 |
+| --- | --- | --- |
+| `auto` | 平台路由，不发送思考参数 | 由平台决定 |
+| `qwen4-max`、`qwen4-35b-a3b` | 低 / 高 / 超高 | 可以 |
+| `qwen3.8-max`、`qwen3.8-flash`、`qwen3.6-flash` | 低 / 中 / 超高 | 可以 |
+| `qwen3.7-max`、`qwen3.7-plus` | 低 / 中 / 高 / 最高，使用下方预算 | 可以 |
+| `glm-5.4`、`glm-5.3` | 低 / 高 / 最高 | 不可以 |
+| `glm-5.2`、`deepseek-v4-pro` | 高 / 最高 | 可以 |
+| `deepseek-v4-pro-0813`、`deepseek-v4-flash-0731`、`deepseek-v4.1-flash`、`deepseek-v4.1-flash-1017`、`deepseek-v4.1-flash-1214` | 低 / 高 / 最高 | 可以 |
+
+「跟随模型」省略思考参数。「开启思考」显式开启，但把强度交给模型。选定具体档位时，应用使用 `low`、`medium`、`high`、`xhigh` 或 `max` 中的对应值。服务端视为同一强度的别名合并为一档。
+
+**Qwen3.7** 使用客户端预设的 `thinking_budget`。低、中、高、最高分别限制为 4,096、16,384、65,536 和 262,144 个思考 tokens。预算与单次输出上限分开设置，不表示实际消耗，也不保证模型会用完。这些预设不与 `reasoning_effort` 同时发送。
+
+[个人套餐模型清单](https://docs.qwencloud.com/token-plan/personal/token-plan-personal-overview) · [Chat Completions 参数](https://docs.qwencloud.com/api-reference/chat/openai-chat) · [思考模式](https://docs.qwencloud.com/developer-guides/text-generation/thinking)
+
+![Qwen4 Max 推理强度](images/effort.png)
 
 ## 编辑项目
 
@@ -23,6 +54,19 @@ Windows 桌面版可以独立运行。解压后双击 `Light QwenCloud.exe`，�
 | 仅对话 | 只发送问题和会话正文，没有项目工具 |
 | 只读分析 | 逐次确认目录列表、文本搜索、按行读取和提问 |
 | 逐项确认 | 另可确认新建文件、精确替换和执行命令 |
+| YOLO | 在当前对话自动读写文件、搜索和执行命令，模型提问仍需本人回答 |
+
+### 仅本次对话开启 YOLO
+
+先选择一个可信的项目文件夹，再点输入框旁的 **逐项确认 → YOLO**，检查项目路径和风险，点击 **仅本次对话开启 YOLO**。侧栏使用同样的入口，先跟随当前 Harness 项目。打开开关本身不会发送任务。只有你主动发送任务，模型才会运行。
+
+开启后会显示 **YOLO · 自动执行**，工具记录带有 YOLO 标记。执行命令可以访问项目之外的文件和网络。文件工具仍会过滤敏感路径并检查写入条件，命令不受这些限制。建议先提交或备份重要改动。点停止可中止本轮后续操作，已经产生的更改不会回滚。
+
+随时可在空闲时切换回「逐项确认」。新建或切换对话、导入记录、更换项目或重启后，YOLO 自动关闭。切换模型或主题不会中断同一对话的授权。主聊天工具不具备开启 YOLO 的权限。
+
+![YOLO 项目确认](images/yolo.png)
+
+### 逐项确认
 
 工具操作卡会给出路径、文本差异或命令。请检查内容后点 **仅允许这次**，或点 **拒绝**。你批准的操作结果会发给模型。收起确认卡后，可从输入框下方重新打开。**停止本轮** 可中断等待和后续操作，之前已经写入的内容不会自动回滚。
 
@@ -61,17 +105,17 @@ Windows 桌面版可以独立运行。解压后双击 `Light QwenCloud.exe`，�
 | 网络中断 | 核对已经完成的操作，按需继续。客户端不会自动重发 |
 | 另一窗口已切换会话 | 回到目标 Harness 主聊天，重新跟随项目并核对路径 |
 | 未检测到 CLI 会话 | 确认选择的是原始项目目录，日志未移动或删除，且包含可见问答 |
-| 系统阻止运行 | 核对发布页、文件哈希与本机应用控制要求。Windows 二进制文件没有发布者签名 |
+| 系统阻止运行 | 核对发布页、文件哈希与本机应用控制要求。Mac 版未经公证，Windows 版没有发布者签名 |
 
 ## 快捷键与本地文件
 
-| 按键 | 功能 |
-| --- | --- |
-| Ctrl + N | 新对话 |
-| Ctrl + O | 选择项目 |
-| Ctrl + B | 显示或隐藏侧栏 |
-| Ctrl + , | 打开设置 |
-| Enter / Shift + Enter | 发送 / 换行 |
-| Esc | 关闭弹窗 |
+| Mac | Windows | 功能 |
+| --- | --- | --- |
+| ⌘ N | Ctrl + N | 新对话 |
+| ⌘ O | Ctrl + O | 选择项目 |
+| ⌘ B | Ctrl + B | 显示或隐藏侧栏 |
+| ⌘ , | Ctrl + , | 打开设置 |
+| Enter / Shift + Enter | Enter / Shift + Enter | 发送 / 换行 |
+| Esc | Esc | 关闭弹窗 |
 
-桌面设置中的「打开应用数据目录」可以定位数据。Windows 默认目录为 `%LOCALAPPDATA%\JiashengFu\LightQwenCloud\data\desktop`，Harness 为同级的 `harness`。删除记录请使用会话菜单。卸载程序时若要保留历史，请先导出或备份。
+桌面设置中的「打开应用数据目录」可以定位数据。Mac 默认目录为 `~/Library/Application Support/com.JiashengFu.LightQwenCloud/desktop`，Windows 默认目录为 `%LOCALAPPDATA%\JiashengFu\LightQwenCloud\data\desktop`，Harness 为同级的 `harness`。删除记录请使用会话菜单。卸载程序时若要保留历史，请先导出或备份。

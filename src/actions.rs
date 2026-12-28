@@ -1,5 +1,5 @@
-//! Project operations are proposals. Build a preview first, execute only
-//! the exact approved proposal, and re-check the target before writing.
+//! Each operation builds a validated proposal. Both review and YOLO use
+//! the same path, content and write-time checks.
 use crate::{
     access::{has_plan_key, redact},
     model::{Approval, Mode, short},
@@ -20,6 +20,7 @@ const MAX_PREVIEW: usize = 80_000;
 pub const MAX_TOOL_RESULT: usize = 24_000;
 const SKIP: &[&str] = &[
     ".git",
+    ".ds_store",
     ".svn",
     ".hg",
     "node_modules",
@@ -82,14 +83,14 @@ pub fn schemas(mode: Mode, has_project: bool) -> Vec<Value> {
             &["question"],
         ),
     ];
-    if mode == Mode::Review {
+    if mode.can_write() {
         tools.extend([
             tool("create_file","Create a new UTF-8 text file in an existing project folder. Never overwrites.",
                 json!({"path":path,"content":arg("Complete file content")}),&["path","content"]),
             tool("replace_text","Replace one exact unique substring of a UTF-8 file. Preserve line endings.",
                 json!({"path":path,"before":arg("Exact unique original content"),"after":arg("Replacement")}),
                 &["path","before","after"]),
-            tool("run_command",if cfg!(windows){"Run one PowerShell command in the project after explicit approval. No interactive input. Do not use for file edits."}else{"Run a /bin/sh command in the project after explicit approval. No interactive input. Do not use for file edits."},
+            tool("run_command",if cfg!(windows){"Run one PowerShell command in the project under the active permission mode. No interactive input. Do not use for file edits."}else{"Run a /bin/sh command in the project under the active permission mode. No interactive input. Do not use for file edits."},
                 json!({"command":arg("Full command. No hidden or encoded instructions.")}),&["command"]),
         ]);
     }
@@ -98,6 +99,7 @@ pub fn schemas(mode: Mode, has_project: bool) -> Vec<Value> {
 fn blocked(s: &str) -> bool {
     let name = s.to_ascii_lowercase();
     name.starts_with(".env")
+        || name.starts_with("._")
         || SKIP.contains(&name.as_str())
         || [".p12", ".pem", ".key", ".pfx", ".kdbx", ".jks"]
             .iter()
@@ -348,7 +350,7 @@ impl Proposal {
                 field("question")?.to_string(),
                 Operation::Question,
             ),
-            "create_file" if mode == Mode::Review => {
+            "create_file" if mode.can_write() => {
                 let content = field("content")?;
                 (
                     format!("新建 · {path}"),
@@ -356,7 +358,7 @@ impl Proposal {
                     Operation::Create(content.into()),
                 )
             }
-            "replace_text" if mode == Mode::Review => {
+            "replace_text" if mode.can_write() => {
                 let before = field("before")?;
                 let after = field("after")?;
                 let original = read(&target)?;
@@ -392,7 +394,7 @@ impl Proposal {
                     },
                 )
             }
-            "run_command" if mode == Mode::Review => {
+            "run_command" if mode.can_write() => {
                 let cmd = field("command")?;
                 ensure!(
                     !cmd.trim().is_empty()

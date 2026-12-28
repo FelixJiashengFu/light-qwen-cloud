@@ -418,3 +418,104 @@ async fn quota_rate_and_redirect_do_not_retry_or_leak_keys() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn yolo_runs_tools_without_cards_but_asks_questions_and_keeps_guards() -> Result<()> {
+    let (api, listener) = fixture().await?;
+    let tmp = tempfile::tempdir()?;
+    let root = dunce::canonicalize(tmp.path())?;
+    let project = root.join("测试项目");
+    std::fs::create_dir(&project)?;
+    let mut chat = Conversation::new(Some(project.clone()), "qwen4-max");
+    chat.messages
+        .push(Message::new(Role::User, "创建并检查测试文件。"));
+    let prefs = Preferences {
+        model: chat.model.clone(),
+        mode: Mode::Yolo,
+        thinking: crate::model::Thinking::XHigh,
+        ..Default::default()
+    };
+    let (tx, events) = mpsc::channel();
+    let (decide, replies) = unbounded_channel();
+    let mut seen = Vec::new();
+    let server = async {
+        let (stream, body) = request(&listener).await?;
+        assert_eq!(body["reasoning_effort"], "xhigh");
+        assert_eq!(body["enable_thinking"], true);
+        assert!(body.get("thinking_budget").is_none());
+        assert_eq!(body["tools"].as_array().unwrap().len(), 7);
+        let command = if cfg!(windows) {
+            "Write-Output 'YOLO-CHECK'"
+        } else {
+            "printf 'YOLO-CHECK'"
+        };
+        let ops = [
+            ("create_file", json!({"path":"note.txt","content":"one"})),
+            (
+                "replace_text",
+                json!({"path":"note.txt","before":"one","after":"two"}),
+            ),
+            ("read_file", json!({"path":"note.txt"})),
+            ("run_command", json!({"command":command})),
+            (
+                "create_file",
+                json!({"path":"../outside.txt","content":"no"}),
+            ),
+            ("create_file", json!({"path":".env","content":"no"})),
+            ("ask_user", json!({"question":"下一步？"})),
+        ];
+        let calls: Vec<_> = ops
+            .iter()
+            .enumerate()
+            .map(|(i, (name, args))| {
+                json!({
+                    "index":i,"id":format!("t{i}"),"type":"function",
+                    "function":{"name":name,"arguments":args.to_string()}
+                })
+            })
+            .collect();
+        sse(
+            stream,
+            vec![json!({"tool_calls":calls})],
+            "tool_calls",
+            true,
+            true,
+        )
+        .await?;
+        let question = next_card(&events, &mut seen).await?;
+        assert!(question.question);
+        assert_eq!(question.tool, "ask_user");
+        assert_eq!(std::fs::read_to_string(project.join("note.txt"))?, "two");
+        assert!(!root.join("outside.txt").exists() && !project.join(".env").exists());
+        assert_eq!(
+            seen.iter()
+                .filter(|e| matches!(e, Event::Tool{label,..} if label.starts_with("YOLO ·")))
+                .count(),
+            4
+        );
+        decide.send(Decision {
+            id: question.id,
+            allow: true,
+            answer: "结束".into(),
+        })?;
+        let (stream, body) = request(&listener).await?;
+        assert_eq!(body["reasoning_effort"], "xhigh");
+        let results: Vec<_> = body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["role"] == "tool")
+            .map(|item| item["content"].as_str().unwrap())
+            .collect();
+        assert_eq!(results.len(), 7);
+        assert!(results[2].contains("two") && results[3].contains("YOLO-CHECK"));
+        assert!(results[4].starts_with("未执行") && results[5].starts_with("未执行"));
+        assert_eq!(results[6], "结束");
+        sse(stream, vec![json!({"content":"完成"})], "stop", true, true).await
+    };
+    timeout(DEADLINE, async {
+        tokio::try_join!(turn(&api, &prefs, &chat, &tx, replies), server)
+    })
+    .await??;
+    Ok(())
+}

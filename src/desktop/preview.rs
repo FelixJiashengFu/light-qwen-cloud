@@ -24,7 +24,11 @@ pub(super) fn configure(app: &mut Desktop, ctx: &Context) {
     }
     if !name.starts_with("welcome") {
         app.app.key("sk-sp-local-preview-only", false).unwrap();
-        app.app.chat.project = Some(std::path::PathBuf::from("D:/Projects/OrbitalLab"));
+        app.app.chat.project = Some(std::path::PathBuf::from(if cfg!(windows) {
+            "D:/Projects/OrbitalLab"
+        } else {
+            "/Users/demo/Projects/OrbitalLab"
+        }));
         app.app.prefs.model = "qwen4-max".into();
         app.app.chat.model = "qwen4-max".into();
         for title in [
@@ -57,6 +61,20 @@ pub(super) fn configure(app: &mut Desktop, ctx: &Context) {
                 unreported: 0,
             };
             app.app.history.insert(0, c.summary());
+        }
+        if name.starts_with("effort") {
+            app.app.prefs.thinking = Thinking::XHigh;
+            app.open(Overlay::Thinking);
+        }
+        if name.starts_with("yolo") {
+            app.open(Overlay::Yolo(app.app.chat.id));
+        }
+        if name.starts_with("active-yolo") {
+            app.app.prefs.mode = Mode::Yolo;
+            app.app.prefs.thinking = Thinking::XHigh;
+        }
+        if name.starts_with("mac") {
+            app.app.prefs.thinking = Thinking::High;
         }
         if name.starts_with("usage") {
             app.open(Overlay::Usage);

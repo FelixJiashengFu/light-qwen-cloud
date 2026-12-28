@@ -1533,7 +1533,7 @@ dependencies = [
 
 [[package]]
 name = "light-qwen-cloud"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1548,8 +1548,11 @@ dependencies = [
  "regex",
  "reqwest",
  "rfd",
+ "security-framework",
+ "security-framework-sys",
  "serde",
  "serde_json",
+ "skrifa",
  "tempfile",
  "tokio",
  "uuid",

@@ -68,7 +68,8 @@ impl Screen {
             .labels
             .iter()
             .rev()
-            .find(|(s, _)| s == label)
+            // An empty chat also has a non-interactive header "新对话".
+            .find(|(s, p)| s == label && (label != "新对话" || p.x < 200.))
             .unwrap_or_else(|| panic!("Missing {label} in {:?}", self.labels))
             .1;
         let press = |pressed| GuiEvent::PointerButton {
@@ -82,6 +83,21 @@ impl Screen {
         self.frame(vec![press(false)]);
         self.frames();
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn mac_system_fonts_cover_chinese_ui_and_code() {
+    let screen = Screen::new(940., 680.);
+    screen.ctx.fonts_mut(|fonts| {
+        for id in [font(14., false), font(18., true), FontId::monospace(13.)] {
+            assert!(
+                fonts.has_glyphs(&id, "新对话连接项目密钥推理强度"),
+                "{id:?}"
+            );
+        }
+        assert!(fonts.has_glyph(&font(12., false), '⌘'));
+    });
 }
 
 #[test]
@@ -139,4 +155,49 @@ fn compact_window_history_is_scoped_to_project() {
     assert_eq!(screen.app.app.prefs.mode, Mode::Chat);
     assert!(screen.app.app.chat.project.is_none());
     assert!(screen.app.app.history.is_empty());
+}
+
+#[test]
+fn selectable_effort_and_yolo_require_explicit_input() {
+    let mut screen = Screen::new(1140., 788.);
+    let path = screen.temp.path().join("可信项目");
+    std::fs::create_dir(&path).unwrap();
+    screen.app.app.key("sk-sp-loopback-only", false).unwrap();
+    screen.app.select_project(&path);
+    screen.frames();
+    screen.click("推理强度");
+    screen.click("选择具体模型");
+    screen.click("qwen4-max");
+    screen.click("推理强度");
+    assert!(!screen.labels.iter().any(|(s, _)| s == "中"));
+    screen.click("超高");
+    assert_eq!(screen.app.app.prefs.thinking, Thinking::XHigh);
+    screen.click("qwen4-max");
+    screen.click("qwen3.8-flash");
+    screen.click("推理强度");
+    screen.click("中");
+    assert_eq!(screen.app.app.prefs.thinking, Thinking::Medium);
+    screen.click("qwen3.8-flash");
+    screen.click("qwen4-max");
+    assert_eq!(screen.app.app.prefs.thinking, Thinking::XHigh);
+    screen.click("逐项确认");
+    screen.click("YOLO");
+    assert_eq!(screen.app.app.prefs.mode, Mode::Review);
+    screen.click("取消");
+    assert_eq!(screen.app.app.prefs.mode, Mode::Review);
+    screen.click("逐项确认");
+    screen.click("YOLO");
+    screen.click("仅本次对话开启 YOLO");
+    assert_eq!(screen.app.app.prefs.mode, Mode::Yolo);
+    assert!(
+        screen
+            .labels
+            .iter()
+            .any(|(s, _)| s.contains("YOLO · 自动执行"))
+    );
+    let old_id = screen.app.app.chat.id;
+    screen.click("新对话");
+    assert_ne!(screen.app.app.chat.id, old_id);
+    assert_eq!(screen.app.app.prefs.mode, Mode::Review);
+    assert_eq!(screen.app.app.chat.usage.requests, 0);
 }

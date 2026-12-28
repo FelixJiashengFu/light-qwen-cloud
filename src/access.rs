@@ -1,13 +1,26 @@
 //! The model, UI snapshots, exports, subprocesses and plugin tools never
-//! receive the credential. The only durable representation is a DPAPI blob.
-use crate::{model::TOKEN_ENV, storage::atomic_write};
+//! receive the credential. Persistence is opt-in and OS-specific.
+use crate::model::TOKEN_ENV;
+#[cfg(not(target_os = "macos"))]
+use crate::storage::atomic_write;
 use anyhow::{Context, Result, ensure};
 use regex::Regex;
-use std::{
-    fs,
-    path::{Path, PathBuf},
-    sync::LazyLock,
+#[cfg(target_os = "macos")]
+use security_framework::passwords::{
+    delete_generic_password, get_generic_password, set_generic_password,
 };
+#[cfg(target_os = "macos")]
+use security_framework_sys::base::errSecItemNotFound;
+#[cfg(not(target_os = "macos"))]
+use std::{fs, path::PathBuf};
+use std::{path::Path, sync::LazyLock};
+
+#[cfg(target_os = "macos")]
+const SERVICE: &str = "com.JiashengFu.LightQwenCloud";
+#[cfg(target_os = "macos")]
+const SAVED: &str = "系统钥匙串";
+#[cfg(not(target_os = "macos"))]
+const SAVED: &str = "本机加密";
 use zeroize::Zeroizing;
 
 pub type Secret = Zeroizing<String>;
@@ -35,23 +48,31 @@ pub fn has_plan_key(s: &str) -> bool {
 pub struct Access {
     secret: Option<Secret>,
     pub source: &'static str,
+    #[cfg(not(target_os = "macos"))]
     file: PathBuf,
+    #[cfg(target_os = "macos")]
+    account: Option<String>,
 }
 impl Access {
     pub fn empty(dir: &Path) -> Self {
         Self {
             secret: None,
             source: "未设置",
+            #[cfg(not(target_os = "macos"))]
             file: dir.join("plan.dpapi"),
+            // Never open the desktop Keychain item from the Harness, an
+            // offline smoke test, or a scratch store.
+            #[cfg(target_os = "macos")]
+            account: crate::storage::data_path("desktop")
+                .is_ok_and(|p| dir == p)
+                .then(|| "Individual Token Plan".to_owned()),
         }
     }
     pub fn load(dir: &Path) -> Result<Self> {
         let mut access = Self::empty(dir);
-        if access.file.try_exists()? {
-            let blob = fs::read(&access.file)?;
-            let value = protect(&blob, false).context("无法解锁本机密钥，请重新输入。")?;
+        if let Some(value) = access.saved()? {
             access.secret = Some(checked(std::str::from_utf8(&value)?)?);
-            access.source = "本机加密";
+            access.source = SAVED;
         } else if let Ok(value) = std::env::var(TOKEN_ENV) {
             let value = Zeroizing::new(value);
             if !value.is_empty() {
@@ -72,16 +93,64 @@ impl Access {
     pub fn change(&mut self, value: &str, save: bool) -> Result<()> {
         let secret = checked(value)?;
         if save {
-            let blob = protect(secret.as_bytes(), true)
-                .context("系统加密不可用。取消勾选后可仅在本次运行中使用。")?;
-            atomic_write(&self.file, &blob)?;
+            self.save(secret.as_bytes())?;
         } else {
             self.erase()?;
         }
         self.secret = Some(secret);
-        self.source = if save { "本机加密" } else { "本次运行" };
+        self.source = if save { SAVED } else { "本次运行" };
         Ok(())
     }
+    #[cfg(target_os = "macos")]
+    fn saved(&self) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        let Some(account) = &self.account else {
+            return Ok(None);
+        };
+        match get_generic_password(SERVICE, account) {
+            Ok(value) => Ok(Some(Zeroizing::new(value))),
+            Err(e) if e.code() == errSecItemNotFound => Ok(None),
+            Err(e) => Err(e).context("无法读取系统钥匙串。可重新输入密钥，仅在本次运行中使用。"),
+        }
+    }
+    #[cfg(target_os = "macos")]
+    fn save(&self, data: &[u8]) -> Result<()> {
+        let account = self
+            .account
+            .as_deref()
+            .context("只有桌面版可以保存到系统钥匙串。")?;
+        set_generic_password(SERVICE, account, data)
+            .context("无法写入系统钥匙串。取消勾选后可仅在本次运行中使用。")
+    }
+    #[cfg(target_os = "macos")]
+    fn erase(&self) -> Result<()> {
+        // A temporary key must not delete an item the user declined to unlock.
+        if self.source != SAVED {
+            return Ok(());
+        }
+        let account = self.account.as_deref().context("系统钥匙串账户不可用。")?;
+        match delete_generic_password(SERVICE, account) {
+            Ok(()) => Ok(()),
+            Err(e) if e.code() == errSecItemNotFound => Ok(()),
+            Err(e) => Err(e).context("无法清除系统钥匙串中的密钥。"),
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    fn saved(&self) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        if !self.file.try_exists()? {
+            return Ok(None);
+        }
+        let blob = fs::read(&self.file)?;
+        Ok(Some(
+            protect(&blob, false).context("无法解锁本机密钥，请重新输入。")?,
+        ))
+    }
+    #[cfg(not(target_os = "macos"))]
+    fn save(&self, data: &[u8]) -> Result<()> {
+        let blob =
+            protect(data, true).context("系统加密不可用。取消勾选后可仅在本次运行中使用。")?;
+        atomic_write(&self.file, &blob)
+    }
+    #[cfg(not(target_os = "macos"))]
     fn erase(&self) -> Result<()> {
         match fs::remove_file(&self.file) {
             Ok(()) => Ok(()),
@@ -147,7 +216,7 @@ fn protect(data: &[u8], encrypt: bool) -> Result<Zeroizing<Vec<u8>>> {
         Ok(value)
     }
 }
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn protect(_: &[u8], _: bool) -> Result<Zeroizing<Vec<u8>>> {
     anyhow::bail!("此平台默认只在内存中保存密钥。")
 }
@@ -182,9 +251,49 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let mut access = Access::empty(temp.path());
         access.change("sk-sp-example00001234", false).unwrap();
-        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
         access.forget().unwrap();
         assert!(!access.configured());
+    }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_the_real_desktop_has_keychain_access() -> Result<()> {
+        use crate::storage::data_path;
+        assert!(Access::empty(&data_path("desktop")?).account.is_some());
+        let mut panel = Access::empty(&data_path("harness")?);
+        assert!(panel.account.is_none() && panel.saved()?.is_none());
+        assert!(panel.change("sk-sp-fake-test-key", true).is_err());
+        assert!(Access::empty(Path::new("/tmp/desktop")).account.is_none());
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "uses a unique temporary item in the login Keychain"]
+    fn mac_keychain_roundtrip() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut access = Access::empty(temp.path());
+        let account = format!("test-{}", uuid::Uuid::new_v4());
+        access.account = Some(account.clone());
+        struct Cleanup(String);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = delete_generic_password(SERVICE, &self.0);
+            }
+        }
+        assert!(access.saved()?.is_none());
+        let _cleanup = Cleanup(account);
+        for key in ["sk-sp-synthetic-first", "sk-sp-synthetic-second"] {
+            access.change(key, true)?;
+            assert_eq!(access.saved()?.unwrap().as_slice(), key.as_bytes());
+        }
+        access.change("sk-sp-synthetic-ephemeral", false)?;
+        assert!(access.saved()?.is_none());
+        access.change("sk-sp-synthetic-last", true)?;
+        access.forget()?;
+        assert!(!access.configured() && access.saved()?.is_none());
+        assert_eq!(std::fs::read_dir(temp.path())?.count(), 0);
+        Ok(())
     }
     #[test]
     #[cfg(windows)]

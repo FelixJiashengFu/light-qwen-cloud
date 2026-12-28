@@ -53,7 +53,11 @@ impl Desktop {
             ui.painter(),
             start.right_center() - vec2(12., 0.),
             Align2::RIGHT_CENTER,
-            "Ctrl N",
+            if cfg!(target_os = "macos") {
+                "⌘ N"
+            } else {
+                "Ctrl N"
+            },
             12.,
             false,
             Color32::from_white_alpha(208),

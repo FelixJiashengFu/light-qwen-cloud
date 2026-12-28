@@ -97,6 +97,7 @@ impl Controller {
         prefs.projects.retain(|dir| dir != &path);
         prefs.projects.insert(0, path.clone());
         prefs.without_project = false;
+        prefs.mode.reset_yolo();
         prefs.projects.truncate(12);
         self.store.save_preferences(&prefs)?;
         self.prefs = prefs;
@@ -120,8 +121,28 @@ impl Controller {
         self.touch();
         Ok(())
     }
+    pub fn enable_yolo(&mut self, conversation: Uuid) -> Result<()> {
+        self.idle()?;
+        ensure!(self.chat.id == conversation, "对话已切换，请重新确认。");
+        let project = self
+            .chat
+            .project
+            .as_deref()
+            .context("请先选择可信任的项目文件夹。")?;
+        ensure!(workspace(project)? == project, "项目已变化，请重新选择。");
+        let mut prefs = self.prefs.clone();
+        prefs.mode = Mode::Yolo;
+        self.store.save_preferences(&prefs)?;
+        self.prefs = prefs;
+        self.touch();
+        Ok(())
+    }
     pub fn settings(&mut self, mut prefs: Preferences) -> Result<()> {
         self.idle()?;
+        ensure!(
+            prefs.mode != Mode::Yolo || self.prefs.mode == Mode::Yolo,
+            "请在当前对话单独确认开启 YOLO。"
+        );
         prefs.projects.clone_from(&self.prefs.projects);
         self.store.save_preferences(&prefs)?;
         self.prefs = prefs;
@@ -140,6 +161,7 @@ impl Controller {
     }
     pub fn new_chat(&mut self) -> Result<()> {
         self.idle()?;
+        self.prefs.mode.reset_yolo();
         self.chat = Conversation::new(self.chat.project.clone(), &self.prefs.model);
         self.touch();
         Ok(())
@@ -151,8 +173,9 @@ impl Controller {
         }
         let c = self.store.get(id, self.chat.project.as_deref())?;
         if MODELS.contains(&c.model.as_str()) {
-            self.prefs.model.clone_from(&c.model);
+            self.prefs.select_model(&c.model);
         }
+        self.prefs.mode.reset_yolo();
         self.chat = c;
         self.touch();
         Ok(())
@@ -164,6 +187,7 @@ impl Controller {
             "记录和所选项目不匹配。"
         );
         self.store.save(&c)?;
+        self.prefs.mode.reset_yolo();
         self.chat = c;
         self.refresh()
     }
@@ -402,6 +426,42 @@ mod tests {
         let app = Controller::open(Store::at(data)?, true)?;
         assert!(app.chat.project.is_none());
         assert_eq!(app.history[0].id, id);
+        Ok(())
+    }
+    #[test]
+    fn yolo_is_never_saved_or_carried_to_another_conversation() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let data = tmp.path().join("store");
+        let mut app = Controller::open(Store::at(data.clone())?, true)?;
+        assert!(app.enable_yolo(app.chat.id).is_err());
+        app.project(tmp.path())?;
+        let stale = app.chat.id;
+        app.persist()?;
+        app.new_chat()?;
+        assert!(app.enable_yolo(stale).is_err());
+        let mut forced = app.prefs.clone();
+        forced.mode = Mode::Yolo;
+        assert!(app.settings(forced).is_err());
+        app.enable_yolo(app.chat.id)?;
+        let mut changed = app.prefs.clone();
+        changed.select_model("qwen4-max");
+        app.settings(changed)?;
+        assert_eq!(app.prefs.mode, Mode::Yolo);
+        assert!(!std::fs::read_to_string(data.join("settings.json"))?.contains("Yolo"));
+        app.resume(stale)?;
+        assert_eq!(app.prefs.mode, Mode::Review);
+        app.enable_yolo(app.chat.id)?;
+        app.import(Conversation::new(app.chat.project.clone(), "auto"))?;
+        assert_eq!(app.prefs.mode, Mode::Review);
+        app.enable_yolo(app.chat.id)?;
+        let other = tmp.path().join("another");
+        std::fs::create_dir(&other)?;
+        app.project(&other)?;
+        assert_eq!(app.prefs.mode, Mode::Review);
+        app.enable_yolo(app.chat.id)?;
+        drop(app);
+        let app = Controller::open(Store::at(data)?, true)?;
+        assert_eq!(app.prefs.mode, Mode::Review);
         Ok(())
     }
     #[test]

@@ -54,10 +54,10 @@ pub fn font(size: f32, bold: bool) -> FontId {
         FontId::proportional(size)
     }
 }
-pub fn setup_fonts(ctx: &Context) {
-    let mut f = FontDefinitions::default();
-    let mut normal = Vec::new();
-    let mut bold = Vec::new();
+type Face = Option<std::sync::Arc<FontData>>;
+
+#[cfg(not(target_os = "macos"))]
+fn system_faces() -> [Face; 4] {
     let root = std::env::var("WINDIR").unwrap_or_else(|_| "C:/Windows".into());
     let load = |paths: &[&str]| {
         paths
@@ -67,7 +67,6 @@ pub fn setup_fonts(ctx: &Context) {
     };
     let regular = load(&[
         &format!("{root}/Fonts/segoeui.ttf"),
-        "/System/Library/Fonts/SFNS.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
     ]);
     let semibold = load(&[
@@ -77,7 +76,6 @@ pub fn setup_fonts(ctx: &Context) {
     let cjk = load(&[
         &format!("{root}/Fonts/msyh.ttc"),
         &format!("{root}/Fonts/simhei.ttf"),
-        "/System/Library/Fonts/PingFang.ttc",
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
     ]);
@@ -85,6 +83,67 @@ pub fn setup_fonts(ctx: &Context) {
         &format!("{root}/Fonts/msyhbd.ttc"),
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
     ]);
+    [regular, semibold, cjk, cjk_bold]
+}
+
+// Newer releases keep PingFang in a versioned MobileAsset directory.
+// Use the built-in GB collection if necessary. TTC face order varies by
+// OS release, so choose Simplified Chinese weights by PostScript name.
+#[cfg(target_os = "macos")]
+fn system_faces() -> [Face; 4] {
+    use skrifa::{FontRef, MetadataProvider, string::StringId};
+    let root = std::path::Path::new("/System/Library/Fonts");
+    let regular: Face = std::fs::read(root.join("SFNS.ttf"))
+        .ok()
+        .map(|bytes| FontData::from_owned(bytes).into());
+    let semibold = regular.as_ref().map(|face| {
+        let mut heading = (**face).clone();
+        heading.tweak.coords.push(b"wght", 600.);
+        heading.into()
+    });
+    for (path, normal, bold) in [
+        ("PingFang.ttc", "PingFangSC-Regular", "PingFangSC-Semibold"),
+        (
+            "Hiragino Sans GB.ttc",
+            "HiraginoSansGB-W3",
+            "HiraginoSansGB-W6",
+        ),
+        ("STHeiti Light.ttc", "STHeitiSC-Light", "STHeitiSC-Light"),
+        (
+            "Supplemental/Arial Unicode.ttf",
+            "ArialUnicodeMS",
+            "ArialUnicodeMS",
+        ),
+    ] {
+        let Ok(bytes) = std::fs::read(root.join(path)) else {
+            continue;
+        };
+        let data = FontData::from_owned(bytes);
+        let face = |name: &str| -> Face {
+            (0..64)
+                .map_while(|index| {
+                    FontRef::from_index(data.bytes(), index)
+                        .ok()
+                        .map(|font| (index, font))
+                })
+                .find(|(_, font)| {
+                    font.localized_strings(StringId::POSTSCRIPT_NAME)
+                        .any(|s| s.to_string() == name)
+                })
+                .map(|(index, _)| FontData::from_blob(data.font.clone(), index).into())
+        };
+        if let Some(cjk) = face(normal) {
+            return [regular, semibold, Some(cjk), face(bold)];
+        }
+    }
+    [regular, semibold, None, None]
+}
+
+pub fn setup_fonts(ctx: &Context) {
+    let mut f = FontDefinitions::default();
+    let mut normal = Vec::new();
+    let mut bold = Vec::new();
+    let [regular, semibold, cjk, cjk_bold] = system_faces();
     if let Some(data) = regular {
         f.font_data.insert("ui".into(), data);
         normal.push("ui".into());

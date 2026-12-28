@@ -14,6 +14,8 @@ pub struct Snapshot {
     pub model: String,
     pub mode: String,
     pub thinking: String,
+    pub thinking_options: Vec<ThinkingOption>,
+    pub thinking_hint: String,
     pub share: bool,
     pub busy: bool,
     pub status: String,
@@ -28,6 +30,12 @@ pub struct Snapshot {
     pub open_seq: u64,
     pub open_session_id: String,
     pub approval: Option<Approval>,
+}
+#[derive(Deserialize)]
+pub struct ThinkingOption {
+    pub value: String,
+    pub label: String,
+    pub description: String,
 }
 #[derive(Default, Deserialize)]
 #[serde(default)]
@@ -80,6 +88,9 @@ impl Snapshot {
     // A stale page must never apply a change to a replacement conversation,
     // even when two browser windows belong to the same local owner.
     pub fn bind(&self, payload: &mut serde_json::Value) {
+        if payload["action"] == "send" {
+            payload["expectedMode"] = self.mode.clone().into();
+        }
         if !matches!(payload["action"].as_str(), Some("workspace" | "state")) {
             payload["expectedConversationId"] = self.conversation_id.clone().into();
             payload["expectedSessionId"] = self.session_id.clone().into();
@@ -117,11 +128,13 @@ mod tests {
             let snapshot = Snapshot {
                 conversation_id: "visible-conversation".into(),
                 session_id: session.into(),
+                mode: "Review".into(),
                 ..Default::default()
             };
             for name in [
                 "key",
                 "configure",
+                "enable_yolo",
                 "new",
                 "resume",
                 "send",
@@ -131,6 +144,9 @@ mod tests {
             ] {
                 let mut request = serde_json::json!({"action":name,"expectedSessionId":"outdated"});
                 snapshot.bind(&mut request);
+                if name == "send" {
+                    assert_eq!(request["expectedMode"], "Review");
+                }
                 assert_eq!(request["expectedSessionId"], session);
                 assert_eq!(request["expectedConversationId"], "visible-conversation");
             }

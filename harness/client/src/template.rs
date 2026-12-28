@@ -1,6 +1,6 @@
 //! Only local markup and fixed URLs enter the DOM unescaped. Remote content
 //! is text, never interpreted as HTML, Markdown links, images or attributes.
-use crate::model::{Approval, Message, Summary};
+use crate::model::{Approval, Message, Summary, ThinkingOption};
 use std::fmt::Write;
 
 pub const PLAN: &str =
@@ -133,11 +133,12 @@ pub fn panel() -> String {
       </div>
       <div class="lqc-compose">
         <div class="lqc-editor">
-            <textarea data-ui="prompt" aria-label="给 QwenCloud 的任务" rows="3" placeholder="描述任务或粘贴代码…" spellcheck="false" maxlength="60000"></textarea>
+            <textarea data-ui="prompt" aria-label="给 QwenCloud 的任务" title="Enter 发送，Shift + Enter 换行" rows="3" placeholder="描述任务或粘贴代码…" spellcheck="false" maxlength="60000"></textarea>
             <div class="lqc-toolbar">
               <select data-ui="model" aria-label="模型" title="个人套餐模型"><option>auto</option></select>
               <select data-ui="mode" aria-label="项目权限" title="项目权限">
                 <option value="Review">逐项确认</option>
+                <option value="Yolo">YOLO</option>
                 <option value="Read">只读分析</option>
                 <option value="Chat">仅对话</option>
               </select>
@@ -145,7 +146,12 @@ pub fn panel() -> String {
               <button type="button" data-act="send" class="lqc-send" title="发送 · Enter" aria-label="发送任务" disabled>{}</button>
             </div>
         </div>
-        <div class="lqc-foot"><span>Shift + Enter 换行</span>{}</div>
+        <div class="lqc-foot">
+          <label class="lqc-effort">推理强度<select data-ui="effort" aria-label="推理强度"></select></label>
+          <span class="lqc-shortcut">Shift + Enter 换行</span>
+          <span data-ui="yolo_badge" class="lqc-risk" hidden>YOLO · 自动执行</span>
+          {}
+        </div>
       </div>
     </div>"#,
         icon("folder"),
@@ -179,11 +185,11 @@ pub fn panel() -> String {
         </section>
         <section class="lqc-block">
          <strong>推理与权限</strong>
-         <label class="lqc-row"><span>思考模式</span>
-           <select aria-label="思考模式" data-ui="thinking">
-             <option value="Default">跟随模型</option><option value="On">开启思考</option><option value="Off">关闭思考</option>
-           </select>
+         <label class="lqc-row"><span>推理强度</span>
+           <select aria-label="推理强度设置" data-ui="thinking"></select>
          </label>
+         <p data-ui="thinking_hint"></p>
+         <p data-ui="thinking_detail" class="lqc-code"></p>
          <p data-ui="policy"></p>
          <label class="lqc-check"><input type="checkbox" data-ui="share"/><span>允许当前主聊天读取会话正文</span></label>
          <p>主聊天可以提供草稿，只有你能在侧栏发送或批准操作。</p>
@@ -192,6 +198,19 @@ pub fn panel() -> String {
          <div class="lqc-row"><strong>本机会话用量</strong>{}</div>
          <p data-ui="usage"></p>
          <p>本机记录的是模型报告的 token 数。实际 Credits 以官方控制台为准。</p>
+        </section>
+      </div>
+    </div>
+    <div class="lqc-screen lqc-inner" data-ui="yolo" hidden>
+      <div class="lqc-subhead"><h2>开启 YOLO 模式？</h2></div>
+      <div class="lqc-scroll">
+        <section class="lqc-block">
+          <strong>当前项目</strong><div data-ui="yolo_project" class="lqc-code"></div>
+          <strong class="lqc-risk">自动读写文件和执行命令，跳过逐项确认。</strong>
+          <p>命令使用你的系统权限，可访问项目外的文件和网络。工具结果会发送给模型。停止任务不会撤销已完成的操作。</p>
+          <p>仅对当前对话生效。新建或切换对话、更换项目或重启助手后恢复逐项确认。</p>
+          <button type="button" data-act="yolo_on" class="lqc-destructive">仅本次对话开启 YOLO</button>
+          <button type="button" data-ui="yolo_cancel" data-act="back">取消</button>
         </section>
       </div>
     </div>
@@ -231,6 +250,20 @@ pub fn options(models: &[String]) -> String {
     for model in models {
         let m = esc(model);
         let _ = write!(out, r#"<option value="{m}">{m}</option>"#);
+    }
+    out
+}
+
+pub fn thinking_options(items: &[ThinkingOption]) -> String {
+    let mut out = String::new();
+    for item in items {
+        let _ = write!(
+            out,
+            r#"<option value="{}" title="{}">{}</option>"#,
+            esc(&item.value),
+            esc(&item.description),
+            esc(&item.label)
+        );
     }
     out
 }
@@ -393,6 +426,14 @@ mod tests {
             .contains("<img>")
         );
         assert!(!options(&["<a>".into()]).contains("<a>"));
+        let opts = thinking_options(&[ThinkingOption {
+            value: "XHigh".into(),
+            label: "超高".into(),
+            description: "<description>".into(),
+        }]);
+        assert!(
+            opts.contains("超高") && opts.contains("XHigh") && opts.contains("&lt;description&gt;")
+        );
         assert!(
             !message(
                 &Message {
@@ -420,7 +461,16 @@ mod tests {
     fn controls_present() {
         let p = panel();
         for attr in [
-            "prompt", "secret", "thinking", "share", "model", "mode", "pending",
+            "prompt",
+            "secret",
+            "thinking",
+            "effort",
+            "share",
+            "model",
+            "mode",
+            "pending",
+            "yolo",
+            "yolo_badge",
         ] {
             assert!(p.contains(&format!("data-ui=\"{attr}\"")))
         }

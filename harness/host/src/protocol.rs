@@ -140,7 +140,8 @@ pub fn body(raw: &[u8]) -> Check<Value> {
         "key" => &["value"],
         "configure" => &["model", "mode", "thinking", "share"],
         "resume" => &["conversationId"],
-        "send" => &["text"],
+        "send" => &["text", "expectedMode"],
+        "enable_yolo" => &["confirmed"],
         "decide" => &["approvalId", "allow", "answer"],
         "clear_draft" => &["draftId"],
         _ => return Err(INVALID),
@@ -162,13 +163,14 @@ pub fn body(raw: &[u8]) -> Check<Value> {
     }
     for &field in fields {
         let Some(data) = map.get(field) else {
-            if action == "configure" || field == "answer" {
+            if action == "configure" || matches!(field, "answer" | "expectedMode") {
                 continue;
             }
             return Err(INVALID);
         };
         let valid = match field {
             "allow" | "share" => data.is_boolean(),
+            "confirmed" => data == true,
             "text" => valid_string(data, BODY_LIMIT),
             "answer" => valid_string(data, 8192),
             "value" => valid_string(data, 320),
@@ -318,6 +320,8 @@ mod tests {
             json!({"action":"new"}),
             json!({"action":"resume","conversationId":"id"}),
             json!({"action":"send","text":"你好"}),
+            json!({"action":"send","text":"检查","expectedMode":"Yolo"}),
+            json!({"action":"enable_yolo","confirmed":true}),
             json!({"action":"interrupt"}),
             json!({"action":"decide","approvalId":"a","allow":false}),
             json!({"action":"clear_draft","draftId":"b"}),
@@ -346,6 +350,8 @@ mod tests {
         for mut v in [
             json!({"action":"configure"}),
             json!({"action":"send","text":123}),
+            json!({"action":"enable_yolo"}),
+            json!({"action":"enable_yolo","confirmed":false}),
             json!({"action":"configure","path":"unexpected","mode":"Read"}),
             json!({"action":"key","value":"x","id":2}),
             json!({"action":"decide","approvalId":"A","allow":"false"}),

@@ -1,5 +1,5 @@
-//! Reproducible allowlist-based packager. Cargo and wasm-bindgen are the
-//! only external programs involved. No package manager or frontend toolchain.
+//! Allowlist-based packager. Uses Cargo, wasm-bindgen and the platform's
+//! packaging tools. No JavaScript package manager or frontend toolchain.
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::{
@@ -12,6 +12,8 @@ use std::{
 use zip::{ZipWriter, write::SimpleFileOptions};
 
 mod check;
+#[cfg(target_os = "macos")]
+mod macos;
 
 const ID: &str = "dsh-light-qwen-cloud";
 const ASSETS: &[&str] = &[
@@ -163,13 +165,14 @@ fn main() -> Result<()> {
                 "--debug-helper",
                 "--archive-only",
                 "--desktop",
+                "--macos",
             ]
             .contains(&arg.as_str()) =>
         {
             arg
         }
         _ => bail!(
-            "Usage: cargo run --manifest-path harness/pack/Cargo.toml -- [--client-only | --host-only | --debug-helper | --archive-only | --desktop]"
+            "Usage: cargo run --manifest-path harness/pack/Cargo.toml -- [--client-only | --host-only | --debug-helper | --archive-only | --desktop | --macos]"
         ),
     };
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -188,13 +191,22 @@ fn main() -> Result<()> {
     );
     let dist = root.join("dist");
     fs::create_dir_all(&dist)?;
+    if option == "--macos" {
+        #[cfg(target_os = "macos")]
+        macos::desktop(root, &dist, version, true)?;
+        #[cfg(not(target_os = "macos"))]
+        bail!("Build universal archives on macOS.");
+    }
     if option == "--desktop" {
+        #[cfg(target_os = "macos")]
+        return macos::desktop(root, &dist, version, false);
+        #[cfg(not(target_os = "macos"))]
         return desktop(root, &dist, version);
     }
     let temp = tempfile::tempdir_in(&dist)?;
     // A developer can have a live DSH profile linked to the unpacked
     // folder. The archive-only path never mutates that profile's binaries.
-    let folder = if option == "--archive-only" {
+    let folder = if matches!(option, "--archive-only" | "--macos") {
         temp.path().join(ID)
     } else {
         dist.join(ID)
@@ -247,19 +259,24 @@ fn main() -> Result<()> {
     } else {
         "release"
     };
-    let path = root.join("target").join(profile).join(&helper[4..]);
-    ensure!(
-        path.is_file(),
-        "Build the Rust helper first: cargo build --bin qwen-panel {}",
-        if profile == "release" {
-            "--release"
-        } else {
-            ""
-        }
-    );
-    fs::copy(&path, folder.join(helper)).context(
-        "Close any running Harness windows using this build before replacing the helper.",
-    )?;
+    if option == "--macos" {
+        #[cfg(target_os = "macos")]
+        macos::helper(root, &folder.join(helper))?;
+    } else {
+        let path = root.join("target").join(profile).join(&helper[4..]);
+        ensure!(
+            path.is_file(),
+            "Build the Rust helper first: cargo build --bin qwen-panel {}",
+            if profile == "release" {
+                "--release"
+            } else {
+                ""
+            }
+        );
+        fs::copy(&path, folder.join(helper)).context(
+            "Close any running Harness windows using this build before replacing the helper.",
+        )?;
+    }
     check::helper(&folder.join(helper))?;
     files.push(helper);
     let os = match env::consts::OS {
@@ -268,10 +285,14 @@ fn main() -> Result<()> {
         "macos" => "macOS",
         other => other,
     };
-    let arch = match env::consts::ARCH {
-        "x86_64" => "x64",
-        "aarch64" => "arm64",
-        other => other,
+    let arch = if option == "--macos" {
+        "universal"
+    } else {
+        match env::consts::ARCH {
+            "x86_64" => "x64",
+            "aarch64" => "arm64",
+            other => other,
+        }
     };
     let tag = if option == "--debug-helper" {
         "-debug"
@@ -285,6 +306,7 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(target_os = "macos"))]
 fn desktop(root: &Path, dist: &Path, version: &str) -> Result<()> {
     ensure!(
         cfg!(all(windows, target_arch = "x86_64")),
@@ -306,6 +328,9 @@ fn desktop(root: &Path, dist: &Path, version: &str) -> Result<()> {
         ("docs/user-guide.md", "docs/user-guide.md"),
         ("docs/images/welcome.png", "docs/images/welcome.png"),
         ("docs/images/usage.png", "docs/images/usage.png"),
+        ("docs/images/mac-welcome.png", "docs/images/mac-welcome.png"),
+        ("docs/images/effort.png", "docs/images/effort.png"),
+        ("docs/images/yolo.png", "docs/images/yolo.png"),
         ("docs/images/approval.png", "docs/images/approval.png"),
         ("harness/package/README.md", "harness/package/README.md"),
     ];

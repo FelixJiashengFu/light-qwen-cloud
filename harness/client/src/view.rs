@@ -31,11 +31,13 @@ enum Page {
     Chat,
     Settings,
     Records,
+    Yolo,
 }
 #[derive(Default)]
 struct Cache {
     current: String,
     models: Vec<String>,
+    effort_model: String,
     messages: Vec<u64>,
     history: Option<u64>,
     approval: String,
@@ -233,6 +235,7 @@ impl View {
             Page::Chat => "prompt",
             Page::Settings => "secret",
             Page::Records => "search",
+            Page::Yolo => "yolo_cancel",
         });
     }
 
@@ -379,6 +382,14 @@ impl View {
         self.hide("chat", other || page != Page::Chat);
         self.hide("records", other || page != Page::Records);
         self.hide("settings", other || page != Page::Settings);
+        self.hide("yolo", other || page != Page::Yolo);
+        self.btn(
+            "yolo_on",
+            blocked || s.project.is_empty() || s.session_id.is_empty(),
+        );
+        self.txt("yolo_project", if other { "" } else { &s.project });
+        self.hide("yolo_badge", s.mode != "Yolo");
+        attr(&self.root, "data-mode", &s.mode);
         self.hide("other", !other);
         for key in ["new", "records", "settings"] {
             self.btn(key, blocked)
@@ -488,6 +499,8 @@ impl View {
                 "使用新加坡个人版 Token Plan。"
             } else if s.project.is_empty() || s.mode == "Chat" {
                 "当前仅发送对话内容，不访问项目文件。"
+            } else if s.mode == "Yolo" {
+                "YOLO 已开启，自动读写和运行命令。"
             } else if s.mode == "Read" {
                 "只读模式下，读取文件前会请你确认。"
             } else {
@@ -499,6 +512,7 @@ impl View {
             match s.mode.as_str() {
                 "Chat" => "仅对话，不开放任何本地工具。",
                 "Read" => "只读分析，列目录、读取与搜索都需要确认。",
+                "Yolo" => "YOLO 会自动读写文件和执行命令，命令可以访问项目外的文件和网络。",
                 _ => "逐项确认，文件读写与命令运行都需先审批。",
             },
         );
@@ -514,8 +528,26 @@ impl View {
             }
             cache.models = s.models.clone()
         }
+        if cache.effort_model != s.model {
+            let options = tpl::thinking_options(&s.thinking_options);
+            for id in ["effort", "thinking"] {
+                if let Some(el) = self.el(id) {
+                    el.set_inner_html(&options);
+                    attr(&el, "title", &s.thinking_hint);
+                }
+            }
+            cache.effort_model = s.model.clone();
+            self.txt("thinking_hint", &s.thinking_hint);
+        }
+        let detail = s
+            .thinking_options
+            .iter()
+            .find(|item| item.value == s.thinking)
+            .map(|item| item.description.as_str())
+            .unwrap_or_default();
+        self.txt("thinking_detail", detail);
         if waiting {
-            for id in ["model", "mode", "thinking"] {
+            for id in ["model", "mode", "thinking", "effort"] {
                 if let Some(el) = self.el(id) {
                     flag(&el, "disabled", true);
                 }
@@ -523,15 +555,9 @@ impl View {
         } else {
             self.pick("model", &s.model, blocked);
             self.pick("mode", &s.mode, blocked);
-            self.pick(
-                "thinking",
-                if s.model == "auto" {
-                    "Default"
-                } else {
-                    &s.thinking
-                },
-                blocked || s.model == "auto",
-            );
+            for id in ["thinking", "effort"] {
+                self.pick(id, &s.thinking, blocked || s.thinking_options.len() <= 1);
+            }
         }
         self.hide("progress", !s.busy || approval.is_some());
         self.txt("progress_text", &s.status);
@@ -581,7 +607,10 @@ impl View {
         {
             input.set_value("")
         }
-        if matches!(action, "key" | "new" | "resume" | "workspace") {
+        if matches!(
+            action,
+            "key" | "new" | "resume" | "workspace" | "enable_yolo"
+        ) {
             self.last.borrow_mut().page = Page::Chat;
         }
     }
@@ -679,10 +708,23 @@ impl View {
             {
                 return;
             }
-            if matches!(key.as_str(), "model" | "mode" | "thinking")
+            if matches!(key.as_str(), "model" | "mode" | "thinking" | "effort")
                 && let Some(sel) = target.dyn_ref::<HtmlSelectElement>()
             {
-                app.act(self, json!({"action":"configure",(key):sel.value()}))
+                if key == "mode" && sel.value() == "Yolo" {
+                    if snap
+                        .as_ref()
+                        .is_none_or(|s| s.project.is_empty() || s.session_id.is_empty())
+                    {
+                        app.fail("请先跟随一个可信任的项目。");
+                        app.paint();
+                    } else {
+                        self.page(app, Page::Yolo);
+                    }
+                    return;
+                }
+                let field = if key == "effort" { "thinking" } else { &key };
+                app.act(self, json!({"action":"configure",(field):sel.value()}))
             } else if key == "share"
                 && let Some(el) = target.dyn_ref::<HtmlInputElement>()
             {
@@ -737,6 +779,9 @@ impl View {
         }
         match action.as_str() {
             "settings" | "connect" => self.page(app, Page::Settings),
+            "yolo_on" if self.last.borrow().page == Page::Yolo => {
+                app.act(self, json!({"action":"enable_yolo","confirmed":true}))
+            }
             "records" => self.page(app, Page::Records),
             "save" => {
                 let Some(secret) = self.input("secret") else {

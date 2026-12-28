@@ -95,6 +95,17 @@ pub fn helper(executable: &Path) -> Result<()> {
             "Private history must not be shared by default"
         );
         let expected = &snapshot["conversationId"];
+        let configure = json!({"action":"configure", "model":"qwen4-max", "thinking":"XHigh", "expectedSessionId":"test", "expectedConversationId":expected});
+        let changed = send(configure)?;
+        ensure!(
+            changed["snapshot"]["thinking"] == "XHigh",
+            "Effort not applied"
+        );
+        let yolo = json!({"action":"enable_yolo","confirmed":true,"expectedSessionId":"test","expectedConversationId":expected});
+        ensure!(
+            send(yolo.clone())?["snapshot"]["mode"] == "Yolo",
+            "YOLO unavailable"
+        );
         let foreign = send(
             json!({"action":"new","expectedSessionId":"other","expectedConversationId":expected}),
         )?;
@@ -105,6 +116,10 @@ pub fn helper(executable: &Path) -> Result<()> {
         ensure!(
             fresh["ok"] == true && fresh["snapshot"]["conversationId"] != *expected,
             "New conversation failed"
+        );
+        ensure!(
+            fresh["snapshot"]["mode"] == "Review" && send(yolo)?["ok"] == false,
+            "YOLO grant escaped the previous conversation"
         );
         let stale = send(create)?;
         ensure!(
@@ -130,7 +145,7 @@ pub fn helper(executable: &Path) -> Result<()> {
         .join()
         .map_err(|_| anyhow::anyhow!("Smoke test worker failed"))??;
     println!(
-        "Offline check passed: project binding, draft, private history, stale windows and EOF."
+        "Offline check passed: project, draft, private history, effort, YOLO reset, stale windows and EOF."
     );
     Ok(())
 }
@@ -144,6 +159,12 @@ pub fn archive(root: &Path, files: &[&str], zip: &Path) -> Result<()> {
     for &file in files {
         let name = format!("{}/{file}", super::ID);
         let mut entry = archive.by_name(&name)?;
+        if file.ends_with("/qwen-panel") {
+            ensure!(
+                entry.unix_mode().is_some_and(|mode| mode & 0o111 == 0o111),
+                "Missing executable permissions on {file}"
+            );
+        }
         let source = fs::read(root.join(file))?;
         ensure!(
             entry.size() == source.len() as u64,

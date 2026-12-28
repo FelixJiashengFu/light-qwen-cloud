@@ -1,4 +1,4 @@
-//! Explicitly approved commands execute with the current user's privileges.
+//! Reviewed and YOLO commands execute with the current user's privileges.
 //! No credential is copied into the environment. A process group/job owns
 //! descendants and is dropped on timeout, cancellation or normal completion.
 use anyhow::{Context, Result};
@@ -90,6 +90,36 @@ async fn drain(mut stream: impl AsyncRead + Unpin) -> std::io::Result<String> {
     Ok(text)
 }
 
+// Finder-started apps often inherit only the system PATH. Append common
+// install locations without sourcing login scripts or forwarding other env vars.
+#[cfg(target_os = "macos")]
+fn mac_path(path: &std::ffi::OsStr, home: Option<&Path>) -> Result<std::ffi::OsString> {
+    use std::path::PathBuf;
+    let mut paths: Vec<_> = std::env::split_paths(path)
+        .filter(|p| p.is_absolute())
+        .collect();
+    for dir in [
+        "/usr/bin",
+        "/bin",
+        "/usr/sbin",
+        "/sbin",
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+    ]
+    .into_iter()
+    .map(PathBuf::from)
+    .chain(
+        home.filter(|h| h.is_absolute())
+            .into_iter()
+            .flat_map(|h| [h.join(".cargo/bin"), h.join(".local/bin")]),
+    ) {
+        if !paths.contains(&dir) && !dir.as_os_str().as_encoded_bytes().contains(&b':') {
+            paths.push(dir);
+        }
+    }
+    Ok(std::env::join_paths(paths)?)
+}
+
 pub async fn run(root: &Path, command: &str) -> Result<String> {
     #[cfg(windows)]
     let mut process = {
@@ -146,6 +176,14 @@ pub async fn run(root: &Path, command: &str) -> Result<String> {
             process.env(name, v);
         }
     }
+    #[cfg(target_os = "macos")]
+    process.env(
+        "PATH",
+        mac_path(
+            &std::env::var_os("PATH").unwrap_or_default(),
+            std::env::var_os("HOME").as_deref().map(Path::new),
+        )?,
+    );
     let mut child = process
         .current_dir(root)
         .stdin(Stdio::null())
@@ -178,6 +216,33 @@ pub async fn run(root: &Path, command: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_gui_commands_keep_absolute_paths_and_find_developer_tools() -> Result<()> {
+        let path = mac_path(
+            "/custom/bin::.:/bin".as_ref(),
+            Some(Path::new("/Users/Demo")),
+        )?;
+        let paths = std::env::split_paths(&path).collect::<Vec<_>>();
+        assert_eq!(paths[0], Path::new("/custom/bin"));
+        assert!(paths.iter().all(|p| p.is_absolute()));
+        assert_eq!(
+            paths
+                .iter()
+                .filter(|p| p.as_path() == Path::new("/bin"))
+                .count(),
+            1
+        );
+        for dir in [
+            "/usr/bin",
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            "/Users/Demo/.cargo/bin",
+        ] {
+            assert!(paths.contains(&dir.into()));
+        }
+        Ok(())
+    }
     #[tokio::test]
     async fn command_outputs_are_collected() -> Result<()> {
         let d = tempfile::tempdir()?;

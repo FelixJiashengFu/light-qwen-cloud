@@ -3,7 +3,7 @@
 use crate::{
     access::{has_plan_key, redact},
     controller::Controller,
-    model::{MODELS, Role, short},
+    model::{MODELS, Mode, Role, Thinking, short},
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
@@ -61,10 +61,14 @@ impl Panel {
         }
         messages.reverse();
         let project = chat.project.as_deref().and_then(Path::to_str).unwrap_or("");
+        let choices: Vec<_> = Thinking::options(&app.prefs.model).iter().map(|level| {
+            json!({"value":level, "label":level.label(), "description":level.description(&app.prefs.model)})
+        }).collect();
         json!({"ok":true,"snapshot":{
             "revision":app.revision,"project":project,"sessionId":self.session,
             "configured":app.access.configured(),"source":app.access.source,
             "models":MODELS,"model":app.prefs.model,"mode":app.prefs.mode,"thinking":app.prefs.thinking,"share":self.shared,
+            "thinkingOptions":choices,"thinkingHint":Thinking::hint(&app.prefs.model),
             "busy":app.busy(),"status":app.status,"warning":app.warning,
             "conversationId":chat.id,"title":chat.title,"messages":messages,"usage":chat.usage,
             "history":&app.history[..app.history.len().min(200)],"draft":self.draft,"draftId":self.draft_id,
@@ -107,10 +111,11 @@ impl Panel {
             "configure" => {
                 let mut p = self.controller.prefs.clone();
                 if let Some(model) = v.get("model") {
-                    p.model = model.as_str().context("模型名称无效。")?.into();
+                    p.select_model(model.as_str().context("模型名称无效。")?);
                 }
                 if let Some(mode) = v.get("mode") {
                     p.mode = serde_json::from_value(mode.clone()).context("未知操作模式。")?;
+                    ensure!(p.mode != Mode::Yolo, "请先在侧栏确认 YOLO 风险。");
                 }
                 if let Some(t) = v.get("thinking") {
                     p.thinking = serde_json::from_value(t.clone()).context("未知思考模式。")?;
@@ -127,6 +132,13 @@ impl Panel {
                     self.shared = b;
                 }
             }
+            "enable_yolo" => {
+                ensure!(
+                    !self.session.is_empty() && v["confirmed"] == true,
+                    "请在已绑定的项目确认 YOLO 风险。"
+                );
+                self.controller.enable_yolo(self.controller.chat.id)?;
+            }
             "new" => {
                 self.controller.new_chat()?;
                 self.clear_sharing();
@@ -137,6 +149,14 @@ impl Panel {
                 self.clear_sharing();
             }
             "send" => {
+                // A second window may have changed permissions on the same chat.
+                let mode = self.controller.prefs.mode;
+                if mode == Mode::Yolo || v.get("expectedMode").is_some() {
+                    ensure!(
+                        v["expectedMode"] == json!(mode),
+                        "项目权限已改变，请先核对再发送。"
+                    );
+                }
                 self.controller.send(get("text")?)?;
             }
             "interrupt" => self.controller.stop()?,
@@ -252,6 +272,59 @@ impl Panel {
 mod tests {
     use super::*;
     use crate::storage::Store;
+    #[test]
+    fn panel_enforces_per_model_options_and_conversation_bound_yolo() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut panel = Panel::new(Controller::open(
+            Store::at(tmp.path().join("data"))?,
+            false,
+        )?);
+        panel.handle(&json!({"action":"workspace","path":tmp.path(),"sessionId":"s"}))?;
+        let id = panel.controller.chat.id;
+        let bind = |mut data: Value| {
+            data["expectedConversationId"] = json!(id);
+            data["expectedSessionId"] = json!("s");
+            data
+        };
+        let p = panel.handle(&bind(
+            json!({"action":"configure","model":"glm-5.4","thinking":"Max"}),
+        ))?;
+        assert_eq!(
+            p["snapshot"]["thinkingOptions"].as_array().unwrap().len(),
+            4
+        );
+        assert!(
+            panel
+                .handle(&bind(json!({"action":"configure","thinking":"Off"})))
+                .is_err()
+        );
+        let p = panel.handle(&bind(json!({"action":"configure","model":"auto"})))?;
+        assert_eq!(p["snapshot"]["thinking"], "Default");
+        let p = panel.handle(&bind(json!({"action":"configure","model":"glm-5.4"})))?;
+        assert_eq!(p["snapshot"]["thinking"], "Max");
+        for req in [
+            json!({"action":"configure","mode":"Yolo"}),
+            json!({"action":"enable_yolo"}),
+            json!({"action":"enable_yolo","confirmed":false}),
+        ] {
+            assert!(panel.handle(&bind(req)).is_err());
+        }
+        let grant = bind(json!({"action":"enable_yolo","confirmed":true}));
+        let p = panel.handle(&grant)?;
+        assert_eq!(p["snapshot"]["mode"], "Yolo");
+        let err = panel
+            .handle(&bind(
+                json!({"action":"send","text":"test","expectedMode":"Review"}),
+            ))
+            .unwrap_err();
+        assert!(err.to_string().contains("权限"));
+        assert!(!panel.controller.busy());
+        let p =
+            panel.handle(&json!({"action":"workspace","path":tmp.path(),"sessionId":"other"}))?;
+        assert_eq!(p["snapshot"]["mode"], "Review");
+        assert!(panel.handle(&grant).is_err());
+        Ok(())
+    }
     #[test]
     fn no_automatic_spending_or_transcript_leakage() -> Result<()> {
         let dir = tempfile::tempdir()?;

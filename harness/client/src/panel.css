@@ -165,6 +165,16 @@
 .lqc .lqc-ext:hover {text-decoration:underline}
 .lqc .lqc-ext svg {width:14px;height:14px}
 .lqc .lqc-foot .lqc-ext {font-size:11px;color:var(--muted)}
+.lqc[data-mode=Yolo] .lqc-shortcut {display:none}
+@container lqc (width < 390px) {
+    .lqc .lqc-shortcut {display:none}
+}
+.lqc .lqc-effort {display:flex;gap:6px;align-items:center;font-size:12px;color:var(--muted)}
+.lqc .lqc-effort select {height:26px;padding:2px 4px;color:var(--ink)}
+.lqc .lqc-risk,.lqc[data-mode=Yolo] select[data-ui=mode] {color:var(--bad);font-weight:600}
+.lqc[data-mode=Yolo] select[data-ui=mode] {background:color-mix(in srgb,var(--bad) 8%,var(--paper));border-color:var(--bad)}
+.lqc .lqc-destructive,.lqc .lqc-destructive:enabled:hover {background:light-dark(#ab2340,#882038);color:white}
+.lqc [data-ui=yolo_project] {overflow-wrap:anywhere}
 .lqc .lqc-subhead {flex:none;gap:6px;padding:9px var(--pad);padding-left:calc(var(--pad) - 6px)}
 .lqc .lqc-subhead h2 {font-size:15px}
 .lqc .lqc-block {padding:14px 0;display:flex;flex-direction:column;gap:8px}

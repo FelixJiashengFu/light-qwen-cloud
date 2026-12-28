@@ -3,7 +3,7 @@
 use anyhow::{Result, ensure};
 use chrono::{Local, Utc};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::{collections::BTreeMap, path::PathBuf};
 use uuid::Uuid;
 
 pub const BASE: &str = "https://token-plan.maas.qwencloudapi.com/compatible-mode/v1";
@@ -70,13 +70,24 @@ pub enum Mode {
     Read,
     #[default]
     Review,
+    /// Explicit, temporary grant for one interactive conversation.
+    Yolo,
 }
 impl Mode {
+    pub fn can_write(self) -> bool {
+        matches!(self, Self::Review | Self::Yolo)
+    }
+    pub fn reset_yolo(&mut self) {
+        if *self == Self::Yolo {
+            *self = Self::Review;
+        }
+    }
     pub fn label(self) -> &'static str {
         match self {
             Self::Chat => "仅对话",
             Self::Read => "只读分析",
             Self::Review => "逐项确认",
+            Self::Yolo => "YOLO",
         }
     }
     pub fn note(self) -> &'static str {
@@ -84,26 +95,12 @@ impl Mode {
             Self::Chat => "只发送对话，不开放项目工具。",
             Self::Read => "仅提供目录、读文件与搜索工具，每次读取前确认。",
             Self::Review => "每次读写文件或运行命令前，由你确认。",
+            Self::Yolo => "本次对话自动读写文件和执行命令，风险较高。",
         }
     }
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Thinking {
-    #[default]
-    Default,
-    On,
-    Off,
-}
-impl Thinking {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Default => "跟随模型",
-            Self::On => "开启思考",
-            Self::Off => "关闭思考",
-        }
-    }
-}
+pub use crate::thinking::Thinking;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -111,6 +108,8 @@ pub struct Preferences {
     pub model: String,
     pub mode: Mode,
     pub thinking: Thinking,
+    /// Inactive model selections. Keep the active scalar for 0.1.x settings.
+    pub thinking_by_model: BTreeMap<String, Thinking>,
     pub max_rounds: u32,
     pub max_output: u32,
     pub token_stop: u64,
@@ -127,6 +126,7 @@ impl Default for Preferences {
             model: "auto".into(),
             mode: Mode::Review,
             thinking: Thinking::Default,
+            thinking_by_model: BTreeMap::new(),
             max_rounds: 12,
             max_output: 8192,
             token_stop: 0,
@@ -140,10 +140,37 @@ impl Default for Preferences {
     }
 }
 impl Preferences {
+    pub fn select_model(&mut self, model: &str) {
+        if self.model == model {
+            return;
+        }
+        if self.thinking != Thinking::Default {
+            self.thinking_by_model
+                .insert(self.model.clone(), self.thinking);
+        }
+        self.model = model.to_owned();
+        self.thinking = self.thinking_by_model.remove(model).unwrap_or_default();
+    }
+    pub(crate) fn normalize_loaded(&mut self) {
+        self.mode.reset_yolo();
+        // Older clients allowed an invalid switch (e.g. Off on GLM-5.3).
+        if !Thinking::options(&self.model).contains(&self.thinking) {
+            self.thinking = Thinking::Default;
+        }
+        self.thinking_by_model.retain(|model, choice| {
+            model != &self.model
+                && MODELS.contains(&model.as_str())
+                && Thinking::options(model).contains(choice)
+        });
+    }
     pub fn validate(&self) -> Result<()> {
         ensure!(
             MODELS.contains(&self.model.as_str()),
             "请从个人套餐的模型列表中选择。"
+        );
+        ensure!(
+            Thinking::options(&self.model).contains(&self.thinking),
+            "此模型不支持该推理强度，请重新选择。"
         );
         ensure!(
             (1..=32).contains(&self.max_rounds),

@@ -90,7 +90,8 @@ impl Desktop {
             Overlay::Manage(_) => ("管理会话", 460.),
             Overlay::Approval => ("确认操作", 610.),
             Overlay::Mode => ("项目权限", 460.),
-            Overlay::Thinking => ("思考设置", 435.),
+            Overlay::Yolo(_) => ("开启 YOLO 模式？", 462.),
+            Overlay::Thinking => ("推理强度", 454.),
             Overlay::Guide => ("使用指南", 515.),
         };
         let bounds = ctx.content_rect();
@@ -99,7 +100,14 @@ impl Desktop {
             .inner_margin(23)
             .fill(c.card)
             .stroke(Stroke::new(1., c.edge));
-        let id = Id::unique(("dialog", std::mem::discriminant(&kind)));
+        // egui remembers the last measured area. The short Auto hint and
+        // the no-project prompt must not constrain their full-size variants.
+        let variant = match kind {
+            Overlay::Thinking => Thinking::options(&self.app.prefs.model).len(),
+            Overlay::Yolo(_) => usize::from(self.app.chat.project.is_some()),
+            _ => 0,
+        };
+        let id = Id::unique(("dialog", std::mem::discriminant(&kind), variant));
         let area = Modal::default_area(id)
             .default_size(vec2(w + 48., (bounds.height() - 32.).clamp(300., 740.)));
         let show = Modal::new(id)
@@ -133,6 +141,7 @@ impl Desktop {
                             Overlay::Usage => self.usage_dialog(ui, c),
                             Overlay::Mode => self.permissions(ui, c),
                             Overlay::Thinking => self.thinking(ui, c),
+                            Overlay::Yolo(id) => self.confirm_yolo(ui, c, id),
                             Overlay::Project => self.projects(ui, c),
                             Overlay::Manage(id) => self.manage(ui, c, id),
                             Overlay::Delete(id) => self.remove_dialog(ui, c, id),
@@ -177,12 +186,16 @@ impl Desktop {
         if key.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !self.ime {
             self.save_key();
         }
-        if cfg!(windows) {
+        if cfg!(any(windows, target_os = "macos")) {
             ui.checkbox(
                 &mut self.save_secret,
-                RichText::new("使用 Windows 当前用户加密保存")
-                    .color(c.hint)
-                    .size(13.5),
+                RichText::new(if cfg!(target_os = "macos") {
+                    "保存到系统钥匙串"
+                } else {
+                    "使用 Windows 当前用户加密保存"
+                })
+                .color(c.hint)
+                .size(13.5),
             );
         }
         ui.horizontal(|ui| {
@@ -233,16 +246,18 @@ impl Desktop {
         ) {
             self.open(Overlay::Mode);
         }
-        if self.app.prefs.model != "auto"
-            && row(
-                ui,
-                c,
-                Glyph::Layers,
-                "思考设置",
-                self.app.prefs.thinking.label(),
-                false,
-            )
-        {
+        if row(
+            ui,
+            c,
+            Glyph::Layers,
+            "推理强度",
+            if self.app.prefs.model == "auto" {
+                "Auto · 选择具体模型后可调节"
+            } else {
+                self.app.prefs.thinking.label()
+            },
+            false,
+        ) {
             self.open(Overlay::Thinking);
         }
         if row(
@@ -296,7 +311,7 @@ impl Desktop {
             ),
             (
                 "2   选择项目",
-                "只打开你信任的文件夹。默认每次读写和运行命令前都需要你确认。命令以当前用户权限运行，可以访问项目以外的内容。",
+                "只打开你信任的文件夹。默认逐项确认。YOLO 会自动读写和执行命令，限当前对话。命令以当前用户权限运行，可以访问项目以外的内容。",
             ),
             (
                 "3   继续会话",
@@ -308,7 +323,11 @@ impl Desktop {
             ),
             (
                 "快捷键",
-                "Ctrl + N  新对话      Ctrl + O  选择项目      Ctrl + B  侧栏\nCtrl + ,  设置      Shift + Enter  换行      Esc  关闭弹窗",
+                if cfg!(target_os = "macos") {
+                    "⌘ N  新对话      ⌘ O  选择项目      ⌘ B  侧栏\n⌘ ,  设置      Shift + Enter  换行      Esc  关闭弹窗"
+                } else {
+                    "Ctrl + N  新对话      Ctrl + O  选择项目      Ctrl + B  侧栏\nCtrl + ,  设置      Shift + Enter  换行      Esc  关闭弹窗"
+                },
             ),
         ] {
             title(ui, c, s);
@@ -355,8 +374,7 @@ impl Desktop {
                 self.app.prefs.model == model,
             ) {
                 let mut p = self.app.prefs.clone();
-                p.model = model.to_string();
-                p.thinking = Thinking::Default;
+                p.select_model(model);
                 self.settings(ui.ctx(), p);
             }
         }
@@ -366,15 +384,12 @@ impl Desktop {
         }
     }
     fn permissions(&mut self, ui: &mut Ui, c: Palette) {
-        info(
-            ui,
-            c,
-            "选择本次对话可用的工具。已保存的设置也会用于新对话。",
-        );
+        info(ui, c, "YOLO 只对当前对话生效。其他选项会保留到下次使用。");
         for (mode, g) in [
             (Mode::Chat, Glyph::Chat),
             (Mode::Read, Glyph::Eye),
             (Mode::Review, Glyph::Shield),
+            (Mode::Yolo, Glyph::Terminal),
         ] {
             if row(
                 ui,
@@ -384,6 +399,14 @@ impl Desktop {
                 mode.note(),
                 self.app.prefs.mode == mode,
             ) {
+                if mode == Mode::Yolo {
+                    if self.app.prefs.mode == Mode::Yolo {
+                        self.close();
+                    } else {
+                        self.open(Overlay::Yolo(self.app.chat.id));
+                    }
+                    return;
+                }
                 let mut p = self.app.prefs.clone();
                 p.mode = mode;
                 self.settings(ui.ctx(), p);
@@ -396,23 +419,79 @@ impl Desktop {
             "命令以当前用户的权限运行。请核对完整命令、目标路径和可能发送到云端的内容。",
         );
     }
-    fn thinking(&mut self, ui: &mut Ui, c: Palette) {
+    fn confirm_yolo(&mut self, ui: &mut Ui, c: Palette, id: Uuid) {
+        let Some(path) = self.app.chat.project.as_deref() else {
+            info(
+                ui,
+                c,
+                "请先选择可信任的项目。选好后，核对路径再决定是否开启。",
+            );
+            if wide(ui, c, "选择项目文件夹", Some(Glyph::Folder), Kind::Primary) {
+                self.pick_project();
+                if self.app.chat.project.is_some() {
+                    self.open(Overlay::Yolo(self.app.chat.id));
+                }
+            }
+            return;
+        };
+        title(ui, c, "当前项目");
+        ui.label(
+            RichText::new(path.display().to_string())
+                .monospace()
+                .size(13.)
+                .color(c.hint),
+        );
+        thin(ui, c);
+        ui.label(
+            RichText::new("发送任务后，模型可以自动读写文件、执行命令，无需逐项确认。")
+                .font(font(14., true))
+                .color(c.danger),
+        );
         info(
             ui,
             c,
-            "思考设置会影响响应时间与消耗。模型切换后恢复默认值。",
+            "命令使用你的系统权限，可访问项目外的文件和网络。工具结果会发送给模型，停止任务不会撤销已完成的操作。",
         );
-        for (t, d) in [
-            (Thinking::Default, "使用模型自身的默认策略"),
-            (Thinking::On, "请求模型开启推理"),
-            (Thinking::Off, "请求模型直接回复"),
-        ] {
+        info(
+            ui,
+            c,
+            "仅限当前对话。新建或切换对话、切换项目、重启应用后恢复逐项确认。",
+        );
+        ui.add_space(6.);
+        ui.horizontal(|ui| {
+            if btn(ui, c, "取消", None, Kind::Border, 100.) {
+                self.close();
+            }
+            if btn(
+                ui,
+                c,
+                "仅本次对话开启 YOLO",
+                Some(Glyph::Terminal),
+                Kind::Destructive,
+                218.,
+            ) {
+                self.change(|app| app.enable_yolo(id));
+            }
+        });
+    }
+    fn thinking(&mut self, ui: &mut Ui, c: Palette) {
+        let model = self.app.prefs.model.clone();
+        title(ui, c, &model);
+        info(ui, c, Thinking::hint(&model));
+        if model == "auto" {
+            if wide(ui, c, "选择具体模型", Some(Glyph::Model), Kind::Primary) {
+                self.open(Overlay::Models);
+            }
+            return;
+        }
+        ui.spacing_mut().item_spacing.y = 3.;
+        for &t in Thinking::options(&model) {
             if row(
                 ui,
                 c,
                 Glyph::Layers,
                 t.label(),
-                d,
+                &t.description(&model),
                 self.app.prefs.thinking == t,
             ) {
                 let mut p = self.app.prefs.clone();
@@ -420,7 +499,8 @@ impl Desktop {
                 self.settings(ui.ctx(), p);
             }
         }
-        info(ui, c, "具体支持以服务端为准。界面只显示模型的最终回复。");
+        thin(ui, c);
+        info(ui, c, "各模型分别记住选择，下次发送时生效。");
     }
     fn projects(&mut self, ui: &mut Ui, c: Palette) {
         info(

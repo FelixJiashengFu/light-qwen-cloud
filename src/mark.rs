@@ -1,4 +1,4 @@
-//! A rounded Q with a four-point glint. Shared by the app and Windows icon.
+//! A rounded Q with a four-point glint. Shared by the UI, Windows resources and macOS icon.
 pub fn rgba(size: u32) -> Vec<u8> {
     let mut raw = Vec::with_capacity((size * size * 4) as usize);
     let samples = if size > 96 { 2 } else { 4 };

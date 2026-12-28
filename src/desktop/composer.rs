@@ -85,14 +85,20 @@ impl Desktop {
             if go || (res.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !self.ime) {
                 self.save_key();
             }
-            if cfg!(windows) {
+            if cfg!(any(windows, target_os = "macos")) {
                 let mut check = sub(ui, rect(x + 2., y + 58., w - 140., 31.), "remember");
                 check
                     .add(Checkbox::new(
                         &mut self.save_secret,
-                        RichText::new("在本机加密保存").size(13.).color(c.hint),
+                        RichText::new(if cfg!(target_os = "macos") {
+                            "保存到系统钥匙串"
+                        } else {
+                            "在本机加密保存"
+                        })
+                        .size(13.)
+                        .color(c.hint),
                     ))
-                    .on_hover_text("使用 Windows 当前用户的系统加密。未勾选时只在本次运行中使用。");
+                    .on_hover_text("只保存桌面版的密钥。未勾选时只在本次运行中使用。");
             } else {
                 line(
                     &p,
@@ -268,6 +274,7 @@ impl Desktop {
             Mode::Chat => Glyph::Chat,
             Mode::Read => Glyph::Eye,
             Mode::Review => Glyph::Shield,
+            Mode::Yolo => Glyph::Terminal,
         };
         let model = self.app.prefs.model.clone();
         let model_name = if model == "auto" {
@@ -279,7 +286,9 @@ impl Desktop {
         let width = if model == "auto" {
             93.
         } else {
-            (model_name.chars().count() as f32 * 7.4 + 58.).min(238.)
+            (model_name.chars().count() as f32 * 7.4 + 58.)
+                .min(238.)
+                .min((r.width() - 310.).max(110.))
         };
         let config = rect(l, y - 16., width, 32.);
         if choice(ui, c, config, Glyph::Model, &model_name, true) {
@@ -291,14 +300,21 @@ impl Desktop {
             self.open(Overlay::Mode);
         }
         l = config.right() + 5.;
-        if model != "auto"
-            && l + 115. < r.right() - 65.
+        let level = self.app.prefs.thinking;
+        let effort = if model == "auto" || level == Thinking::Default {
+            "推理强度".to_owned()
+        } else if matches!(level, Thinking::On | Thinking::Off) {
+            level.label().to_owned()
+        } else {
+            format!("推理 · {}", level.label())
+        };
+        if l + 123. < r.right() - 52.
             && choice(
                 ui,
                 c,
-                rect(l, y - 16., 112., 32.),
+                rect(l, y - 16., 123., 32.),
                 Glyph::Layers,
-                self.app.prefs.thinking.label(),
+                &effort,
                 false,
             )
         {
@@ -386,22 +402,36 @@ impl Desktop {
             &p,
             pos2(r.right() - 5., bottom),
             Align2::RIGHT_CENTER,
-            "Enter 发送    Shift + Enter 换行",
+            if mode == Mode::Yolo {
+                "YOLO · 自动执行"
+            } else {
+                "Enter 发送    Shift + Enter 换行"
+            },
             12.,
-            false,
-            c.soft,
+            mode == Mode::Yolo,
+            if mode == Mode::Yolo { c.danger } else { c.soft },
         );
     }
 }
 fn choice(ui: &mut Ui, c: Palette, r: Rect, g: Glyph, label: &str, accent: bool) -> bool {
     let res = hit(ui, r, ("choice", label));
-    let color = if accent { c.accent } else { c.hint };
+    let danger = matches!(g, Glyph::Terminal);
+    let color = if danger {
+        c.danger
+    } else if accent {
+        c.accent
+    } else {
+        c.hint
+    };
     let p = ui.painter();
     paint_box(
         p,
         r,
         9,
-        if res.hovered() {
+        if danger {
+            c.danger
+                .gamma_multiply(if res.hovered() { 0.19 } else { 0.10 })
+        } else if res.hovered() {
             c.hover
         } else if accent {
             c.tint

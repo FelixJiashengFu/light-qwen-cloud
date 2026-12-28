@@ -3,7 +3,7 @@
 //! https://docs.qwencloud.com/api-reference/chat/openai-chat
 use crate::{
     access::{Secret, redact},
-    model::{BASE, Event, Preferences, Thinking, Usage},
+    model::{BASE, Event, Preferences, Usage},
 };
 use anyhow::{Result, anyhow, bail, ensure};
 use reqwest::{Client, StatusCode, redirect, retry};
@@ -332,9 +332,7 @@ pub fn request_body(prefs: &Preferences, messages: &[Value], tools: &[Value]) ->
     if !tools.is_empty() {
         body["tools"] = json!(tools)
     }
-    if prefs.model != "auto" && prefs.thinking != Thinking::Default {
-        body["enable_thinking"] = json!(prefs.thinking == Thinking::On);
-    }
+    prefs.thinking.apply(&prefs.model, &mut body);
     body
 }
 pub fn scrub_error(err: &anyhow::Error) -> String {
@@ -344,6 +342,7 @@ pub fn scrub_error(err: &anyhow::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::Thinking;
     #[test]
     fn fixed_endpoint_and_auto() {
         let p = Preferences {
@@ -355,6 +354,7 @@ mod tests {
         for k in [
             "enable_thinking",
             "thinking_budget",
+            "reasoning_effort",
             "tool_choice",
             "tools",
             "api_key",

@@ -11,15 +11,16 @@
 | state | 无 | 取当前快照。面板可见时轮询。 |
 | workspace | sessionId 字符串 | 宿主解析为 path 字符串和 sessionId 传给子进程。每次需要跟随当前项目时调用，重复传同一项目不会清空会话。 |
 | key | value 字符串 | 只在当前进程使用。空字符串清除。 |
-| configure | model 字符串或 mode 字符串或 thinking 字符串或 share 布尔值，都是可选字段 | 配置个人套餐。share 表示允许绑定会话的主聊天读取当前对话正文，默认关闭。 |
+| configure | model 字符串或 mode 字符串或 thinking 字符串或 share 布尔值，都是可选字段。不能用 configure 开启 YOLO | 配置个人套餐。share 表示允许绑定会话的主聊天读取当前对话正文，默认关闭。 |
 | new | 无 | 当前项目新建会话。 |
 | resume | conversationId 字符串 | 选择当前项目的本机记录。 |
-| send | text 字符串 | 只有用户在面板确认发送后调用。 |
+| enable_yolo | confirmed 必须为 true | 先核对项目并确认风险。要求非空的绑定会话，授权仅限当前对话。 |
+| send | text、expectedMode 字符串 | 用户在面板主动发送时携带当前显示的权限模式。YOLO 不能省略 expectedMode，权限不符时拒绝。 |
 | interrupt | 无 | 停止。 |
 | decide | approvalId 字符串、allow 布尔值、answer 字符串 | 允许一次、回复提问或拒绝。 |
 | clear_draft | draftId 字符串 | 用户已接收或放弃来自工具的草稿。 |
 
-成功响应示例（省略宿主配对用的数字 id）。`revision` 递增，轮询时忽略过期响应。空字符串指无内容。模型列表由助手进程提供。mode 可选 Chat、Read、Review，thinking 可选 Default、On、Off。问题 approval.question 为 true 时需用户填非空 answer。普通决定 answer 可省略。
+成功响应示例（省略宿主配对用的数字 id）。`revision` 递增，轮询时忽略过期响应。空字符串指无内容。模型列表由助手进程提供。mode 可选 Chat、Read、Review。只有单独调用 enable_yolo 后才会出现 Yolo。thinking 使用快照 thinkingOptions 中当前模型允许的 value。候选有 Default、On、Off、Low、Medium、High、XHigh 和 Max。thinkingHint 解释当前模型的限制，切换模型会恢复上次选择。问题 approval.question 为 true 时需用户填非空 answer。普通决定 answer 可省略。
 
 ```json
 {
@@ -28,6 +29,8 @@
     "revision":4, "project":"D:\\demo","sessionId":"host-abc",
     "configured":true,"source":"环境变量",
     "models":["auto","qwen4-max"],"model":"auto","mode":"Review","thinking":"Default","share":false,
+    "thinkingOptions":[{"value":"Default","label":"跟随模型","description":"使用服务端默认设置"}],
+    "thinkingHint":"Auto 由平台路由。请先选择具体模型，再调节推理强度。",
     "busy":false,"status":"就绪",
     "conversationId":"uuid","title":"新对话",
     "messages":[{"role":"user","text":"你好","at":1798000000000},{"role":"assistant","text":"你好","at":1798000000000}],

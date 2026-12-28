@@ -9,7 +9,8 @@
 | 传输 | HTTPS，POST `https://token-plan.maas.qwencloudapi.com/compatible-mode/v1/chat/completions` |
 | 认证 | 专属密钥仅用于请求头。拒绝普通按量密钥，不跟随重定向 |
 | 输出 | 解析 SSE 增量，按 index 合并工具参数，收到完整结束标记后才提出操作 |
-| 模型 | 8 个 Qwen 选项（含 Auto）、3 个 GLM、6 个 DeepSeek。Auto 省略 tool_choice、thinking_budget 和思考开关 |
+| 模型 | 8 个 Qwen 选项（含 Auto）、3 个 GLM、6 个 DeepSeek。Auto 省略 tool_choice、thinking_budget、reasoning_effort 和思考开关 |
+| 推理 | [模型能力表](../src/thinking.rs) 同时驱动桌面、侧栏及请求编码。GLM-5.3/5.4 不发送关闭思考。Qwen3.7 使用预算，其余自选模型用有效的 reasoning_effort，二者互斥。[对照表](user-guide.md#effort) |
 | 用量 | 读取 prompt_tokens 与 completion_tokens。计量缺失时标记未知，启用阈值后暂停下一次请求 |
 | 错误 | 区分密钥、模型权限、额度、限流和超时。失败任务不自动重发 |
 
@@ -19,18 +20,18 @@
 
 ## 模块与数据流
 
-- [桌面入口](../src/main.rs) 使用 [eframe](https://docs.rs/eframe/0.38.0/eframe/trait.App.html) 和 egui。Windows 上使用系统字体。Markdown 排版、首屏图形和审批卡均在本机绘制。
+- [桌面入口](../src/main.rs) 使用 [eframe](https://docs.rs/eframe/0.38.0/eframe/trait.App.html) 和 egui。两端使用系统字体。macOS 读取系统字体集合，按 PostScript 名称选取简体字形和字重，找不到固定路径的苹方时回退到冬青黑体等字体。Markdown 排版、首屏图形和审批卡均在本机绘制。
 - [Controller](../src/controller.rs) 维护当前工作区、会话、用量和审批。[Agent](../src/agent.rs) 只运行本人提交的一轮任务。工具结果与推理仅用于本轮必要的上下文。重开会话从可见问答正文接续，必要时重新读取文件。
 - [传输](../src/cloud.rs) 使用 [reqwest](https://docs.rs/reqwest/0.13.5/reqwest/struct.ClientBuilder.html)。正式构建锁定专属域名，回环地址只存在于单元测试构建中并要求使用固定合成凭证。
-- [项目工具](../src/actions.rs) 依次等待指定操作 ID 的决定。文件工具限定项目相对路径。精确替换前核对原文，内容不同即取消。命令以所选项目为工作目录，以当前用户的权限运行，最长 120 秒。
-- [密钥管理](../src/access.rs) 默认仅使用内存，Windows 可选 [DPAPI 用户加密](https://learn.microsoft.com/en-us/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata)。应用快照、记录和导出不含密钥设置。正文会尝试遮盖常见密钥样式，无法识别全部敏感信息。
+- [项目工具](../src/actions.rs) 在只读和逐项确认模式依次等待指定操作 ID 的决定。YOLO 只授权当前对话，应用打开和写入偏好时都会移除该授权。提问仍使用交互卡。所有模式下文件工具都限定项目相对路径。精确替换前核对原文，内容不同即取消。命令以所选项目为工作目录，以当前用户的权限运行，最长 120 秒。Windows 使用 PowerShell，Mac 使用 `/bin/sh`。为从 Finder 启动的应用补充 Homebrew 和常用开发工具的路径，不加载登录脚本。
+- [密钥管理](../src/access.rs) 默认仅使用内存，Mac 桌面可选 [系统钥匙串](https://developer.apple.com/documentation/security/keychain-services)，使用独立的通用密码项目，插件与离线启动检查不访问它。Windows 可选 [DPAPI 用户加密](https://learn.microsoft.com/en-us/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata)。应用快照、记录和导出不含密钥设置。正文会尝试遮盖常见密钥样式，无法识别全部敏感信息。
 - [记录](../src/storage.rs) 使用本地 UUID 文件与原子更新。存盘移除工具正文，导出排除工具与通知。会话按规范化项目路径筛选，记录以明文保存。
 - [Qwen Code 导入器](../src/import.rs) 处理 [0.32.0](https://github.com/QwenLM/qwen-code/releases/tag/v0.32.0) 和 [1.0.0-preview.2](https://github.com/QwenLM/qwen-code/releases/tag/v1.0.0-preview.2) 两种日志布局。选择时重新核对工作目录和文件内容。工具、思考和已离开的分支不导入。原 CLI 会话保持独立。
 - [插件](../harness/package/README.md) 的宿主和界面逻辑编译为 Rust/Wasm。[wasm-bindgen](https://wasm-bindgen.github.io/wasm-bindgen/reference/cli.html) 生成加载绑定。原生助手通过标准输入输出接收[受限本机消息](harness-rpc.md)，不另开端口。与桌面版共用 Rust 源码，两个本地数据目录相互独立。
 
 ## 从源码构建
 
-Windows 需要 MSVC C++ 构建工具和 Windows SDK。使用 Rust 1.101.0 x86_64-pc-windows-msvc 验证，正式包开启 [trim-paths](https://doc.rust-lang.org/cargo/reference/profiles.html#trim-paths)。源码不包含生成的插件绑定、二进制和构建目录。
+使用 Rust 1.101.0。Windows 原生构建需要 MSVC C++ 构建工具和 Windows SDK。Mac 需要 Xcode Command Line Tools。正式包开启 [trim-paths](https://doc.rust-lang.org/cargo/reference/profiles.html#trim-paths)。源码不包含生成的插件绑定、二进制和构建目录。
 
 ```powershell
 cargo fmt --all --check
@@ -40,9 +41,36 @@ cargo build --locked --release --bins
 cargo run --locked --manifest-path harness/pack/Cargo.toml -- --desktop
 ```
 
-桌面打包器启动已构建的 EXE 进行窗口检查。它只打包明确列出的文件，并回读 ZIP 与源文件逐一比对。[构建 Harness 插件](../harness/pack/README.md) 需要安装对应版本的 wasm-bindgen CLI。
+Windows 桌面打包器启动 EXE 检查窗口，并回读 ZIP 与源文件逐一比对。Mac 执行上方最后一条命令前先安装两个原生目标，打包器会自动构建它们。一次构建 Mac 桌面通用包与插件时使用下列命令。
 
-## v0.1.0 验证范围
+```sh
+rustup target add aarch64-apple-darwin x86_64-apple-darwin wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --version 0.2.130 --locked
+cargo run --locked --manifest-path harness/pack/Cargo.toml -- --macos
+```
+
+[构建 Harness 插件](../harness/pack/README.md) · [通用应用打包器](../harness/pack/src/macos.rs)
+
+## v0.2.0 验证范围
+
+| 检查 | 结果与范围 |
+| --- | --- |
+| macOS 核心与桌面 | 32 项核心、6 项界面测试通过。包含真实钥匙串的独立临时条目、简体中文显示、模型档位编码、偏好恢复、临时 YOLO 授权和本机回环工具调用 |
+| Harness | 宿主 4 项、客户端 4 项、打包器 2 项通过。宿主和客户端另做 Wasm 编译与 Clippy 检查 |
+| 实际侧栏 | 在全新 Harness 0.4.0-rc.1 Web 配置中安装，验证工作区绑定、切换模型、记住档位、YOLO 取消和启用、新对话重置及草稿，无个人密钥 |
+| Mac 通用安装包 | macOS 27.3.1 上挂载 DMG，检查签名、图标、系统依赖及最低系统版本 13.0。arm64 本机启动，x86_64 通过 Rosetta 启动。另用 Rosetta 跑完 38 项核心和界面测试，全部通过。没有使用 Intel 实机或 macOS 13 实机 |
+| 三个助手 | 对解压后的 Mac arm64、Mac x86_64 和 Windows x64 助手分别进行 122 次标准输入输出交互，逐个切换模型及档位，检查草稿、YOLO 重置、旧窗口和正常退出 |
+| Windows 兼容性 | 采用 Rust `x86_64-pc-windows-gnullvm` 与 LLVM-MinGW 20261215 交叉构建。在 Wine 11.0 中通过桌面启动和 ZIP 回读。核心与界面 34 项中 32 项通过，命令输出测试和包含 PowerShell 的 YOLO 回环测试未通过。Wine 自带 PowerShell 没有返回测试输出，v0.1.0 同一命令测试也复现。尚未在原生 Windows 上验证本版 |
+
+所有付费调用均由模拟服务代替。未验证真实账户的授权、推理效果、额度或扣费。Mac 包使用 ad-hoc 签名，未用 Developer ID 签名或公证。Windows 包未做发布者签名。
+
+在测试机上，以下命令会创建随机名称的临时钥匙串条目，使用合成数据验证后删除。普通 `cargo test --locked` 会跳过该项。
+
+```sh
+cargo test --locked --lib mac_keychain_roundtrip -- --ignored
+```
+
+## v0.1.0 历史验证范围
 
 | 验证 | 已覆盖 |
 | --- | --- |
@@ -60,4 +88,4 @@ cargo build --locked --bin qwen-panel
 cargo test --locked --manifest-path harness/pack/Cargo.toml -- --include-ignored
 ```
 
-本版发布 Windows x64 未签名二进制。没有用真实订阅调用云端模型，未在 Linux 或 macOS 上验证。各账号的模型可用性、推理行为和实际用量请以官方控制台为准。
+v0.1.0 仅发布 Windows x64。各账号的模型可用性、推理行为和实际用量请以官方控制台为准。

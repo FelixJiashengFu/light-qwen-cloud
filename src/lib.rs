@@ -11,3 +11,4 @@ pub mod panel;
 #[cfg(test)]
 mod roundtrip_tests;
 pub mod storage;
+mod thinking;
