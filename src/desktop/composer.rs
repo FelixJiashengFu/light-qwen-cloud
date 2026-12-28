@@ -310,15 +310,18 @@ impl Desktop {
         let model_name = if model == "auto" {
             "Auto".to_owned()
         } else {
-            short(&model, if r.width() > 650. { 26 } else { 14 })
+            model.clone()
         };
         let mut l = r.left() + 11.;
+        let file_action = !busy && self.app.chat.project.is_some() && mode != Mode::Chat;
+        // Keep the file shortcut reachable at the minimum window width.
+        let reserve = if file_action { 345. } else { 310. };
         let width = if model == "auto" {
             93.
         } else {
             (model_name.chars().count() as f32 * 7.4 + 58.)
                 .min(238.)
-                .min((r.width() - 310.).max(110.))
+                .min((r.width() - reserve).max(106.))
         };
         let config = rect(l, y - 16., width, 32.);
         if choice(ui, c, config, Glyph::Model, &model_name, true) {
@@ -349,6 +352,41 @@ impl Desktop {
             )
         {
             self.open(Overlay::Thinking);
+        }
+        let scope = self.app.chat.scope;
+        let wide_context = l + 128. + 151. < r.right() - if file_action { 89. } else { 54. };
+        if wide_context {
+            let label = format!("上下文 · {}", scope.label());
+            if choice(
+                ui,
+                c,
+                rect(l + 128., y - 16., 151., 32.),
+                Glyph::Book,
+                &label,
+                scope != HistoryScope::All,
+            ) {
+                self.open(Overlay::Context);
+            }
+        }
+        if file_action {
+            let tool_end = l + if wide_context { 279. } else { 123. };
+            let limit = r.right() - 55.;
+            if limit - tool_end >= 109. {
+                if button(
+                    ui,
+                    c,
+                    rect(limit - 106., y - 16., 106., 32.),
+                    "引用文件",
+                    Some(Glyph::Quote),
+                    Kind::Quiet,
+                ) {
+                    self.choose_file();
+                }
+            } else if limit - tool_end >= 34.
+                && icon(ui, c, pos2(limit - 17., y), Glyph::Quote, "引用项目文件")
+            {
+                self.choose_file();
+            }
         }
         let hot = busy || !self.draft.trim().is_empty();
         let send =
@@ -428,6 +466,47 @@ impl Desktop {
                 self.open(Overlay::Usage);
             }
         }
+        if !wide_context {
+            let label = format!("上下文 · {}", scope.label());
+            let area = rect(r.right() - 129., bottom - 12., 125., 24.);
+            let res = hit(ui, area, "context-compact").on_hover_text("调整下条问题携带的历史");
+            let color = if res.hovered() || scope != HistoryScope::All {
+                c.accent
+            } else {
+                c.hint
+            };
+            text(
+                &p,
+                area.right_center() - vec2(16., 0.),
+                Align2::RIGHT_CENTER,
+                &label,
+                12.,
+                false,
+                color,
+            );
+            symbol(
+                &p,
+                Glyph::Chevron,
+                area.right_center() - vec2(6., 0.),
+                12.,
+                color,
+            );
+            if res.clicked() {
+                self.open(Overlay::Context);
+            }
+            if mode == Mode::Yolo {
+                text(
+                    &p,
+                    pos2(r.right() - 141., bottom),
+                    Align2::RIGHT_CENTER,
+                    "YOLO",
+                    12.,
+                    true,
+                    c.danger,
+                );
+            }
+            return;
+        }
         text(
             &p,
             pos2(r.right() - 5., bottom),
@@ -445,6 +524,11 @@ impl Desktop {
 }
 fn choice(ui: &mut Ui, c: Palette, r: Rect, g: Glyph, label: &str, accent: bool) -> bool {
     let res = hit(ui, r, ("choice", label));
+    let res = if matches!(g, Glyph::Model) {
+        res.on_hover_text(label)
+    } else {
+        res
+    };
     let danger = matches!(g, Glyph::Terminal);
     let color = if danger {
         c.danger
@@ -470,10 +554,14 @@ fn choice(ui: &mut Ui, c: Palette, r: Rect, g: Glyph, label: &str, accent: bool)
         },
         Color32::TRANSPARENT,
     );
-    symbol(p, g, r.left_center() + vec2(16., 0.), 16.5, color);
+    let compact_model = matches!(g, Glyph::Model) && r.width() < 130. && label != "Auto";
+    let pad = if compact_model { 9. } else { 30. };
+    if !compact_model {
+        symbol(p, g, r.left_center() + vec2(16., 0.), 16.5, color);
+    }
     clipped(
         p,
-        rect(r.left() + 30., r.top(), r.width() - 49., r.height()),
+        rect(r.left() + pad, r.top(), r.width() - pad - 19., r.height()),
         label,
         13.5,
         accent,

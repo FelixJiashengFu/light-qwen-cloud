@@ -83,8 +83,13 @@ fn context(c: &Conversation, prefs: &Preferences) -> Result<Vec<Value>> {
                 "Tools run automatically in this conversation. Stay within the requested project and scope. Use ask_user if a decision is needed. Do not take destructive or external actions without explicit permission."
             } else { "Project tools require user review." })}));
     }
+    // The submitted prompt is already appended; never count it as a prior turn.
+    let end = c.messages.len().saturating_sub(usize::from(
+        c.messages.last().is_some_and(|m| m.role == Role::User),
+    ));
+    let start = c.scope.start(&c.messages[..end]);
     let mut chars = 0;
-    for m in &c.messages {
+    for m in &c.messages[start..] {
         // Only user-visible dialogue survives a cold start. In particular,
         // old tool results and hidden reasoning never enter another turn.
         let role = match m.role {
@@ -97,7 +102,7 @@ fn context(c: &Conversation, prefs: &Preferences) -> Result<Vec<Value>> {
         }
         chars += m.text.len();
         ensure!(
-            chars <= 1_200_000,
+            chars <= crate::context::MAX_CONTEXT_BYTES,
             "对话记录较长。请新建会话并引用相关消息，以免丢失早期上下文。"
         );
         if let Some(last) = messages.last_mut().filter(|v| v["role"] == role) {
@@ -195,15 +200,20 @@ pub(crate) async fn turn(
                     let (label, detail) = if reply.allow {
                         tx.send(Event::Status(format!("正在执行 · {}", card.label)))
                             .map_err(|_| anyhow::anyhow!("界面已关闭。"))?;
-                        match proposal.run(&reply.answer).await {
-                            Ok(s) => (
-                                if card.question {
-                                    "已回复".to_owned()
-                                } else {
-                                    card.label
-                                },
-                                s,
-                            ),
+                        match proposal.execute(&reply.answer).await {
+                            Ok((s, undo)) => {
+                                if let Some(edit) = undo {
+                                    let _ = tx.send(Event::Edited(Box::new(edit)));
+                                }
+                                (
+                                    if card.question {
+                                        "已回复".to_owned()
+                                    } else {
+                                        card.label
+                                    },
+                                    s,
+                                )
+                            }
                             Err(e) => (
                                 format!("未完成 · {}", card.label),
                                 format!("操作失败：{}", scrub_error(&e)),
@@ -254,6 +264,29 @@ mod tests {
         assert_eq!(h[1]["content"], "one");
         assert_eq!(h[2]["content"], "two");
         assert_eq!(h[3]["content"], "three");
+    }
+    #[test]
+    fn selected_context_keeps_pending_question_and_full_local_history() {
+        use crate::model::HistoryScope;
+        let prefs = Preferences::default();
+        let mut c = Conversation::new(None, "auto");
+        for i in 0..8 {
+            c.messages.push(Message::new(Role::User, format!("q{i}")));
+            c.messages.push(Message::new(Role::Tool, "do-not-send"));
+            c.messages
+                .push(Message::new(Role::Assistant, format!("a{i}")));
+        }
+        c.messages.push(Message::new(Role::User, "latest"));
+        c.scope = HistoryScope::Recent4;
+        let h = context(&c, &prefs).unwrap();
+        assert_eq!(h.len(), 10);
+        assert_eq!(h[1]["content"], "q4");
+        assert_eq!(h[9]["content"], "latest");
+        c.scope = HistoryScope::Current;
+        let h = context(&c, &prefs).unwrap();
+        assert_eq!(h.len(), 2);
+        assert_eq!(h[1]["content"], "latest");
+        assert_eq!(c.messages.len(), 25);
     }
     #[test]
     fn client_stop_not_estimated_credits() {

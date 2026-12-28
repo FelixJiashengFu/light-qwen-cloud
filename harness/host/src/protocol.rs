@@ -149,13 +149,20 @@ pub fn body(raw: &[u8]) -> Check<Value> {
     let map = value.as_object().ok_or(INVALID)?;
     let action = value["action"].as_str().ok_or(INVALID)?;
     let fields: &[&str] = match action {
-        "state" | "new" | "interrupt" => &[],
+        "state" => &["ifVersion"],
+        "new" | "interrupt" => &[],
         "workspace" => &["sessionId"],
         "key" => &["value"],
         "configure" => &["model", "mode", "thinking", "share"],
         "resume" => &["conversationId"],
-        "send" => &["text", "expectedMode"],
+        "send" => &["text", "expectedMode", "expectedScope", "expectedVersion"],
+        "scope" => &["scope"],
+        "favorite" => &["model"],
+        "fork" => &["index", "expectedVersion"],
+        "pin" => &["conversationId"],
+        "rename" => &["conversationId", "title"],
         "enable_yolo" => &["confirmed"],
+        "undo_edit" => &["editId", "confirmed"],
         "decide" => &["approvalId", "allow", "answer"],
         "clear_draft" => &["draftId"],
         _ => return Err(INVALID),
@@ -177,12 +184,20 @@ pub fn body(raw: &[u8]) -> Check<Value> {
     }
     for &field in fields {
         let Some(data) = map.get(field) else {
-            if action == "configure" || matches!(field, "answer" | "expectedMode") {
+            if action == "configure"
+                || (action == "send" && field == "expectedVersion")
+                || matches!(
+                    field,
+                    "answer" | "expectedMode" | "expectedScope" | "ifVersion"
+                )
+            {
                 continue;
             }
             return Err(INVALID);
         };
         let valid = match field {
+            "ifVersion" | "expectedVersion" => valid_string(data, 64),
+            "index" => data.as_u64().is_some_and(|n| n <= u32::MAX.into()),
             "allow" | "share" => data.is_boolean(),
             "confirmed" => data == true,
             "text" => valid_string(data, BODY_LIMIT),
@@ -405,6 +420,8 @@ mod tests {
             json!({"action":"key","value":42}),
             json!({"action":"send","text":{"command":"x"}}),
             json!({"action":"configure","endpoint":"anything"}),
+            json!({"action":"state","ifVersion":"x".repeat(65)}),
+            json!({"action":"state","scope":"Current"}),
             json!({"action":"decide","approvalId":"a","allow":"true"}),
         ] {
             assert_eq!(body(value.to_string().as_bytes()), Err(INVALID))
@@ -428,11 +445,17 @@ mod tests {
             json!({"action":"workspace","sessionId":"A"}),
             json!({"action":"key","value":""}),
             json!({"action":"configure","model":"auto","share":false}),
+            json!({"action":"favorite","model":"qwen4-max"}),
+            json!({"action":"scope","scope":"Recent4"}),
+            json!({"action":"fork","index":12,"expectedVersion":"instance-5"}),
+            json!({"action":"pin","conversationId":"abc"}),
+            json!({"action":"rename","conversationId":"abc","title":"new"}),
             json!({"action":"new"}),
             json!({"action":"resume","conversationId":"id"}),
             json!({"action":"send","text":"你好"}),
             json!({"action":"send","text":"检查","expectedMode":"Yolo"}),
             json!({"action":"enable_yolo","confirmed":true}),
+            json!({"action":"undo_edit","editId":"demo","confirmed":true}),
             json!({"action":"interrupt"}),
             json!({"action":"decide","approvalId":"a","allow":false}),
             json!({"action":"clear_draft","draftId":"b"}),
@@ -463,6 +486,11 @@ mod tests {
             json!({"action":"send","text":123}),
             json!({"action":"enable_yolo"}),
             json!({"action":"enable_yolo","confirmed":false}),
+            json!({"action":"undo_edit","editId":"demo","confirmed":false}),
+            json!({"action":"undo_edit","editId":"demo","confirmed":true,"path":"file.txt"}),
+            json!({"action":"fork","index":-1,"expectedVersion":"test"}),
+            json!({"action":"fork","index":0}),
+            json!({"action":"scope","scope":"All","text":"unexpected"}),
             json!({"action":"configure","path":"unexpected","mode":"Read"}),
             json!({"action":"key","value":"x","id":2}),
             json!({"action":"decide","approvalId":"A","allow":"false"}),

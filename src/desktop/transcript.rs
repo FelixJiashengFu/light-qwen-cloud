@@ -10,6 +10,71 @@ use light_qwen_cloud::model::{Conversation, Message, Role, local_time};
 use pulldown_cmark::{CodeBlockKind, Event as Md, HeadingLevel, Options, Parser, Tag, TagEnd};
 use std::sync::Arc;
 
+const PAGE: usize = 48;
+
+#[derive(Default)]
+pub(super) struct Navigation {
+    conversation: Option<uuid::Uuid>,
+    // None follows the live tail. A fixed page stays put during new events.
+    first: Option<usize>,
+    jump: Option<(usize, Align)>,
+    highlight: Option<(usize, f64)>,
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) enum Interaction {
+    Quote(String),
+    Branch(usize),
+}
+
+impl Navigation {
+    pub fn locate(&mut self, chat: &Conversation, index: usize, time: f64) {
+        if index >= chat.messages.len() {
+            return;
+        }
+        self.conversation = Some(chat.id);
+        self.first = Some(index.saturating_sub(PAGE / 2));
+        self.jump = Some((index, Align::Min));
+        self.highlight = Some((index, time + 3.));
+    }
+
+    fn bounds(&mut self, chat: &Conversation) -> std::ops::Range<usize> {
+        if self.conversation != Some(chat.id) {
+            *self = Self {
+                conversation: Some(chat.id),
+                ..Default::default()
+            };
+        }
+        let n = chat.messages.len();
+        let last = n.saturating_sub(PAGE);
+        let start = self.first.unwrap_or(last).min(last);
+        start..(start + PAGE).min(n)
+    }
+
+    pub fn latest(&mut self, chat: &Conversation) {
+        self.first = None;
+        self.jump = chat.messages.len().checked_sub(1).map(|i| (i, Align::Max));
+        self.highlight = None;
+    }
+}
+
+fn page_link(ui: &mut Ui, c: Palette, text: String) -> bool {
+    let (r, response) = ui.allocate_exact_size(vec2(ui.available_width(), 34.), Sense::click());
+    if response.hovered() {
+        ui.painter().rect_filled(r, 9, c.hover);
+    }
+    paint::text(
+        ui.painter(),
+        r.center(),
+        Align2::CENTER_CENTER,
+        &text,
+        13.,
+        false,
+        c.accent,
+    );
+    response.on_hover_cursor(CursorIcon::PointingHand).clicked()
+}
+
 pub(super) fn draw(
     ui: &mut Ui,
     rect: Rect,
@@ -17,13 +82,18 @@ pub(super) fn draw(
     logo: TextureId,
     chat: &Conversation,
     busy: bool,
-) -> Option<String> {
-    let mut quote = None;
+    nav: &mut Navigation,
+) -> Option<Interaction> {
+    let range = nav.bounds(chat);
+    let jump = nav.jump.take();
+    let now = ui.input(|i| i.time);
+    let mut action = None;
     let mut pane = paint::sub(ui, rect, ("chat-history", chat.id));
-    ScrollArea::vertical()
+    let scroll = ScrollArea::vertical()
         .id_salt(("dialogue", chat.id))
         .auto_shrink([false, false])
-        .stick_to_bottom(true)
+        .animated(false)
+        .stick_to_bottom(nav.first.is_none())
         .show(&mut pane, |ui| {
             let width = ui.available_width();
             let inset = ((width - 800.) / 2.).max(if width < 580. { 17. } else { 30. });
@@ -32,9 +102,18 @@ pub(super) fn draw(
                 ui.spacing_mut().item_spacing = vec2(6., 6.);
                 ui.set_width(content.width().max(80.));
                 ui.add_space(15.);
-                for (i, m) in chat.messages.iter().enumerate() {
-                    // Keep scrolling smooth on imported conversations. Reserve
-                    // the previous height for unchanged offscreen messages.
+                if range.start > 0
+                    && page_link(
+                        ui,
+                        c,
+                        format!("↑  查看更早的消息  ·  前面还有 {} 条", range.start),
+                    )
+                {
+                    nav.first = Some(range.start.saturating_sub(PAGE - 2));
+                    nav.jump = Some((range.start - 1, Align::Max));
+                }
+                for i in range.clone() {
+                    let m = &chat.messages[i];
                     let key = ui.scope_id().with(("height", i));
                     let signature = (
                         content.width().to_bits(),
@@ -44,7 +123,9 @@ pub(super) fn draw(
                     );
                     let measured = ui.data(|d| d.get_temp::<((u32, usize, usize, bool), f32)>(key));
                     let start = ui.cursor().min;
+                    let target = jump.filter(|(idx, _)| *idx == i);
                     if let Some((previous, h)) = measured
+                        && target.is_none()
                         && previous == signature
                         && !ui.is_rect_visible(
                             Rect::from_min_size(start, vec2(content.width(), h)).expand(100.),
@@ -53,19 +134,50 @@ pub(super) fn draw(
                         ui.allocate_space(vec2(content.width(), h));
                     } else {
                         let row = ui.push_id(i, |ui| match m.role {
-                            Role::User => user(ui, c, m, &mut quote),
-                            Role::Assistant => assistant(ui, c, logo, m, &mut quote),
+                            Role::User => user(ui, c, m, i, &mut action),
+                            Role::Assistant => assistant(ui, c, logo, m, i, &mut action),
                             Role::Tool => tool(ui, c, m),
                             Role::Notice => notice(ui, c, &m.text),
                         });
-                        let h = row.response.rect.height();
+                        let area = row.response.rect;
+                        if let Some((_, align)) = target {
+                            ui.scroll_to_rect(area.expand(4.), Some(align));
+                            ui.ctx().request_repaint();
+                        }
+                        if let Some((idx, until)) = nav.highlight
+                            && idx == i
+                            && now < until
+                        {
+                            ui.painter().rect_filled(
+                                Rect::from_min_size(
+                                    area.left_top() - vec2(9., 0.),
+                                    vec2(3., area.height()),
+                                ),
+                                2,
+                                c.accent,
+                            );
+                            ui.ctx().request_repaint_after_secs((until - now) as f32);
+                        }
+                        let h = area.height();
                         if measured != Some((signature, h)) {
                             ui.data_mut(|d| d.insert_temp(key, (signature, h)));
                         }
                     }
                     ui.add_space(if m.role == Role::Tool { 1. } else { 10. });
                 }
-                if busy
+                if range.end < chat.messages.len() {
+                    if page_link(
+                        ui,
+                        c,
+                        format!(
+                            "查看后续消息  ·  还有 {} 条  ↓",
+                            chat.messages.len() - range.end
+                        ),
+                    ) {
+                        nav.first = Some(range.end.saturating_sub(2));
+                        nav.jump = Some((range.end, Align::Min));
+                    }
+                } else if busy
                     && chat
                         .messages
                         .last()
@@ -83,10 +195,39 @@ pub(super) fn draw(
                 ui.add_space(5.);
             });
         });
-    quote
+    let remaining =
+        scroll.content_size.y - scroll.inner_rect.height() - scroll.state.clamped_offset().y;
+    if range.end < chat.messages.len() || remaining > 120. {
+        let size = vec2(103., 29.);
+        let r = Rect::from_center_size(pos2(rect.center().x, rect.bottom() - 19.), size);
+        let response = paint::hit(&mut pane, r, "to-latest");
+        paint::paint_box(
+            pane.painter(),
+            r,
+            14,
+            if response.hovered() { c.tint } else { c.card },
+            c.bar,
+        );
+        paint::text(
+            pane.painter(),
+            r.center(),
+            Align2::CENTER_CENTER,
+            "↓  回到最新",
+            12.5,
+            true,
+            c.accent,
+        );
+        if response.clicked() {
+            nav.latest(chat);
+        }
+    }
+    if nav.jump.is_some() {
+        ui.ctx().request_repaint();
+    }
+    action
 }
 
-fn user(ui: &mut Ui, c: Palette, m: &Message, quote: &mut Option<String>) {
+fn user(ui: &mut Ui, c: Palette, m: &Message, index: usize, quote: &mut Option<Interaction>) {
     let width = ui.available_width();
     let mut job = LayoutJob::simple(
         m.text.clone(),
@@ -113,7 +254,7 @@ fn user(ui: &mut Ui, c: Palette, m: &Message, quote: &mut Option<String>) {
     );
     let mut child = paint::sub(ui, bubble.shrink2(vec2(15., 11.)), "user-content");
     child.add(Label::new(galley).selectable(true));
-    toolbar(ui, c, m, quote, None);
+    toolbar(ui, c, m, index, quote, None);
 }
 
 fn action(
@@ -170,7 +311,8 @@ fn toolbar(
     ui: &mut Ui,
     c: Palette,
     m: &Message,
-    quote: &mut Option<String>,
+    index: usize,
+    quote: &mut Option<Interaction>,
     logo: Option<TextureId>,
 ) {
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 27.), Sense::hover());
@@ -224,7 +366,23 @@ fn toolbar(
         "引用到草稿",
         false,
     ) {
-        *quote = Some(m.text.clone());
+        *quote = Some(Interaction::Quote(m.text.clone()));
+    }
+    let user = m.role == Role::User;
+    if action(
+        ui,
+        c,
+        pos2(x - 138., y),
+        if user { Glyph::Pen } else { Glyph::Branch },
+        if user { "编辑" } else { "分支" },
+        if user {
+            "在新分支编辑这条问题，原对话保留"
+        } else {
+            "从此处开始独立分支"
+        },
+        false,
+    ) {
+        *quote = Some(Interaction::Branch(index));
     }
 }
 
@@ -323,6 +481,31 @@ fn notice(ui: &mut Ui, c: Palette, text: &str) {
         });
 }
 
+#[derive(Default)]
+struct ColorCode;
+impl ComputerMut<(&str, &str, bool), Arc<LayoutJob>> for ColorCode {
+    fn compute(&mut self, (language, source, dark): (&str, &str, bool)) -> Arc<LayoutJob> {
+        use light_qwen_cloud::code_color::{Ink, spans};
+        let palette = Palette::new(dark);
+        let mut job = LayoutJob::default();
+        let themed = |day, night| paint::hex(if dark { night } else { day });
+        for (ink, part) in spans(language, source.strip_suffix('\n').unwrap_or(source)) {
+            let color = match ink {
+                Ink::Plain => palette.ink,
+                Ink::Word => palette.accent,
+                Ink::Literal => themed(0x086650, 0x7fdbb8),
+                Ink::Number => themed(0xa34419, 0xffb385),
+                Ink::Comment => palette.hint,
+                Ink::Function => themed(0x1857a1, 0x8dcbff),
+                Ink::Type => themed(0x8a3679, 0xe4a3dc),
+            };
+            let mut fmt = TextFormat::simple(FontId::monospace(13.5), color);
+            fmt.line_height = Some(21.);
+            job.append(part, 0., fmt);
+        }
+        Arc::new(job)
+    }
+}
 fn code(ui: &mut Ui, c: Palette, language: &str, source: &str) {
     Frame::new()
         .stroke(Stroke::new(1., c.edge))
@@ -342,19 +525,49 @@ fn code(ui: &mut Ui, c: Palette, language: &str, source: &str) {
             );
             let mut title = r;
             title.min.x += 22.;
-            title.max.x -= 75.;
-            paint::clipped(p, title, language, 12.5, true, c.hint);
+            title.max.x -= 151.;
+            paint::clipped(
+                p,
+                title,
+                &format!("{}  ·  {} 行", language, source.lines().count()),
+                12.5,
+                true,
+                c.hint,
+            );
+            let wrap_id = ui.scope_id().with("code-wrap");
+            let mut wrap = ui.data(|d| d.get_temp::<bool>(wrap_id)).unwrap_or(true);
+            if action(
+                ui,
+                c,
+                r.right_center() - vec2(69., 0.),
+                Glyph::Layers,
+                if wrap { "横滚" } else { "折行" },
+                "切换代码换行与横向滚动",
+                false,
+            ) {
+                wrap = !wrap;
+                ui.data_mut(|d| d.insert_temp(wrap_id, wrap));
+            }
             copy(ui, c, r.right_center(), source, "只复制此段代码或输出");
             let (rule, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.), Sense::hover());
             ui.painter()
                 .hline(rule.x_range(), rule.center().y, Stroke::new(1., c.edge));
-            let mut fmt = TextFormat::simple(FontId::monospace(13.5), c.ink);
-            fmt.line_height = Some(21.);
-            let job = LayoutJob::simple_format(
-                source.strip_suffix('\n').unwrap_or(source).to_owned(),
-                fmt,
-            );
-            ui.add(Label::new(job).wrap().selectable(true));
+            let job = ui.memory_mut(|m| {
+                m.caches
+                    .cache::<FrameCache<Arc<LayoutJob>, ColorCode>>()
+                    .get((language, source, c.dark))
+                    .clone()
+            });
+            if wrap {
+                ui.add(Label::new(job).wrap().selectable(true));
+            } else {
+                ScrollArea::horizontal()
+                    .id_salt("code-x")
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.add(Label::new(job).extend().selectable(true));
+                    });
+            }
         });
 }
 
@@ -383,8 +596,15 @@ impl ComputerMut<(&str, bool), Arc<Vec<Block>>> for Parse {
     }
 }
 
-fn assistant(ui: &mut Ui, c: Palette, logo: TextureId, m: &Message, quote: &mut Option<String>) {
-    toolbar(ui, c, m, quote, Some(logo));
+fn assistant(
+    ui: &mut Ui,
+    c: Palette,
+    logo: TextureId,
+    m: &Message,
+    index: usize,
+    quote: &mut Option<Interaction>,
+) {
+    toolbar(ui, c, m, index, quote, Some(logo));
     type Cache = FrameCache<Arc<Vec<Block>>, Parse>;
     let parsed = ui.memory_mut(|mem| {
         mem.caches
@@ -678,6 +898,7 @@ mod tests {
                         TextureId::Managed(0),
                         &chat,
                         false,
+                        &mut Navigation::default(),
                     );
                 },
             );
@@ -723,7 +944,11 @@ mod tests {
         assert_eq!(copies.len(), 2);
         assert_eq!(click(copies[1]).2.as_deref(), Some("let test = 42;\n"));
         assert_eq!(click(copies[0]).2.as_deref(), Some(assistant));
-        assert_eq!(click(pos("引用")).1.as_deref(), Some(assistant));
+        assert_eq!(
+            click(pos("引用")).1,
+            Some(Interaction::Quote(assistant.into()))
+        );
+        assert_eq!(click(pos("分支")).1, Some(Interaction::Branch(0)));
         let expanded = click(pos("Read src/main.rs")).0;
         assert!(
             expanded

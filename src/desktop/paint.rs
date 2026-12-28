@@ -238,11 +238,15 @@ pub fn line(p: &Painter, at: Pos2, s: &str, size: f32, bold: bool, color: Color3
     text(p, at, Align2::LEFT_CENTER, s, size, bold, color)
 }
 pub fn clipped(p: &Painter, r: Rect, s: &str, size: f32, bold: bool, color: Color32) {
-    let mut job = egui::text::LayoutJob::simple_singleline(
+    let job = egui::text::LayoutJob::simple_singleline(
         s.replace(['\n', '\r'], " "),
         font(size, bold),
         color,
     );
+    clipped_job(p, r, job, color);
+}
+
+pub fn clipped_job(p: &Painter, r: Rect, mut job: egui::text::LayoutJob, color: Color32) {
     job.wrap.max_width = r.width();
     job.wrap.max_rows = 1;
     job.wrap.break_anywhere = true;
@@ -266,6 +270,7 @@ pub fn sub(ui: &mut Ui, r: Rect, id: impl std::hash::Hash + std::fmt::Debug) -> 
 
 #[derive(Clone, Copy)]
 pub enum Glyph {
+    Star,
     Plus,
     Import,
     Folder,
@@ -326,6 +331,16 @@ pub fn symbol(p: &Painter, g: Glyph, at: Pos2, size: f32, col: Color32) {
     };
     use Glyph::*;
     match g {
+        Star => {
+            let v = (0..=10)
+                .map(|i| {
+                    let theta = std::f32::consts::PI * (i as f32 / 5. - 0.5);
+                    let radius = if i % 2 == 0 { 9.3 } else { 4.45 };
+                    pt(12. + theta.cos() * radius, 12. + theta.sin() * radius)
+                })
+                .collect();
+            p.line(v, pen);
+        }
         Plus => {
             path(&[(4., 12.), (20., 12.)]);
             path(&[(12., 4.), (12., 20.)])

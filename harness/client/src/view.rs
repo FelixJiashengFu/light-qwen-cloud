@@ -1,5 +1,6 @@
 //! Keep editable fields in the DOM while the model streams. Controls are
 //! attached once at the root. Every user mutation carries its displayed id.
+mod workspace;
 use crate::{
     binding,
     model::{Message, Snapshot},
@@ -31,12 +32,22 @@ enum Page {
     Chat,
     Settings,
     Records,
+    Find,
+    Branch,
+    Context,
+    Rename,
+    Undo,
     Yolo,
 }
 #[derive(Default)]
 struct Cache {
     current: String,
     models: Vec<String>,
+    favorites: Vec<String>,
+    branch: Option<(usize, String)>,
+    rename: Option<String>,
+    fork_draft: Option<String>,
+    undo_key: Option<String>,
     effort_model: String,
     messages: Vec<u64>,
     history: Option<u64>,
@@ -44,7 +55,9 @@ struct Cache {
     page: Page,
     last_insert: String,
 }
-type Listener = (&'static str, Closure<dyn FnMut(Event)>);
+// Focusing a dialog may synchronously commit a previously edited textarea.
+// Browser change callbacks must allow this nested dispatch.
+type Listener = (&'static str, Closure<dyn Fn(Event)>);
 pub struct View {
     root: Element,
     pub kind: Kind,
@@ -61,7 +74,7 @@ fn hash(value: impl Hash) -> u64 {
     h.finish()
 }
 fn hash_message(m: &Message) -> u64 {
-    hash((&m.role, m.at, &m.text, &m.detail))
+    hash((m.index, &m.role, m.at, &m.text, &m.detail))
 }
 fn short_time(stamp: i64) -> String {
     let date = js_sys::Date::new(&JsValue::from_f64(stamp as f64));
@@ -109,7 +122,7 @@ impl View {
         for event_type in ["click", "keydown", "input", "change"] {
             let weak = Rc::downgrade(&view);
             let app = Rc::downgrade(app);
-            let cb = Closure::<dyn FnMut(Event)>::new(move |e: Event| {
+            let cb = Closure::<dyn Fn(Event)>::new(move |e: Event| {
                 if let (Some(v), Some(app)) = (weak.upgrade(), app.upgrade()) {
                     v.dispatch(&app, e)
                 }
@@ -235,7 +248,12 @@ impl View {
             Page::Chat => "prompt",
             Page::Settings => "secret",
             Page::Records => "search",
+            Page::Context => "scope",
+            Page::Find => "find_text",
+            Page::Branch => "branch_cancel",
+            Page::Rename => "rename_text",
             Page::Yolo => "yolo_cancel",
+            Page::Undo => "undo_cancel",
         });
     }
 
@@ -293,6 +311,7 @@ impl View {
             if !filter.is_empty()
                 && !item.title.to_lowercase().contains(&filter)
                 && !item.snippet.to_lowercase().contains(&filter)
+                && !item.model.to_lowercase().contains(&filter)
             {
                 continue;
             }
@@ -349,12 +368,18 @@ impl View {
         let key = format!("{}\n{}\n{}", self.session, s.project, s.conversation_id);
         if cache.current != key || other {
             let previous = std::mem::take(&mut cache.current);
-            self.remember(app, previous);
+            if !previous.is_empty() {
+                self.remember(app, previous);
+            }
             if let Some(input) = self.area("prompt") {
                 input.set_value(&if other {
                     String::new()
                 } else {
-                    app.drafts.borrow_mut().remove(&key).unwrap_or_default()
+                    cache
+                        .fork_draft
+                        .take()
+                        .or_else(|| app.drafts.borrow_mut().remove(&key))
+                        .unwrap_or_default()
                 });
             }
             if !other {
@@ -362,16 +387,31 @@ impl View {
             }
             cache.messages.clear();
             cache.approval.clear();
+            cache.branch = None;
+            cache.rename = None;
+            cache.undo_key = None;
+            self.txt("undo_label", "");
+            self.txt("undo_preview", "");
+            cache.fork_draft = None;
             cache.history = None;
             cache.last_insert.clear();
             cache.page = Page::Chat;
-            for id in ["messages", "pending", "list"] {
+            for id in [
+                "messages",
+                "pending",
+                "list",
+                "find_results",
+                "branch_sample",
+                "context_list",
+            ] {
                 if let Some(el) = self.el(id) {
                     el.set_inner_html("")
                 }
             }
-            if let Some(el) = self.input("secret") {
-                el.set_value("")
+            for id in ["secret", "find_text", "rename_text", "search"] {
+                if let Some(el) = self.input(id) {
+                    el.set_value("")
+                }
             }
         }
         if s.busy || s.approval.is_some() {
@@ -383,6 +423,41 @@ impl View {
         self.hide("records", other || page != Page::Records);
         self.hide("settings", other || page != Page::Settings);
         self.hide("yolo", other || page != Page::Yolo);
+        self.hide("context", other || page != Page::Context);
+        self.hide("branch", other || page != Page::Branch);
+        self.hide("rename", other || page != Page::Rename);
+        self.hide("undo_page", other || page != Page::Undo);
+        self.hide_btn("undo", s.undo.is_none() || s.busy || other);
+        self.btn("undo", blocked);
+        if page == Page::Undo && !other {
+            let stale =
+                s.undo.as_ref().map(|item| &item.id) != cache.undo_key.as_ref() || s.undo.is_none();
+            let readonly = !matches!(s.mode.as_str(), "Review" | "Yolo");
+            self.btn("confirm_undo", blocked || stale || readonly);
+            self.txt(
+                "undo_note",
+                if stale {
+                    "预览已失效，请重新打开。"
+                } else if readonly {
+                    "请切换到逐项确认后再恢复文件。"
+                } else {
+                    ""
+                },
+            );
+        }
+        self.hide("find", other || page != Page::Find);
+        self.hide_btn("find", s.messages.is_empty() || other);
+        self.hide("branch_badge", s.branch_of.is_none());
+        self.btn(
+            "create_branch",
+            blocked
+                || cache
+                    .branch
+                    .as_ref()
+                    .is_none_or(|(_, version)| version != &s.version),
+        );
+        self.btn("save_title", blocked);
+        self.btn("context", blocked);
         self.btn(
             "yolo_on",
             blocked || s.project.is_empty() || s.session_id.is_empty(),
@@ -391,7 +466,7 @@ impl View {
         self.hide("yolo_badge", s.mode != "Yolo");
         attr(&self.root, "data-mode", &s.mode);
         self.hide("other", !other);
-        for key in ["new", "records", "settings"] {
+        for key in ["new", "records", "settings", "find"] {
             self.btn(key, blocked)
         }
         for selector in [
@@ -468,6 +543,7 @@ impl View {
             attr(&el, "title", &usage)
         }
         self.txt("usage", &usage);
+        self.txt("turn_report", s.turn_report.as_deref().unwrap_or_default());
         self.txt(
             "source",
             &if s.configured {
@@ -522,10 +598,33 @@ impl View {
             }
             share.set_disabled(blocked)
         }
-        if cache.models != s.models {
+        self.txt(
+            "scope_label",
+            match s.scope.as_str() {
+                "Recent4" => "近 4 轮",
+                "Recent12" => "近 12 轮",
+                "Current" => "仅本条",
+                _ => "全部",
+            },
+        );
+        self.hide_btn("favorite", s.model == "auto");
+        self.btn("favorite", blocked);
+        if let Some(star) = self.button("favorite") {
+            let pinned = s.favorites.contains(&s.model);
+            let label = if pinned {
+                "取消收藏模型"
+            } else {
+                "收藏当前模型"
+            };
+            attr(&star, "aria-pressed", if pinned { "true" } else { "false" });
+            attr(&star, "aria-label", label);
+            attr(&star, "title", label);
+        }
+        if cache.models != s.models || cache.favorites != s.favorites {
             if let Some(el) = self.el("model") {
-                el.set_inner_html(&tpl::options(&s.models));
+                el.set_inner_html(&tpl::options(&s.models, &s.favorites));
             }
+            cache.favorites = s.favorites.clone();
             cache.models = s.models.clone()
         }
         if cache.effort_model != s.model {
@@ -547,7 +646,7 @@ impl View {
             .unwrap_or_default();
         self.txt("thinking_detail", detail);
         if waiting {
-            for id in ["model", "mode", "thinking", "effort"] {
+            for id in ["model", "mode", "thinking", "effort", "scope"] {
                 if let Some(el) = self.el(id) {
                     flag(&el, "disabled", true);
                 }
@@ -555,6 +654,7 @@ impl View {
         } else {
             self.pick("model", &s.model, blocked);
             self.pick("mode", &s.mode, blocked);
+            self.pick("scope", &s.scope, blocked);
             for id in ["thinking", "effort"] {
                 self.pick(id, &s.thinking, blocked || s.thinking_options.len() <= 1);
             }
@@ -595,12 +695,21 @@ impl View {
         self.btn("stop", waiting);
         self.btn("send", blocked || self.text("prompt").trim().is_empty());
         self.render_messages(s, &mut cache);
-        if page == Page::Records {
-            self.render_records(s, &mut cache)
+        match page {
+            Page::Records => self.render_records(s, &mut cache),
+            Page::Find => self.render_find(s),
+            Page::Context => self.render_context(s),
+            _ => {}
         }
     }
 
-    pub fn accepted(&self, action: &str, sent: &str) {
+    pub fn accepted(&self, action: &str, sent: &str, editor_text: Option<String>) {
+        if action == "fork" {
+            self.last.borrow_mut().fork_draft = editor_text;
+        }
+        if action == "rename" {
+            self.last.borrow_mut().page = Page::Records;
+        }
         if action == "send"
             && let Some(input) = self.area("prompt")
             && input.value() == sent
@@ -609,7 +718,7 @@ impl View {
         }
         if matches!(
             action,
-            "key" | "new" | "resume" | "workspace" | "enable_yolo"
+            "key" | "new" | "resume" | "workspace" | "enable_yolo" | "fork" | "undo_edit"
         ) {
             self.last.borrow_mut().page = Page::Chat;
         }
@@ -659,7 +768,14 @@ impl View {
             {
                 evt.prevent_default();
                 evt.stop_propagation();
-                self.page(app, Page::Records);
+                self.page(
+                    app,
+                    if evt.shift_key() {
+                        Page::Records
+                    } else {
+                        Page::Find
+                    },
+                );
             } else if evt.key() == "Enter" && !evt.shift_key() && !evt.repeat() {
                 let key = target.get_attribute("data-ui").unwrap_or_default();
                 if matches!(key.as_str(), "prompt" | "secret") {
@@ -677,6 +793,11 @@ impl View {
         }
         if e.type_() == "input" {
             match target.get_attribute("data-ui").as_deref() {
+                Some("find_text") => {
+                    if let Some(s) = &snap {
+                        self.render_find(s)
+                    }
+                }
                 Some("search") => {
                     if let Some(s) = &snap {
                         self.render_records(s, &mut self.last.borrow_mut())
@@ -706,6 +827,12 @@ impl View {
                 .as_ref()
                 .is_some_and(|s| !s.foreign(&self.session) && !s.busy)
             {
+                return;
+            }
+            if key == "scope"
+                && let Some(sel) = target.dyn_ref::<HtmlSelectElement>()
+            {
+                app.act(self, json!({"action":"scope","scope":sel.value()}));
                 return;
             }
             if matches!(key.as_str(), "model" | "mode" | "thinking" | "effort")
@@ -783,6 +910,76 @@ impl View {
                 app.act(self, json!({"action":"enable_yolo","confirmed":true}))
             }
             "records" => self.page(app, Page::Records),
+            "undo" if !s.busy => {
+                if let Some(card) = &s.undo {
+                    self.last.borrow_mut().undo_key = Some(card.id.clone());
+                    self.txt("undo_label", &card.label);
+                    if let Some(pre) = self.el("undo_preview") {
+                        pre.set_inner_html(&tpl::diff_preview(card));
+                    }
+                    self.page(app, Page::Undo);
+                }
+            }
+            "confirm_undo" if self.last.borrow().page == Page::Undo => {
+                let pinned = self.last.borrow().undo_key.clone();
+                if let Some(card) = &s.undo
+                    && pinned.as_ref() == Some(&card.id)
+                {
+                    app.act(
+                        self,
+                        json!({"action":"undo_edit","editId":card.id,"confirmed":true}),
+                    );
+                }
+            }
+            "context" if !s.busy => self.page(app, Page::Context),
+            "favorite" if !s.busy && s.model != "auto" => {
+                app.act(self, json!({"action":"favorite","model":s.model}))
+            }
+            "find" if !s.busy => self.page(app, Page::Find),
+            "locate" => {
+                if let Some(index) = btn.get_attribute("data-index").and_then(|v| v.parse().ok()) {
+                    self.reveal(app, index);
+                }
+            }
+            "branch" | "quote" => self.branch_or_quote(app, &s, &btn, action == "quote"),
+            "create_branch" if self.last.borrow().page == Page::Branch => {
+                let selected = self.last.borrow().branch.clone();
+                if let Some((index, version)) = selected {
+                    app.act(
+                        self,
+                        json!({"action":"fork","index":index,"expectedVersion":version}),
+                    );
+                }
+            }
+            "pin" | "rename" => {
+                if let Some(id) = btn.get_attribute("data-id")
+                    && let Some(item) = s.history.iter().find(|m| m.id == id)
+                {
+                    if action == "pin" {
+                        app.act(self, json!({"action":"pin","conversationId":id}));
+                    } else {
+                        self.last.borrow_mut().rename = Some(id);
+                        if let Some(el) = self.input("rename_text") {
+                            el.set_value(&item.title)
+                        }
+                        self.page(app, Page::Rename);
+                    }
+                }
+            }
+            "save_title" => {
+                let id = self.last.borrow().rename.clone();
+                if let Some(id) = id {
+                    let title = self.value("rename_text");
+                    if title.trim().is_empty() {
+                        app.fail("请输入会话名称。");
+                        return;
+                    }
+                    app.act(
+                        self,
+                        json!({"action":"rename","conversationId":id,"title":title.trim()}),
+                    );
+                }
+            }
             "save" => {
                 let Some(secret) = self.input("secret") else {
                     return;
@@ -874,6 +1071,14 @@ impl View {
                     && let Some(m) = s.messages.get(i)
                 {
                     self.copy(app, btn, m.text.clone())
+                }
+            }
+            "wrap" => {
+                if let Ok(Some(block)) = btn.closest(".lqc-fence") {
+                    let enabled = !block.has_attribute("data-wrapped");
+                    flag(&block, "data-wrapped", enabled);
+                    attr(&btn, "aria-pressed", if enabled { "true" } else { "false" });
+                    btn.set_text_content(Some(if enabled { "横滚" } else { "折行" }));
                 }
             }
             "copycode" => {

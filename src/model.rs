@@ -1,5 +1,6 @@
 //! QwenCloud Individual (Singapore) only. The endpoint cannot be set in a
 //! project file or changed at runtime. See docs/protocol.md for our sources.
+pub use crate::context::HistoryScope;
 use anyhow::{Result, ensure};
 use chrono::{Local, Utc};
 use serde::{Deserialize, Serialize};
@@ -110,6 +111,7 @@ pub struct Preferences {
     pub thinking: Thinking,
     /// Inactive model selections. Keep the active scalar for 0.1.x settings.
     pub thinking_by_model: BTreeMap<String, Thinking>,
+    pub favorites: Vec<String>,
     pub max_rounds: u32,
     pub max_output: u32,
     pub token_stop: u64,
@@ -127,6 +129,7 @@ impl Default for Preferences {
             mode: Mode::Review,
             thinking: Thinking::Default,
             thinking_by_model: BTreeMap::new(),
+            favorites: Vec::new(),
             max_rounds: 12,
             max_output: 8192,
             token_stop: 0,
@@ -151,8 +154,23 @@ impl Preferences {
         self.model = model.to_owned();
         self.thinking = self.thinking_by_model.remove(model).unwrap_or_default();
     }
+    pub fn toggle_favorite(&mut self, model: &str) -> Result<()> {
+        ensure!(
+            model != "auto" && MODELS.contains(&model),
+            "请收藏具体的套餐模型。"
+        );
+        if self.favorites.iter().any(|m| m == model) {
+            self.favorites.retain(|m| m != model);
+        } else {
+            self.favorites.push(model.to_owned());
+        }
+        Ok(())
+    }
     pub(crate) fn normalize_loaded(&mut self) {
         self.mode.reset_yolo();
+        let mut seen = std::collections::HashSet::new();
+        self.favorites
+            .retain(|m| m != "auto" && MODELS.contains(&m.as_str()) && seen.insert(m.clone()));
         // Older clients allowed an invalid switch (e.g. Off on GLM-5.3).
         if !Thinking::options(&self.model).contains(&self.thinking) {
             self.thinking = Thinking::Default;
@@ -210,6 +228,46 @@ impl Usage {
     }
 }
 
+/// Most recent turn only. No prompt, file contents or reasoning is stored here.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct TurnReport {
+    pub elapsed_ms: u64,
+    pub usage: Usage,
+    pub tools: u32,
+    pub thinking: Thinking,
+    pub completed: bool,
+    pub stopped: bool,
+}
+
+impl TurnReport {
+    pub fn label(&self) -> String {
+        let status = if self.completed {
+            "已完成"
+        } else if self.stopped {
+            "已停止"
+        } else {
+            "未完成"
+        };
+        let warning = if self.usage.unreported > 0 {
+            "（用量不完整）"
+        } else {
+            ""
+        };
+        format!(
+            "上轮{status}  ·  {}  ·  {:.1} 秒（含等待）
+输入 {}  ·  输出 {} tokens{warning}
+{} 次请求  ·  {} 条工具记录",
+            self.thinking.label(),
+            self.elapsed_ms as f64 / 1000.,
+            count(self.usage.input),
+            count(self.usage.output),
+            self.usage.requests,
+            self.tools
+        )
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
@@ -249,6 +307,12 @@ pub struct Conversation {
     pub usage: Usage,
     #[serde(default)]
     pub imported_from: Option<String>,
+    #[serde(default)]
+    pub scope: HistoryScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_of: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_turn: Option<TurnReport>,
 }
 impl Conversation {
     pub fn new(project: Option<PathBuf>, model: &str) -> Self {
@@ -262,11 +326,22 @@ impl Conversation {
             messages: Vec::new(),
             usage: Usage::default(),
             imported_from: None,
+            scope: HistoryScope::All,
+            branch_of: None,
+            last_turn: None,
         }
     }
     pub fn heading(&mut self, prompt: &str) {
         if self.messages.is_empty() {
-            self.title = short(&prompt.split_whitespace().collect::<Vec<_>>().join(" "), 46);
+            let prefix = if self.branch_of.is_some() {
+                "分支 · "
+            } else {
+                ""
+            };
+            self.title = format!(
+                "{prefix}{}",
+                short(&prompt.split_whitespace().collect::<Vec<_>>().join(" "), 46)
+            );
         }
     }
     pub fn summary(&self) -> Summary {
@@ -348,6 +423,7 @@ pub enum Event {
     EndText,
     Usage(Usage),
     Ask(Approval),
+    Edited(Box<crate::actions::LastEdit>),
     Tool { label: String, detail: String },
     End(Result<()>),
 }

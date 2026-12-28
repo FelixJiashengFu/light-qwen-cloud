@@ -10,8 +10,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/FelixJiashengFu/light-qwen-cloud/releases/download/v0.2.2/Light-QwenCloud-v0.2.2-macOS-universal.dmg"><strong>下载 Mac 通用版</strong></a> ·
-  <a href="https://github.com/FelixJiashengFu/light-qwen-cloud/releases/download/v0.2.2/Light-QwenCloud-v0.2.2-Windows-x64.zip"><strong>下载 Windows 版</strong></a> ·
+  <a href="https://github.com/FelixJiashengFu/light-qwen-cloud/releases/download/v0.3.0/Light-QwenCloud-v0.3.0-macOS-universal.dmg"><strong>下载 Mac 通用版</strong></a> ·
+  <a href="https://github.com/FelixJiashengFu/light-qwen-cloud/releases/download/v0.3.0/Light-QwenCloud-v0.3.0-Windows-x64.zip"><strong>下载 Windows 版</strong></a> ·
   <a href="#downloads">Harness 插件</a> ·
   <a href="docs/user-guide.md">使用指南</a> ·
   <a href="docs/protocol.md">开发与验证</a>
@@ -20,23 +20,39 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/mac-dark.png">
-    <img src="docs/images/mac.png" width="1024" alt="Mac 桌面应用核对能量单位换算，输入框下方可选择模型、项目权限和推理强度">
+    <img src="docs/images/mac.png" width="1024" alt="Mac 桌面应用核对能量单位换算，输入框下方可选择模型、项目权限、推理强度和上下文范围">
   </picture>
 </p>
 
 <a id="downloads"></a>
 ## 下载
 
-**v0.2.2** 桌面版和侧栏新增 `sk-spd-` 格式兼容，改进密钥粘贴与脱敏，保留 v0.2.1 的 Harness 桌面连接修复。旧包仍在[历史版本](https://github.com/FelixJiashengFu/light-qwen-cloud/releases)。
+**v0.3.0** 可从旧消息分支、按轮数控制上下文、收藏模型，并撤销最近一次文本替换。桌面版还能拖入文件选行引用。旧包仍在[历史版本](https://github.com/FelixJiashengFu/light-qwen-cloud/releases)。
 
-| 系统 | 独立桌面版 v0.2.2 | DeepSeek Harness 0.4.x 侧栏 v0.2.2 |
+| 系统 | 独立桌面版 v0.3.0 | DeepSeek Harness 0.4.x 侧栏 v0.3.0 |
 | --- | --- | --- |
-| **macOS 13+** · Apple Silicon 和 Intel | [通用 DMG](https://github.com/FelixJiashengFu/light-qwen-cloud/releases/download/v0.2.2/Light-QwenCloud-v0.2.2-macOS-universal.dmg) | [通用 ZIP](https://github.com/FelixJiashengFu/light-qwen-cloud/releases/download/v0.2.2/dsh-light-qwen-cloud-v0.2.2-macOS-universal.zip) |
-| **Windows x64** | [桌面 ZIP](https://github.com/FelixJiashengFu/light-qwen-cloud/releases/download/v0.2.2/Light-QwenCloud-v0.2.2-Windows-x64.zip) | [插件 ZIP](https://github.com/FelixJiashengFu/light-qwen-cloud/releases/download/v0.2.2/dsh-light-qwen-cloud-v0.2.2-Windows-x64.zip) |
+| **macOS 13+** · Apple Silicon 和 Intel | [通用 DMG](https://github.com/FelixJiashengFu/light-qwen-cloud/releases/download/v0.3.0/Light-QwenCloud-v0.3.0-macOS-universal.dmg) | [通用 ZIP](https://github.com/FelixJiashengFu/light-qwen-cloud/releases/download/v0.3.0/dsh-light-qwen-cloud-v0.3.0-macOS-universal.zip) |
+| **Windows x64** | [桌面 ZIP](https://github.com/FelixJiashengFu/light-qwen-cloud/releases/download/v0.3.0/Light-QwenCloud-v0.3.0-Windows-x64.zip) | [插件 ZIP](https://github.com/FelixJiashengFu/light-qwen-cloud/releases/download/v0.3.0/dsh-light-qwen-cloud-v0.3.0-Windows-x64.zip) |
 
 **Mac** 打开 DMG，将 `Light QwenCloud.app` 拖入「应用程序」。**Windows** 完整解压，双击 `Light QwenCloud.exe`。两种桌面版都无需安装 Qwen Code、Node.js、Electron、Rust 或 Harness。
 
-请核对[发布页](https://github.com/FelixJiashengFu/light-qwen-cloud/releases/tag/v0.2.2)中的 [SHA-256](https://github.com/FelixJiashengFu/light-qwen-cloud/releases/download/v0.2.2/SHA256SUMS.txt)。Mac 程序和助手使用 ad-hoc 签名，未经 Apple 公证。Windows 文件没有发布者签名。遇到安全提示时，请先核对来源和校验值，参阅 [Apple 说明](https://support.apple.com/zh-cn/guide/mac-help/mh40616/mac)。
+请核对[发布页](https://github.com/FelixJiashengFu/light-qwen-cloud/releases/tag/v0.3.0)中的 [SHA-256](https://github.com/FelixJiashengFu/light-qwen-cloud/releases/download/v0.3.0/SHA256SUMS.txt)。Mac 程序和助手使用 ad-hoc 签名，未经 Apple 公证。Windows 文件没有发布者签名。遇到安全提示时，请先核对来源和校验值，参阅 [Apple 说明](https://support.apple.com/zh-cn/guide/mac-help/mh40616/mac)。
+
+升级时先保留草稿，退出要替换的程序。桌面版替换应用，Harness 在原位置替换整个插件目录。原有设置和会话继续保留。
+
+## 用一段代码比较两种方案
+
+| 1 · 引用几行文件 | 2 · 控制带入的历史 |
+| --- | --- |
+| <img src="docs/images/file.png" alt="拖入文件并选择起止行，在输入框中继续编辑" width="490"> | <img src="docs/images/context.png" alt="近四轮的问答和正文大小预览" width="490"> |
+| 在桌面版拖入项目内文本，选好起止行，点「加入草稿」。发送前仍可编辑。 | 点「上下文」，选全部、近 12 轮、近 4 轮或仅本条。按对话保存，不删除旧消息。 |
+| **3 · 找回原问题** | **4 · 从这里开分支** |
+| <img src="docs/images/find.png" alt="在长会话中定位关键词" width="490"> | <img src="docs/images/branch.png" alt="选择旧问题后确认分支起点" width="490"> |
+| 按 ⌘ F 或 Ctrl + F 搜索消息和代码，点击结果跳转。代码块支持语法高亮、折行和复制。 | 点旧问题的「编辑」再改写，或从任意回复继续。原对话保留，新分支单独计量，清空 YOLO 和共享权限。 |
+
+**撤销最近一次替换**　内置文本替换完成后，从桌面顶部或侧栏查看反向差异，核对后恢复。只保留当前对话最近一次替换，文件变化时停止。切换对话或退出后清空。新建文件和命令产生的改动不在此范围。
+
+**长对话与性能**　桌面按页绘制长记录，跨页搜索仍覆盖完整对话。侧栏空闲时只交换状态回执，历史切换复用未更改的会话摘要。[本机对照测试与复现步骤](docs/performance.md)
 
 ## 第一次使用
 
@@ -53,6 +69,15 @@
 
 ## 推理强度和 YOLO
 
+<details>
+<summary>搜索模型、收藏与切换档位</summary>
+
+按 ⌘ K 或 Ctrl + K，在桌面搜索模型名称，点星标收藏。侧栏可在模型菜单旁点星标。
+
+<img src="docs/images/models.png" width="740" alt="模型选择器按收藏和系列分组，显示每个模型已保存的强度">
+
+</details>
+
 **推理强度** 在输入框下方。每个模型分别记住选择。例如 Qwen4 Max 可选低、高、超高，Qwen3.8 Flash 可选低、中、超高。GLM 和 DeepSeek 根据具体版本显示档位。Qwen3.7 按思考 token 预算分档，Auto 交给平台决定。[查看全部 17 个选项的对应关系](docs/user-guide.md#effort)
 
 **YOLO** 在项目权限菜单里。先选择项目，点 **逐项确认 → YOLO**，核对路径后选择 **仅本次对话开启 YOLO**。发送任务后，工具自动读写文件和运行命令，遇到需要你回答的问题仍会暂停。新建或切换对话、更换项目或重启后恢复逐项确认。
@@ -67,7 +92,7 @@
 ## 会话、用量与本地存储
 
 - **会话**　按项目搜索、置顶、改名、接续、引用、复制代码或导出 Markdown。桌面版支持预览并导入 Qwen Code 本机记录，仅保留所选分支的可见问答。原始日志保持不变。
-- **用量**　显示本次会话的输入和输出 tokens。可设置请求次数、输出长度和会话暂停阈值。实际 Credits 以[个人套餐用量页](https://home.qwencloud.com/analytics/token-plan/individual?region=ap-southeast-1)为准。
+- **用量**　分别显示本次会话总量和上轮的模型、推理档位、耗时、请求数、工具记录及输入输出 tokens。可设置请求次数、输出长度和会话暂停阈值。实际 Credits 以[个人套餐用量页](https://home.qwencloud.com/analytics/token-plan/individual?region=ap-southeast-1)为准。
 - **隐私**　默认仅本次运行使用密钥。桌面版可选 macOS 系统钥匙串或 Windows 当前用户 DPAPI。会话正文和操作摘要以明文保存在本机。导出前请检查私密内容。
 
 ## 在 DeepSeek Harness 中使用
@@ -78,7 +103,7 @@
 | --- | --- | --- |
 | <img src="docs/images/panel-mac.png" width="275" alt="Harness 侧栏中的模型、权限和推理强度选择"> | <img src="docs/images/panel-yolo.png" width="275" alt="侧栏红色 YOLO 标记和自动执行提示"> | `qwen_open` 打开面板<br><br>`qwen_draft` 把任务放到草稿，等本人发送<br><br>`qwen_status` 查看状态<br><br>`qwen_read` 在主动开启共享后读取最近正文<br><br>`qwen_interrupt` 停止当前回合 |
 
-插件按本机单人使用设计，已在 macOS 的 Harness 0.4.0-rc.1 桌面版与 Web 版验证连接。桌面和侧栏各自保存记录与设置，同一订阅共享 Credits。主聊天不能代你开启 YOLO、发送任务或批准操作。[插件安装与操作](harness/package/README.md)
+插件按本机单人使用设计。v0.3.0 在 macOS 的 Harness 0.4.0-rc.1 Web 版验证了侧栏交互，保留原有桌面连接修复。桌面和侧栏各自保存记录与设置，同一订阅共享 Credits。主聊天不能代你开启 YOLO、发送任务或批准操作。[插件安装与操作](harness/package/README.md)
 
 ## 从源码构建
 
@@ -99,4 +124,4 @@ cargo run --locked --manifest-path harness/pack/Cargo.toml -- --desktop
 
 [构建插件与完整发行包](harness/pack/README.md) · [测试范围与限制](docs/protocol.md) · [报告问题](https://github.com/FelixJiashengFu/light-qwen-cloud/issues) · [MIT 许可](LICENSE)
 
-界面截图来自实际应用，任务、项目和回复使用演示数据。[Windows 浅色界面](docs/images/desktop.png) · [Windows 深色界面](docs/images/desktop-dark.png)。本项目从 [light-muse-code](https://github.com/FelixJiashengFu/light-muse-code) 的桌面与侧栏工作方式出发，针对 QwenCloud 个人套餐独立实现。
+界面截图来自实际应用，任务、项目和回复使用演示数据。[早期 Windows 浅色界面](docs/images/desktop.png) · [早期 Windows 深色界面](docs/images/desktop-dark.png)。本项目从 [light-muse-code](https://github.com/FelixJiashengFu/light-muse-code) 的桌面与侧栏工作方式出发，针对 QwenCloud 个人套餐独立实现。

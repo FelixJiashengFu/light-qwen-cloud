@@ -149,7 +149,15 @@ impl Runtime {
             2450.
         };
         if js_sys::Date::now() - self.last_poll.get() >= interval {
-            self.request(None, json!({"action":"state"}));
+            let mut request = json!({"action":"state"});
+            if let Some(s) = snap.as_deref()
+                && !s.version.is_empty()
+                && s.open_seq <= self.opened.get()
+                && !self.error.borrow().starts_with("无法连接")
+            {
+                request["ifVersion"] = json!(s.version);
+            }
+            self.request(None, request);
         }
     }
     pub fn act(self: &Rc<Self>, view: &Rc<View>, mut payload: Value) {
@@ -206,7 +214,18 @@ impl Runtime {
             match outcome {
                 Ok(Reply {
                     ok: true,
+                    unchanged: true,
+                    snapshot: None,
+                    ..
+                }) if !mutation => {
+                    // No DOM work or message hashing on a quiet poll.
+                    app.tick();
+                    return;
+                }
+                Ok(Reply {
+                    ok: true,
                     snapshot: Some(s),
+                    editor_text,
                     ..
                 }) => {
                     let old = app.snapshot.borrow().clone();
@@ -250,7 +269,7 @@ impl Runtime {
                         if let Some(target) = source.and_then(|v| v.upgrade())
                             && (action != "send" || sent_key.as_ref() == Some(&target.current()))
                         {
-                            target.accepted(&action, &sent);
+                            target.accepted(&action, &sent, editor_text);
                         }
                         if action == "send"
                             && let Some(k) = sent_key
