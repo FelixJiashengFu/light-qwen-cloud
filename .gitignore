@@ -1,6 +1,6 @@
 /target
 /dist
-**/target/
+**/target
 **/.env
 *.log
 *.pdb

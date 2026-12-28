@@ -81,7 +81,11 @@ fn outside(ui: &mut Ui, c: Palette, label: &str, url: &'static str) -> bool {
 impl Desktop {
     pub(super) fn dialog(&mut self, ctx: &Context, c: Palette, kind: Overlay) {
         let (heading, w) = match kind {
-            Overlay::Models => ("选择模型", 455.),
+            Overlay::Models => ("选择模型", 505.),
+            Overlay::Context => ("发送上下文", 558.),
+            Overlay::Find => ("搜索当前对话", 554.),
+            Overlay::File => ("引用项目文件", 592.),
+            Overlay::Branch(_, _) => ("从这里开分支", 470.),
             Overlay::Settings => ("设置", 505.),
             Overlay::Usage => ("套餐与本机用量", 510.),
             Overlay::Project => ("选择项目", 505.),
@@ -89,6 +93,7 @@ impl Desktop {
             Overlay::Delete(_) => ("删除本地会话", 410.),
             Overlay::Manage(_) => ("管理会话", 460.),
             Overlay::Approval => ("确认操作", 610.),
+            Overlay::Undo(_) => ("撤销最近一次文本替换", 610.),
             Overlay::Mode => ("项目权限", 460.),
             Overlay::Yolo(_) => ("开启 YOLO 模式？", 462.),
             Overlay::Thinking => ("推理强度", 454.),
@@ -104,6 +109,14 @@ impl Desktop {
         // the no-project prompt must not constrain their full-size variants.
         let variant = match kind {
             Overlay::Thinking => Thinking::options(&self.app.prefs.model).len(),
+            Overlay::Branch(_, index) => usize::from(
+                self.app
+                    .chat
+                    .messages
+                    .get(index)
+                    .is_some_and(|m| m.role == light_qwen_cloud::model::Role::User),
+            ),
+            Overlay::Context => usize::from(self.app.chat.messages.is_empty()),
             Overlay::Yolo(_) => usize::from(self.app.chat.project.is_some()),
             _ => 0,
         };
@@ -138,6 +151,10 @@ impl Desktop {
                         match kind {
                             Overlay::Settings => self.config_dialog(ui, c),
                             Overlay::Models => self.models(ui, c),
+                            Overlay::Context => self.context_dialog(ui, c),
+                            Overlay::Find => self.find_dialog(ui, c),
+                            Overlay::File => self.file_dialog(ui, c),
+                            Overlay::Branch(id, index) => self.branch_dialog(ui, c, id, index),
                             Overlay::Usage => self.usage_dialog(ui, c),
                             Overlay::Mode => self.permissions(ui, c),
                             Overlay::Thinking => self.thinking(ui, c),
@@ -146,6 +163,7 @@ impl Desktop {
                             Overlay::Manage(id) => self.manage(ui, c, id),
                             Overlay::Delete(id) => self.remove_dialog(ui, c, id),
                             Overlay::Approval => self.permission_card(ui, c),
+                            Overlay::Undo(id) => self.undo_card(ui, c, id),
                             Overlay::Import => self.import_dialog(ui, c),
                             Overlay::Guide => self.guide(ui, c),
                         }
@@ -321,15 +339,23 @@ impl Desktop {
                 "从左侧选择本机对话可接续正文。导入 Qwen Code 会创建本地副本，保留可见正文，原 CLI 日志不变。",
             ),
             (
+                "4   搜索与分支",
+                "点击回复旁的分支或旧问题旁的编辑，保留原记录另开对话。上下文范围控制下次交给模型的历史，不会删除旧消息。",
+            ),
+            (
+                "5   引用与撤销",
+                "把项目里的文本文件拖入窗口，先预览行号再加入草稿。替换文本后，点击顶部的撤销图标可核对差异，确认后恢复最近一次替换。切换对话或退出后将清空撤销记录。",
+            ),
+            (
                 "隐私与用量",
-                "会话正文和操作摘要以明文保存在本机。发送时，正文和你批准的工具结果会交由 QwenCloud 全球推理服务处理。实际 Credits 请在官网查看。",
+                "会话正文和操作摘要以明文保存在本机。发送时，正文与本轮工具结果会交由 QwenCloud 全球推理服务处理。实际 Credits 请在官网查看。",
             ),
             (
                 "快捷键",
                 if cfg!(target_os = "macos") {
-                    "⌘ N  新对话      ⌘ O  选择项目      ⌘ B  侧栏\n⌘ ,  设置      Shift + Enter  换行      Esc  关闭弹窗"
+                    "⌘ N  新对话      ⌘ O  选择项目      ⌘ B  侧栏\n⌘ F  对话搜索      ⌘ K  模型      ⌘ L  上下文\n⌘ Shift O  引用文件      ⌘ ,  设置\nShift + Enter  换行      Esc  关闭弹窗"
                 } else {
-                    "Ctrl + N  新对话      Ctrl + O  选择项目      Ctrl + B  侧栏\nCtrl + ,  设置      Shift + Enter  换行      Esc  关闭弹窗"
+                    "Ctrl + N  新对话      Ctrl + O  选择项目      Ctrl + B  侧栏\nCtrl + F  对话搜索      Ctrl + K  模型      Ctrl + L  上下文\nCtrl + Shift + O  引用文件      Ctrl + ,  设置\nShift + Enter  换行      Esc  关闭弹窗"
                 },
             ),
         ] {
@@ -345,43 +371,8 @@ impl Desktop {
         }
     }
     fn models(&mut self, ui: &mut Ui, c: Palette) {
-        info(
-            ui,
-            c,
-            "仅列出个人套餐支持的文本模型。切换后，下一轮沿用当前对话的正文。",
-        );
-        ui.spacing_mut().item_spacing.y = 2.;
-        for (i, model) in MODELS.iter().enumerate() {
-            let model = *model;
-            let group = match i {
-                1 => "Qwen",
-                8 => "GLM",
-                11 => "DeepSeek",
-                _ => "",
-            };
-            if !group.is_empty() {
-                ui.add_space(7.);
-                ui.label(RichText::new(group).color(c.soft).size(12.5));
-            }
-            let (name, desc) = if model == "auto" {
-                ("Auto", "由平台为每次请求选择模型")
-            } else {
-                (model, "")
-            };
-            if row(
-                ui,
-                c,
-                if i == 0 { Glyph::Model } else { Glyph::Layers },
-                name,
-                desc,
-                self.app.prefs.model == model,
-            ) {
-                let mut p = self.app.prefs.clone();
-                p.select_model(model);
-                self.settings(ui.ctx(), p);
-            }
-        }
-        ui.add_space(4.);
+        self.model_choices(ui, c);
+        ui.add_space(5.);
         if outside(ui, c, "查看模型列表与套餐规则", PLAN_DOC) {
             self.go(PLAN_DOC);
         }
@@ -514,6 +505,19 @@ impl Desktop {
         if wide(ui, c, "选择项目文件夹", Some(Glyph::Folder), Kind::Primary) {
             self.pick_project();
         }
+        if self.app.chat.project.is_some()
+            && self.app.prefs.mode != Mode::Chat
+            && row(
+                ui,
+                c,
+                Glyph::Quote,
+                "引用项目文件",
+                "选取行号范围，预览后加入当前草稿",
+                false,
+            )
+        {
+            self.choose_file();
+        }
         if row(
             ui,
             c,
@@ -572,6 +576,10 @@ impl Desktop {
                 true,
                 c.ink,
             );
+        }
+        if let Some(report) = &self.app.chat.last_turn {
+            title(ui, c, &format!("最近一轮  ·  {}", self.app.chat.model));
+            info(ui, c, report.label());
         }
         if usage.unreported > 0 {
             ui.label(
@@ -819,39 +827,7 @@ impl Desktop {
             info(ui, c, format!("项目   {}", p.display()));
         }
         let cmd = card.can_run;
-        let panel = Frame::new()
-            .inner_margin(14)
-            .fill(c.rail)
-            .corner_radius(10)
-            .stroke(Stroke::new(1., c.edge));
-        panel.show(ui, |ui| {
-            ui.set_min_width((ui.available_width() - 1.).max(240.));
-            ScrollArea::vertical()
-                .max_height(206.)
-                .id_salt(("review", card.id))
-                .show(ui, |ui| {
-                    let mut job = egui::text::LayoutJob::default();
-                    for part in card.preview.split_inclusive('\n') {
-                        let col = if card.tool == "replace_text" && part.starts_with("- ") {
-                            c.danger
-                        } else if card.tool == "replace_text" && part.starts_with("+ ") {
-                            c.good
-                        } else {
-                            c.ink
-                        };
-                        job.append(
-                            part,
-                            0.,
-                            TextFormat {
-                                color: col,
-                                font_id: FontId::monospace(13.5),
-                                ..Default::default()
-                            },
-                        );
-                    }
-                    ui.add(Label::new(job).wrap().selectable(true));
-                });
-        });
+        preview_card(ui, c, &card);
         if card.question {
             ui.add(
                 TextEdit::multiline(&mut self.answer)
@@ -906,6 +882,96 @@ impl Desktop {
             if self.done(result).is_some() {
                 self.answer.clear();
                 self.close();
+            }
+        }
+    }
+}
+
+fn preview_card(ui: &mut Ui, c: Palette, card: &Approval) {
+    let panel = Frame::new()
+        .inner_margin(14)
+        .fill(c.rail)
+        .corner_radius(10)
+        .stroke(Stroke::new(1., c.edge));
+    panel.show(ui, |ui| {
+        ui.set_min_width((ui.available_width() - 1.).max(240.));
+        ScrollArea::vertical()
+            .max_height(206.)
+            .id_salt(("review", card.id))
+            .show(ui, |ui| {
+                let mut job = egui::text::LayoutJob::default();
+                for part in card.preview.split_inclusive('\n') {
+                    let col = if matches!(card.tool.as_str(), "replace_text" | "undo_edit")
+                        && part.starts_with("- ")
+                    {
+                        c.danger
+                    } else if matches!(card.tool.as_str(), "replace_text" | "undo_edit")
+                        && part.starts_with("+ ")
+                    {
+                        c.good
+                    } else {
+                        c.ink
+                    };
+                    job.append(
+                        part,
+                        0.,
+                        TextFormat {
+                            color: col,
+                            font_id: FontId::monospace(13.5),
+                            ..Default::default()
+                        },
+                    );
+                }
+                ui.add(Label::new(job).wrap().selectable(true));
+            });
+    });
+}
+
+impl Desktop {
+    fn undo_card(&mut self, ui: &mut Ui, c: Palette, id: Uuid) {
+        let Some(card) = self.app.undo_preview().filter(|v| v.id == id) else {
+            self.close();
+            return;
+        };
+        title(ui, c, &card.label);
+        info(
+            ui,
+            c,
+            "以下差异将恢复上一次替换前的内容。文件若已变化，操作会停止。",
+        );
+        preview_card(ui, c, card);
+        info(
+            ui,
+            c,
+            "仅撤销这一次内置文本替换，不撤销命令或新建文件。不会发送模型请求。",
+        );
+        if !self.app.prefs.mode.can_write() {
+            ui.label(RichText::new("当前模式不允许写入，切换到逐项确认后可恢复。").color(c.danger));
+            return;
+        }
+        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 38.), Sense::hover());
+        if button(
+            ui,
+            c,
+            rect(r.left(), r.top(), 92., 38.),
+            "取消",
+            None,
+            Kind::Border,
+        ) {
+            self.close();
+        }
+        if button(
+            ui,
+            c,
+            rect(r.right() - 157., r.top(), 157., 38.),
+            "确认撤销",
+            Some(Glyph::Refresh),
+            Kind::Destructive,
+        ) {
+            let result = self.app.undo_edit(id);
+            if self.done(result).is_some() {
+                self.close();
+                self.alert("已恢复这次替换前的文件内容。", false);
             }
         }
     }

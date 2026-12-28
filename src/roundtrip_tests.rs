@@ -514,6 +514,12 @@ async fn yolo_runs_tools_without_cards_but_asks_questions_and_keeps_guards() -> 
         let question = next_card(&events, &mut seen).await?;
         assert!(question.question);
         assert_eq!(question.tool, "ask_user");
+        assert_eq!(
+            seen.iter()
+                .filter(|event| matches!(event, Event::Edited(_)))
+                .count(),
+            1
+        );
         assert_eq!(std::fs::read_to_string(project.join("note.txt"))?, "two");
         assert!(!root.join("outside.txt").exists() && !project.join(".env").exists());
         assert_eq!(
@@ -538,6 +544,16 @@ async fn yolo_runs_tools_without_cards_but_asks_questions_and_keeps_guards() -> 
             .collect();
         assert_eq!(results.len(), 7);
         assert!(results[2].contains("two") && results[3].contains("YOLO-CHECK"));
+        let receipt = seen
+            .iter()
+            .find_map(|event| match event {
+                Event::Edited(edit) => Some(edit),
+                _ => None,
+            })
+            .context("missing undo receipt")?;
+        assert!(!body.to_string().contains(&receipt.preview.id.to_string()));
+        receipt.restore(&project)?;
+        assert_eq!(std::fs::read_to_string(project.join("note.txt"))?, "one");
         assert!(results[4].starts_with("未执行") && results[5].starts_with("未执行"));
         assert_eq!(results[6], "结束");
         sse(stream, vec![json!({"content":"完成"})], "stop", true, true).await
@@ -546,5 +562,76 @@ async fn yolo_runs_tools_without_cards_but_asks_questions_and_keeps_guards() -> 
         tokio::try_join!(turn(&api, &prefs, &chat, &tx, replies), server)
     })
     .await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn current_only_turn_excludes_old_dialogue_and_can_undo_a_yolo_edit() -> Result<()> {
+    let (api, listener) = fixture().await?;
+    let tmp = tempfile::tempdir()?;
+    let root = dunce::canonicalize(tmp.path())?;
+    let file = root.join("数据.txt");
+    std::fs::write(&file, "private line\r\nold\r\n")?;
+    let mut chat = Conversation::new(Some(root.clone()), "auto");
+    chat.scope = crate::model::HistoryScope::Current;
+    chat.messages = vec![
+        Message::new(Role::User, "HISTORY_SCOPE_SENTINEL question"),
+        Message::new(Role::Assistant, "HISTORY_SCOPE_SENTINEL answer"),
+        Message::new(Role::User, "改一行"),
+    ];
+    let prefs = Preferences {
+        mode: Mode::Yolo,
+        ..Default::default()
+    };
+    let (tx, events) = mpsc::channel();
+    let (_decide, replies) = unbounded_channel();
+    let server = async {
+        let (stream, body) = request(&listener).await?;
+        assert!(!body.to_string().contains("HISTORY_SCOPE_SENTINEL"));
+        assert_eq!(
+            body["messages"].as_array().unwrap().last().unwrap()["content"],
+            "改一行"
+        );
+        let args = json!({"path":"数据.txt","before":"old","after":"new"});
+        let call = json!({"index":0,"id":"edit","type":"function",
+          "function":{"name":"replace_text","arguments":args.to_string()}});
+        sse(
+            stream,
+            vec![json!({"tool_calls":[call]})],
+            "tool_calls",
+            true,
+            true,
+        )
+        .await?;
+        let (stream, body) = request(&listener).await?;
+        assert!(
+            !body.to_string().contains("HISTORY_SCOPE_SENTINEL")
+                && !body.to_string().contains("private line")
+        );
+        assert_eq!(std::fs::read_to_string(&file)?, "private line\r\nnew\r\n");
+        sse(
+            stream,
+            vec![json!({"content":"已完成"})],
+            "stop",
+            true,
+            true,
+        )
+        .await
+    };
+    timeout(DEADLINE, async {
+        tokio::try_join!(turn(&api, &prefs, &chat, &tx, replies), server)
+    })
+    .await??;
+    let mut restored = false;
+    for event in events.try_iter() {
+        assert!(!matches!(event, Event::Ask(_)));
+        if let Event::Edited(receipt) = event {
+            assert!(!restored && !receipt.preview.preview.contains("private line"));
+            receipt.restore(&root)?;
+            restored = true;
+        }
+    }
+    assert!(restored);
+    assert_eq!(std::fs::read_to_string(&file)?, "private line\r\nold\r\n");
     Ok(())
 }

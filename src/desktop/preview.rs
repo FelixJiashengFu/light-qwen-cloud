@@ -65,6 +65,52 @@ pub(super) fn configure(app: &mut Desktop, ctx: &Context) {
             };
             app.app.history.insert(0, c.summary());
         }
+        if name.starts_with("context") || name.starts_with("find") {
+            use light_qwen_cloud::model::Role;
+            let mut sample = Vec::new();
+            for (prompt, answer) in [
+                (
+                    "这个项目的入口在哪里？",
+                    "命令行入口在 src/main.rs，数值计算由 energy 模块处理。",
+                ),
+                (
+                    "解释一下输入文件的几列。",
+                    "每列对应轨道编号、占据数和以 Hartree 表示的能量。",
+                ),
+                (
+                    "检查空输入的处理。",
+                    "文件为空时返回空向量，导出前需要显式检查。",
+                ),
+                (
+                    "能量单位定义在哪个文件里？",
+                    "当前换算逻辑在 src/energy.rs。",
+                ),
+                (
+                    "测试对负数的覆盖够吗？",
+                    "还缺少接近零的负数输入，建议加入边界测试。",
+                ),
+                (
+                    "能否复用现有的导出函数？",
+                    "可以，在调用导出函数前统一换算即可。",
+                ),
+            ] {
+                sample.push(Message::new(Role::User, prompt));
+                sample.push(Message::new(Role::Assistant, answer));
+            }
+            sample.append(&mut app.app.chat.messages);
+            app.app.chat.messages = sample;
+            app.app.prefs.thinking = Thinking::High;
+            if name.starts_with("find") {
+                app.open(Overlay::Find);
+                app.search.query = "能量".into();
+            } else {
+                app.open(Overlay::Context);
+                app.scope_edit = HistoryScope::Recent4;
+            }
+        }
+        if name.starts_with("fork") {
+            app.open(Overlay::Branch(app.app.chat.id, 0));
+        }
         if name.starts_with("effort") {
             app.app.prefs.thinking = Thinking::XHigh;
             app.open(Overlay::Thinking);
@@ -80,17 +126,42 @@ pub(super) fn configure(app: &mut Desktop, ctx: &Context) {
             app.app.prefs.thinking = Thinking::High;
         }
         if name.starts_with("usage") {
+            app.app.chat.last_turn = Some(light_qwen_cloud::model::TurnReport {
+                elapsed_ms: 12_630,
+                usage: app.app.chat.usage,
+                tools: 1,
+                thinking: Thinking::High,
+                completed: true,
+                stopped: false,
+            });
+            app.app.prefs.thinking = Thinking::High;
             app.open(Overlay::Usage);
         }
         if name.starts_with("models") {
+            app.app.prefs.favorites = vec!["qwen4-max".into(), "deepseek-v4.1-flash".into()];
+            app.app.prefs.thinking = Thinking::XHigh;
+            app.app
+                .prefs
+                .thinking_by_model
+                .insert("deepseek-v4.1-flash".into(), Thinking::Max);
             app.open(Overlay::Models);
         }
         if name.starts_with("settings") {
             app.open(Overlay::Settings);
         }
+        if name.starts_with("file") {
+            let root = dunce::canonicalize(&app.app.store.root).unwrap();
+            let src = root.join("src");
+            std::fs::create_dir_all(&src).unwrap();
+            let file = src.join("energy.rs");
+            std::fs::write(&file,"//! Orbital energy conversion\n\nconst HARTREE_TO_EV: f64 = 27.211_386_24;\n\npub fn to_ev(hartree: f64) -> f64 {\n    hartree * HARTREE_TO_EV\n}\n\n#[test]\nfn converts_hartree_to_ev() {\n    let ev = to_ev(-0.25);\n    assert!((ev + 6.802_846_56).abs() < 1e-6);\n}\n").unwrap();
+            app.show_excerpt(
+                light_qwen_cloud::actions::excerpt::Excerpt::open(&root, &file).unwrap(),
+            );
+        }
         if name.starts_with("approve") {
             let proposal=Approval{id:Uuid::new_v4(),tool:"replace_text".into(),label:"修改 · src/energy.rs".into(),
-                preview:"src/energy.rs\n\n- let energy_ev = hartree * 27.2;\n+ let energy_ev = hartree * HARTREE_TO_EV;".into(),question:false,can_run:false};
+                preview:"src/energy.rs\n第 18 行，第 5 列起  ·  原片段 1 行  →  新片段 1 行\n\n-   18  │ let energy_ev = hartree * 27.2;\n+   18  │ let energy_ev = hartree * HARTREE_TO_EV;".into(),question:false,can_run:false};
             app.app.approval = Some(proposal);
         }
     }

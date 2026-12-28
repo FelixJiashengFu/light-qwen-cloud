@@ -30,12 +30,20 @@ impl Screen {
         this
     }
     fn frame(&mut self, events: Vec<GuiEvent>) {
+        self.frame_with_files(events, Vec::new());
+    }
+    fn frame_with_files(
+        &mut self,
+        events: Vec<GuiEvent>,
+        dropped_files: Vec<egui::DroppedFileHandle>,
+    ) {
         self.time += 0.12;
         let out = self.ctx.run_ui(
             RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
                 time: Some(self.time),
                 events,
+                dropped_files,
                 ..Default::default()
             },
             |ui| {
@@ -223,4 +231,194 @@ fn selectable_effort_and_yolo_require_explicit_input() {
     assert_ne!(screen.app.app.chat.id, old_id);
     assert_eq!(screen.app.app.prefs.mode, Mode::Review);
     assert_eq!(screen.app.app.chat.usage.requests, 0);
+}
+
+/// Manual measurement, no timing assertion in the normal suite. The first
+/// paint has no prior row height information. Keep each fixture distinct.
+#[test]
+#[ignore = "opt-in timing benchmark for large imported conversations"]
+fn first_paint_benchmark() {
+    use light_qwen_cloud::model::Role;
+    let mut screen = Screen::new(1140., 788.);
+    let mut samples = Vec::new();
+    for pass in 0..7 {
+        let mut chat = Conversation::new(None, "auto");
+        for n in 0..600 {
+            let role = if n % 2 == 0 {
+                Role::User
+            } else {
+                Role::Assistant
+            };
+            chat.messages.push(Message::new(role,format!(
+                "第 {pass} 组 · 第 {n} 条\n\n**文件检查**\n\n~~~rust\nfn check_{n}() {{ assert_eq!(2 + 2, 4); }}\n~~~\n\n{}",
+                "Review the model configuration and explain the code. ".repeat(5)
+            )));
+        }
+        screen.app.app.chat = chat;
+        let start = Instant::now();
+        screen.frame(Vec::new());
+        samples.push(start.elapsed().as_micros());
+        screen.frames();
+    }
+    samples.sort_unstable();
+    println!(
+        "600 msgs / 7 first paints, median {} us: {:?}",
+        samples[3], samples
+    );
+}
+
+impl Screen {
+    fn shortcut(&mut self, key: Key) {
+        self.frame(vec![GuiEvent::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::COMMAND,
+        }]);
+        self.frame(vec![GuiEvent::Key {
+            key,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers: Modifiers::COMMAND,
+        }]);
+        self.frames();
+    }
+    fn shown(&self, label: &str) -> bool {
+        self.labels.iter().any(|(s, _)| s == label)
+    }
+}
+
+#[test]
+fn find_jumps_across_pages_and_back_to_tail() {
+    use light_qwen_cloud::model::Role;
+    let mut screen = Screen::new(930., 700.);
+    for i in 0..160 {
+        screen
+            .app
+            .app
+            .chat
+            .messages
+            .push(Message::new(Role::User, format!("路径 第 {i} 条消息")));
+    }
+    screen.frames();
+    assert!(screen.shown("路径 第 159 条消息"));
+    assert!(!screen.shown("路径 第 8 条消息"));
+    screen.shortcut(Key::F);
+    screen.frame(vec![GuiEvent::Text("第 8 条".into())]);
+    screen.frames();
+    assert!(
+        screen
+            .labels
+            .iter()
+            .any(|(s, _)| s.contains("1 条匹配消息"))
+    );
+    screen.click("路径 第 8 条消息");
+    assert!(screen.app.overlay.is_none());
+    assert!(screen.shown("路径 第 8 条消息"));
+    screen.click("↓  回到最新");
+    assert!(screen.shown("路径 第 159 条消息"));
+    assert_eq!(screen.app.app.chat.messages.len(), 160);
+}
+
+#[test]
+fn desktop_fork_preserves_old_draft_and_context_scope() {
+    use light_qwen_cloud::model::Role;
+    let mut screen = Screen::new(1160., 788.);
+    screen
+        .app
+        .app
+        .key("sk-spd-synthetic-ui-fixture", false)
+        .unwrap();
+    screen.app.app.project(screen.temp.path()).unwrap();
+    let mut c = Conversation::new(screen.app.app.chat.project.clone(), "auto");
+    c.title = "原始会话".into();
+    c.messages = vec![
+        Message::new(Role::User, "第一个问题"),
+        Message::new(Role::Assistant, "第一份回答"),
+        Message::new(Role::User, "待修改的问题"),
+    ];
+    let original = c.id;
+    screen.app.app.import(c).unwrap();
+    screen.app.app.enable_yolo(original).unwrap();
+    screen.app.draft = "原来的草稿".into();
+    screen.frames();
+    screen.shortcut(Key::L);
+    screen.click("近 4 轮");
+    screen.click("应用到本对话");
+    assert_eq!(screen.app.app.chat.scope, HistoryScope::Recent4);
+    screen.click("编辑");
+    screen.click("创建分支");
+    assert_eq!(screen.app.app.chat.branch_of, Some(original));
+    assert_eq!(screen.app.app.chat.messages.len(), 2);
+    assert_eq!(screen.app.app.prefs.mode, Mode::Review);
+    assert_eq!(screen.app.draft, "待修改的问题");
+    assert_eq!(screen.app.app.chat.usage.requests, 0);
+    screen.click("原始会话");
+    assert_eq!(screen.app.app.chat.scope, HistoryScope::Recent4);
+    assert_eq!(screen.app.draft, "原来的草稿");
+    assert_eq!(screen.app.app.chat.messages.len(), 3);
+}
+
+#[test]
+fn model_picker_filters_by_name_and_favorites_survive_reload() {
+    let mut screen = Screen::new(760., 560.);
+    let mut prefs = screen.app.app.prefs.clone();
+    prefs.toggle_favorite("glm-5.4").unwrap();
+    assert!(prefs.toggle_favorite("not-a-model").is_err());
+    screen.app.app.settings(prefs).unwrap();
+    assert_eq!(
+        screen.app.app.store.preferences().unwrap().favorites,
+        ["glm-5.4"]
+    );
+    screen.shortcut(Key::K);
+    assert!(screen.shown("已收藏"));
+    screen.frame(vec![GuiEvent::Text("1214".into())]);
+    screen.frames();
+    assert!(screen.shown("deepseek-v4.1-flash-1214"));
+    assert!(!screen.shown("glm-5.4"));
+    screen.click("deepseek-v4.1-flash-1214");
+    assert_eq!(screen.app.app.prefs.model, "deepseek-v4.1-flash-1214");
+    assert!(screen.labels.iter().any(|(s, _)| s.starts_with("上下文")));
+}
+
+#[test]
+fn file_drop_requires_preview_then_only_appends_visible_lines() {
+    use std::{fs, path::PathBuf, sync::Arc};
+    #[derive(Debug)]
+    struct FileDrop(PathBuf);
+    impl egui::DroppedFile for FileDrop {
+        fn path(&self) -> &Path {
+            &self.0
+        }
+        fn bytes(&self) -> Result<Vec<u8>, String> {
+            panic!("manual quotations must use the guarded reader")
+        }
+    }
+    let mut screen = Screen::new(1140., 788.);
+    let project = dunce::canonicalize(screen.temp.path()).unwrap();
+    screen.app.app.project(&project).unwrap();
+    let file = project.join("demo.rs");
+    fs::write(&file, "// first line\nlet value=2;\n// third line\n").unwrap();
+    let drop_file = |s: &mut Screen| {
+        s.frame_with_files(Vec::new(), vec![Arc::new(FileDrop(file.clone()))]);
+        s.frames();
+    };
+    screen.app.draft = "我的问题".into();
+    drop_file(&mut screen);
+    assert!(screen.shown("加入草稿") && screen.shown("demo.rs"));
+    screen.click("取消");
+    assert_eq!(screen.app.draft, "我的问题");
+    drop_file(&mut screen);
+    screen.app.selection.as_mut().unwrap().set_test_range(2, 2);
+    screen.frames();
+    screen.click("加入草稿");
+    assert!(screen.app.draft.starts_with("我的问题"));
+    assert!(screen.app.draft.contains("let value=2;"));
+    assert!(!screen.app.draft.contains("first line") && !screen.app.draft.contains("third line"));
+    assert_eq!(screen.app.app.chat.usage.requests, 0);
+    screen.app.app.prefs.mode = Mode::Chat;
+    drop_file(&mut screen);
+    assert!(screen.app.selection.is_none() && screen.app.overlay.is_none());
 }

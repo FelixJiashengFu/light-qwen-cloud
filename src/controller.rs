@@ -4,13 +4,15 @@ use crate::{
     access::{Access, has_plan_key, redact},
     agent::{Running, guard},
     cloud::scrub_error,
+    context::{HistoryScope, MAX_PROMPT_BYTES},
     model::{
         Approval, Conversation, Decision, Event, MODELS, Message, Mode, Preferences, Role, Summary,
-        now,
+        TurnReport, now,
     },
     storage::{Store, workspace},
 };
 use anyhow::{Context, Result, bail, ensure};
+use std::time::Instant;
 use std::{path::Path, sync::mpsc::TryRecvError};
 use uuid::Uuid;
 
@@ -24,6 +26,8 @@ pub struct Controller {
     pub approval: Option<Approval>,
     pub revision: u64,
     pub warning: Option<String>,
+    last_edit: Option<Box<crate::actions::LastEdit>>,
+    active_turn: Option<(Instant, TurnReport)>,
     running: Option<Running>,
     streaming: bool,
     stopping: bool,
@@ -68,6 +72,8 @@ impl Controller {
             approval: None,
             revision: 1,
             warning,
+            last_edit: None,
+            active_turn: None,
             running: None,
             streaming: false,
             stopping: false,
@@ -101,6 +107,7 @@ impl Controller {
         prefs.projects.truncate(12);
         self.store.save_preferences(&prefs)?;
         self.prefs = prefs;
+        self.last_edit = None;
         self.chat = Conversation::new(Some(path), &self.prefs.model);
         self.history = history;
         self.touch();
@@ -115,6 +122,7 @@ impl Controller {
         self.store.save_preferences(&prefs)?;
         self.prefs = prefs;
         if self.chat.project.is_some() {
+            self.last_edit = None;
             self.chat = Conversation::new(None, &self.prefs.model);
             self.history = history;
         }
@@ -162,9 +170,42 @@ impl Controller {
     pub fn new_chat(&mut self) -> Result<()> {
         self.idle()?;
         self.prefs.mode.reset_yolo();
+        self.last_edit = None;
         self.chat = Conversation::new(self.chat.project.clone(), &self.prefs.model);
         self.touch();
         Ok(())
+    }
+    pub fn set_scope(&mut self, scope: HistoryScope) -> Result<()> {
+        self.idle()?;
+        if scope == self.chat.scope {
+            return Ok(());
+        }
+        let old = self.chat.scope;
+        self.chat.scope = scope;
+        if !self.chat.messages.is_empty()
+            && let Err(e) = self.store.save(&self.chat)
+        {
+            self.chat.scope = old;
+            return Err(e);
+        }
+        self.touch();
+        Ok(())
+    }
+    pub fn fork(&mut self, id: Uuid, index: usize) -> Result<String> {
+        self.idle()?;
+        ensure!(self.chat.id == id, "对话已切换，请重新选择消息。");
+        let (copy, draft) = self.chat.fork_at(index, &self.prefs.model)?;
+        if !copy.messages.is_empty() {
+            self.store.save(&copy)?;
+            self.history.push(copy.summary());
+            self.history
+                .sort_by_key(|s| std::cmp::Reverse((s.pinned, s.updated, s.id)));
+        }
+        self.last_edit = None;
+        self.chat = copy;
+        self.prefs.mode.reset_yolo();
+        self.touch();
+        Ok(draft)
     }
     pub fn resume(&mut self, id: Uuid) -> Result<()> {
         self.idle()?;
@@ -176,6 +217,7 @@ impl Controller {
             self.prefs.select_model(&c.model);
         }
         self.prefs.mode.reset_yolo();
+        self.last_edit = None;
         self.chat = c;
         self.touch();
         Ok(())
@@ -188,6 +230,7 @@ impl Controller {
         );
         self.store.save(&c)?;
         self.prefs.mode.reset_yolo();
+        self.last_edit = None;
         self.chat = c;
         self.refresh()
     }
@@ -226,7 +269,7 @@ impl Controller {
         self.history.retain(|s| s.id != self.chat.id);
         self.history.push(self.chat.summary());
         self.history
-            .sort_by_key(|s| std::cmp::Reverse((s.pinned, s.updated)));
+            .sort_by_key(|s| std::cmp::Reverse((s.pinned, s.updated, s.id)));
         Ok(())
     }
 
@@ -234,7 +277,7 @@ impl Controller {
         self.idle()?;
         let text = text.trim();
         ensure!(
-            !text.is_empty() && text.len() <= 64 * 1024,
+            !text.is_empty() && text.len() <= MAX_PROMPT_BYTES,
             "请输入任务，长度不要超过 64 KiB。"
         );
         ensure!(
@@ -255,15 +298,25 @@ impl Controller {
                 "原项目目录已变化，请重新选择。"
             );
         }
-        let mut chat = self.chat.clone();
         let prompt = redact(text);
+        self.chat.context_info(self.chat.scope).check(&prompt)?;
+        let mut chat = self.chat.clone();
         chat.heading(&prompt);
         chat.messages.push(Message::new(Role::User, prompt));
         chat.model.clone_from(&self.prefs.model);
+        chat.last_turn = None;
         chat.updated = now();
         // Fail closed if we cannot keep a durable record of the user's turn.
         self.store.save(&chat)?;
+        let start = Instant::now();
         let running = Running::start(self.prefs.clone(), chat.clone(), secret)?;
+        self.active_turn = Some((
+            start,
+            TurnReport {
+                thinking: self.prefs.thinking,
+                ..Default::default()
+            },
+        ));
         self.chat = chat;
         self.status = "正在连接".into();
         self.streaming = false;
@@ -294,6 +347,34 @@ impl Controller {
         self.touch();
         Ok(())
     }
+    pub fn undo_preview(&self) -> Option<&Approval> {
+        self.last_edit.as_ref().map(|edit| &edit.preview)
+    }
+
+    /// Called only from a dedicated local confirmation, never from a model tool.
+    pub fn undo_edit(&mut self, id: Uuid) -> Result<()> {
+        self.idle()?;
+        ensure!(
+            self.prefs.mode.can_write(),
+            "当前权限不允许写入，请先切换到逐项确认。"
+        );
+        let edit = self
+            .last_edit
+            .as_ref()
+            .context("此对话没有可撤销的替换。")?;
+        ensure!(edit.preview.id == id, "撤销预览已过期，请重新确认。");
+        let project = self.chat.project.as_deref().context("请先选择项目。")?;
+        edit.restore(project)?;
+        let label = format!("已{}", edit.preview.label);
+        self.last_edit = None;
+        self.chat.messages.push(Message::new(Role::Tool, label));
+        if let Err(err) = self.persist() {
+            self.warning = Some(scrub_error(&err));
+        }
+        self.touch();
+        Ok(())
+    }
+
     pub fn stop(&mut self) -> Result<()> {
         let Some(task) = &mut self.running else {
             bail!("当前没有正在进行的任务。")
@@ -332,7 +413,13 @@ impl Controller {
                 self.chat.messages.last_mut().unwrap().text.push_str(&s);
             }
             Event::EndText => self.finish_text(),
-            Event::Usage(u) => self.chat.usage.add(u),
+            Event::Usage(u) => {
+                self.chat.usage.add(u);
+                if let Some((_, report)) = &mut self.active_turn {
+                    report.usage.add(u);
+                }
+            }
+            Event::Edited(edit) => self.last_edit = Some(edit),
             Event::Ask(card) => {
                 if !self.stopping {
                     self.status = if card.question {
@@ -345,11 +432,20 @@ impl Controller {
                 }
             }
             Event::Tool { label, detail } => {
+                if let Some((_, report)) = &mut self.active_turn {
+                    report.tools = report.tools.saturating_add(1);
+                }
                 let mut msg = Message::new(Role::Tool, label);
                 msg.detail = detail;
                 self.chat.messages.push(msg);
             }
             Event::End(res) => {
+                if let Some((start, mut report)) = self.active_turn.take() {
+                    report.elapsed_ms = start.elapsed().as_millis() as u64;
+                    report.completed = res.is_ok();
+                    report.stopped = self.stopping && res.is_err();
+                    self.chat.last_turn = Some(report);
+                }
                 self.finish_text();
                 self.running = None;
                 self.status = "就绪".into();
@@ -407,6 +503,146 @@ impl Drop for Controller {
 mod tests {
     use super::*;
     use crate::model::Usage;
+
+    #[test]
+    fn latest_turn_is_independent_of_chat_totals_and_does_not_follow_branches() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut app = Controller::open(Store::at(temp.path().join("test"))?, false)?;
+        app.chat.usage.input = 500;
+        app.chat.messages.push(Message::new(Role::User, "demo"));
+        app.active_turn = Some((
+            Instant::now(),
+            TurnReport {
+                thinking: crate::model::Thinking::XHigh,
+                ..Default::default()
+            },
+        ));
+        for _ in 0..2 {
+            app.handle(Event::Usage(Usage {
+                input: 10,
+                output: 3,
+                requests: 1,
+                unreported: 0,
+            }));
+        }
+        app.handle(Event::Tool {
+            label: "test".into(),
+            detail: "transient".into(),
+        });
+        app.handle(Event::Text("answer".into()));
+        app.handle(Event::End(Ok(())));
+        let id = app.chat.id;
+        let saved = app.store.get(id, None)?;
+        let report = saved.last_turn.as_ref().unwrap();
+        assert!(report.completed && report.label().contains("超高"));
+        assert_eq!(
+            (report.usage.total(), report.usage.requests, report.tools),
+            (26, 2, 1)
+        );
+        assert_eq!(saved.usage.total(), 526);
+        assert!(!saved.markdown().contains("上轮"));
+        app.fork(id, 2)?;
+        assert!(app.chat.last_turn.is_none());
+        app.active_turn = Some((Instant::now(), TurnReport::default()));
+        app.stopping = true;
+        app.handle(Event::End(Err(anyhow::anyhow!("cancelled"))));
+        let stopped = app.chat.last_turn.as_ref().unwrap();
+        assert!(stopped.stopped && !stopped.completed);
+        Ok(())
+    }
+    #[tokio::test]
+    async fn local_undo_restores_exact_bytes_and_rejects_stale_or_foreign_changes() -> Result<()> {
+        use crate::actions::Proposal;
+        use std::fs;
+        let tmp = tempfile::tempdir()?;
+        let base = dunce::canonicalize(tmp.path())?;
+        let mut app = Controller::open(Store::at(base.join("db"))?, false)?;
+        app.project(&base)?;
+        let file = base.join("script.py");
+        let old = "注释\r\n能量 = 27.2\r\n# unchanged content\r\n";
+        fs::write(&file, old)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o750))?;
+        }
+        let replacement =
+            serde_json::json!({"path":"script.py","before":"27.2","after":"27.2114"}).to_string();
+        let apply = || Proposal::new(Mode::Yolo, &base, "replace_text", &replacement);
+        let proposal = apply()?;
+        assert!(proposal.approval.preview.contains("第 2 行，第 6 列起"));
+        assert!(!proposal.approval.preview.contains("unchanged content"));
+        let (_, receipt) = proposal.execute("").await?;
+        let receipt = receipt.unwrap();
+        assert!(!format!("{receipt:?}").contains("27.2"));
+        app.handle(Event::Edited(Box::new(receipt)));
+        let id = app.undo_preview().unwrap().id;
+        assert!(app.undo_edit(Uuid::new_v4()).is_err());
+        assert!(fs::read_to_string(&file)?.contains("27.2114"));
+        app.prefs.mode = Mode::Read;
+        assert!(app.undo_edit(id).is_err());
+        app.prefs.mode = Mode::Review;
+        app.undo_edit(id)?;
+        assert_eq!(fs::read_to_string(&file)?, old);
+        assert!(!app.busy() && app.undo_preview().is_none());
+        assert!(app.undo_edit(id).is_err());
+        assert_eq!(app.chat.usage.requests, 0);
+        assert!(!app.chat.markdown().contains("27.2"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&file)?.permissions().mode() & 0o777, 0o750);
+        }
+        let (_, receipt) = apply()?.execute("").await?;
+        app.handle(Event::Edited(Box::new(receipt.unwrap())));
+        let id = app.undo_preview().unwrap().id;
+        fs::write(&file, "user changed the file")?;
+        assert!(app.undo_edit(id).is_err());
+        assert_eq!(fs::read_to_string(&file)?, "user changed the file");
+        app.new_chat()?;
+        assert!(app.undo_preview().is_none());
+        assert!(app.undo_edit(id).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn undo_via_panel_requires_confirmation_and_returns_only_diff() -> Result<()> {
+        use crate::{actions::Proposal, panel::Panel};
+        use serde_json::json;
+        use std::fs;
+        let dir = tempfile::tempdir()?;
+        let root = dunce::canonicalize(dir.path())?;
+        let mut app = Controller::open(Store::at(root.join("store"))?, false)?;
+        app.project(&root)?;
+        let file = root.join("example.txt");
+        fs::write(&file, "other line\ncurrent\n")?;
+        let args = json!({"path":"example.txt","before":"current","after":"updated"});
+        let change = Proposal::new(Mode::Review, &root, "replace_text", &args.to_string())?;
+        let (_, receipt) = change.execute("").await?;
+        app.handle(Event::Edited(Box::new(receipt.unwrap())));
+        let mut panel = Panel::new(app);
+        let state = panel.handle(&json!({"action":"state"}))?;
+        let view = &state["snapshot"];
+        assert!(
+            view["undo"]["preview"]
+                .as_str()
+                .unwrap()
+                .contains("updated")
+        );
+        assert!(!state.to_string().contains("other line"));
+        let mut request = json!({"action":"undo_edit","editId":view["undo"]["id"],
+            "expectedConversationId":view["conversationId"], "expectedSessionId":""});
+        assert!(panel.handle(&request).is_err());
+        assert!(fs::read_to_string(&file)?.contains("updated"));
+        request["confirmed"] = json!(true);
+        let done = panel.handle(&request)?;
+        assert!(done["snapshot"]["undo"].is_null());
+        assert!(panel.handle(&request).is_err());
+        assert_eq!(fs::read_to_string(&file)?, "other line\ncurrent\n");
+        assert_eq!(done["snapshot"]["usage"]["requests"], 0);
+        Ok(())
+    }
+
     #[test]
     fn conversations_without_a_folder_remain_reachable() -> Result<()> {
         let tmp = tempfile::tempdir()?;

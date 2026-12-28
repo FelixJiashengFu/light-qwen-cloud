@@ -2,9 +2,12 @@ use crate::model::{Conversation, Preferences, Summary, now};
 use anyhow::{Context, Result, bail, ensure};
 use directories::ProjectDirs;
 use std::{
+    cell::RefCell,
+    collections::HashMap,
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
+    time::SystemTime,
 };
 use uuid::Uuid;
 
@@ -85,9 +88,42 @@ pub(crate) fn data_path(flavor: &str) -> Result<PathBuf> {
     Ok(dirs.data_local_dir().join(flavor))
 }
 
+// Process-local only. Avoid parsing every transcript on each project switch.
+// Never use a cached title or project path to authorize opening a transcript.
+#[derive(PartialEq, Eq)]
+struct Stamp {
+    len: u64,
+    modified: SystemTime,
+    created: Option<SystemTime>,
+    #[cfg(unix)]
+    identity: (u64, i64, i64),
+}
+
+impl Stamp {
+    fn read(meta: &fs::Metadata) -> Option<Self> {
+        Some(Self {
+            len: meta.len(),
+            modified: meta.modified().ok()?,
+            created: meta.created().ok(),
+            #[cfg(unix)]
+            identity: {
+                use std::os::unix::fs::MetadataExt;
+                (meta.ino(), meta.ctime(), meta.ctime_nsec())
+            },
+        })
+    }
+}
+
+struct CachedSummary {
+    stamp: Option<Stamp>,
+    project: Option<PathBuf>,
+    summary: Summary,
+}
+
 pub struct Store {
     pub root: PathBuf,
     sessions: PathBuf,
+    summaries: RefCell<HashMap<Uuid, CachedSummary>>,
     _exclusive: File,
 }
 impl Store {
@@ -109,6 +145,7 @@ impl Store {
         Ok(Self {
             root,
             sessions,
+            summaries: RefCell::default(),
             _exclusive: lock,
         })
     }
@@ -145,19 +182,25 @@ impl Store {
             data.len() <= MAX_TRANSCRIPT,
             "记录达到 12 MiB，请先导出并新建对话。"
         );
-        atomic_write(&self.path(c.id), &data).context("无法保存本地记录，请检查可用磁盘空间。")
+        atomic_write(&self.path(c.id), &data).context("无法保存本地记录，请检查可用磁盘空间。")?;
+        self.summaries.borrow_mut().remove(&c.id);
+        Ok(())
     }
-    pub fn get(&self, id: Uuid, project: Option<&Path>) -> Result<Conversation> {
+    fn read_session(&self, id: Uuid) -> Result<Conversation> {
         let c: Conversation =
             serde_json::from_slice(&bounded_read(&self.path(id), MAX_TRANSCRIPT)?)?;
-        ensure!(
-            c.id == id && c.project.as_deref() == project,
-            "会话与当前项目不匹配。"
-        );
+        ensure!(c.id == id, "记录文件编号不匹配。");
+        Ok(c)
+    }
+    pub fn get(&self, id: Uuid, project: Option<&Path>) -> Result<Conversation> {
+        let c = self.read_session(id)?;
+        ensure!(c.project.as_deref() == project, "会话与当前项目不匹配。");
         Ok(c)
     }
     pub fn list(&self, project: Option<&Path>) -> Result<Vec<Summary>> {
         let mut items = Vec::new();
+        let mut old = self.summaries.take();
+        let mut next = HashMap::with_capacity(old.len());
         for e in fs::read_dir(&self.sessions)? {
             let path = e?.path();
             if path.extension().is_none_or(|e| e != "json") {
@@ -170,11 +213,38 @@ impl Store {
             else {
                 continue;
             };
-            if let Ok(c) = self.get(id, project) {
-                items.push(c.summary())
+            if path != self.path(id) {
+                continue;
             }
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !meta.is_file() || meta.len() > MAX_TRANSCRIPT as u64 {
+                continue;
+            }
+            let stamp = Stamp::read(&meta);
+            let entry = if let Some(hit) = old.remove(&id)
+                && stamp.is_some()
+                && hit.stamp == stamp
+            {
+                hit
+            } else {
+                let Ok(chat) = self.read_session(id) else {
+                    continue;
+                };
+                CachedSummary {
+                    stamp,
+                    summary: chat.summary(),
+                    project: chat.project,
+                }
+            };
+            if entry.project.as_deref() == project {
+                items.push(entry.summary.clone());
+            }
+            next.insert(id, entry);
         }
-        items.sort_by_key(|s| std::cmp::Reverse((s.pinned, s.updated)));
+        self.summaries.replace(next);
+        items.sort_by_key(|s| std::cmp::Reverse((s.pinned, s.updated, s.id)));
         Ok(items)
     }
     pub fn rename(&self, id: Uuid, project: Option<&Path>, title: &str) -> Result<()> {
@@ -200,6 +270,7 @@ impl Store {
             bail!("会话已删除。")
         }
         fs::remove_file(self.path(id))?;
+        self.summaries.borrow_mut().remove(&id);
         Ok(())
     }
 }
@@ -207,6 +278,35 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn summary_cache_tracks_disk_changes_without_granting_access() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let store = Store::at(tmp.path().into())?;
+        let a = tmp.path().join("alpha");
+        let b = tmp.path().join("beta");
+        let mut c = Conversation::new(Some(a.clone()), "auto");
+        store.save(&c)?;
+        assert_eq!(store.list(Some(&a))?.len(), 1);
+        assert!(store.list(Some(&b))?.is_empty());
+        assert_eq!(store.summaries.borrow().len(), 1);
+        store.rename(c.id, Some(&a), "renamed")?;
+        assert_eq!(store.list(Some(&a))?[0].title, "renamed");
+        c.project = Some(b.clone());
+        c.title = "moved".into();
+        atomic_write(&store.path(c.id), &serde_json::to_vec(&c)?)?;
+        assert!(store.get(c.id, Some(&a)).is_err());
+        assert!(store.list(Some(&a))?.is_empty());
+        assert_eq!(store.list(Some(&b))?[0].title, "moved");
+        atomic_write(&store.path(c.id), b"broken")?;
+        assert!(store.list(Some(&b))?.is_empty());
+        assert!(store.summaries.borrow().is_empty());
+        store.save(&c)?;
+        assert_eq!(store.list(Some(&b))?.len(), 1);
+        fs::remove_file(store.path(c.id))?;
+        assert!(store.list(Some(&b))?.is_empty());
+        assert!(store.summaries.borrow().is_empty());
+        Ok(())
+    }
     #[test]
     fn isolated_records_and_atomic_replace() -> Result<()> {
         let d = tempfile::tempdir()?;

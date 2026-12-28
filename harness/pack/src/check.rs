@@ -95,6 +95,26 @@ pub fn helper(executable: &Path) -> Result<()> {
             "Private history must not be shared by default"
         );
         let expected = &snapshot["conversationId"];
+        let cached = send(json!({"action":"state","ifVersion":snapshot["version"]}))?;
+        ensure!(
+            cached["unchanged"] == true && cached.get("snapshot").is_none(),
+            "Unchanged poll unexpectedly returned the transcript"
+        );
+        let scope = send(
+            json!({"action":"scope","scope":"Recent4","expectedSessionId":"test","expectedConversationId":expected}),
+        )?;
+        ensure!(
+            scope["snapshot"]["scope"] == "Recent4"
+                && scope["snapshot"]["version"] != snapshot["version"],
+            "Scope change not reflected"
+        );
+        let star = send(
+            json!({"action":"favorite","model":"qwen4-max","expectedSessionId":"test","expectedConversationId":expected}),
+        )?;
+        ensure!(
+            star["snapshot"]["favorites"] == json!(["qwen4-max"]),
+            "Favorite not saved"
+        );
         let configure = json!({"action":"configure", "model":"qwen4-max", "thinking":"XHigh", "expectedSessionId":"test", "expectedConversationId":expected});
         let changed = send(configure)?;
         ensure!(
@@ -114,7 +134,9 @@ pub fn helper(executable: &Path) -> Result<()> {
             json!({"action":"new","expectedSessionId":"test","expectedConversationId":expected});
         let fresh = send(create.clone())?;
         ensure!(
-            fresh["ok"] == true && fresh["snapshot"]["conversationId"] != *expected,
+            fresh["ok"] == true
+                && fresh["snapshot"]["conversationId"] != *expected
+                && fresh["snapshot"]["scope"] == "All",
             "New conversation failed"
         );
         ensure!(
@@ -145,7 +167,7 @@ pub fn helper(executable: &Path) -> Result<()> {
         .join()
         .map_err(|_| anyhow::anyhow!("Smoke test worker failed"))??;
     println!(
-        "Offline check passed: project, draft, private history, effort, YOLO reset, stale windows and EOF."
+        "Offline check passed: project, draft, private history, conditional polling, scope, favorites, effort, YOLO reset, stale windows and EOF."
     );
     Ok(())
 }

@@ -1,9 +1,11 @@
 mod composer;
 mod dialogs;
+mod excerpt;
 mod paint;
 #[cfg(debug_assertions)]
 mod preview;
 mod rail;
+mod session;
 #[cfg(test)]
 mod tests;
 mod transcript;
@@ -34,9 +36,14 @@ enum Overlay {
     Manage(Uuid),
     Delete(Uuid),
     Approval,
+    Undo(Uuid),
     Mode,
     Yolo(Uuid),
     Thinking,
+    Context,
+    Find,
+    File,
+    Branch(Uuid, usize),
     Guide,
 }
 pub struct Desktop {
@@ -47,6 +54,12 @@ pub struct Desktop {
     draft: String,
     drafts: std::collections::HashMap<Uuid, String>,
     filter: String,
+    navigation: transcript::Navigation,
+    search: session::Search,
+    selection: Option<excerpt::Selection>,
+    model_filter: String,
+    scope_edit: HistoryScope,
+    focus_filter: bool,
     secret: String,
     save_secret: bool,
     prefs: Preferences,
@@ -88,6 +101,12 @@ impl Desktop {
             draft: String::new(),
             drafts: Default::default(),
             filter: String::new(),
+            navigation: Default::default(),
+            search: Default::default(),
+            selection: None,
+            model_filter: String::new(),
+            scope_edit: HistoryScope::All,
+            focus_filter: false,
             secret: String::new(),
             save_secret: false,
             used: String::new(),
@@ -145,10 +164,21 @@ impl Desktop {
                 .map(|s| s.title.clone())
                 .unwrap_or_default();
         }
+        if kind != Overlay::File {
+            self.selection = None;
+        }
+        self.focus_filter = matches!(kind, Overlay::Find | Overlay::Models);
+        if kind == Overlay::Models {
+            self.model_filter.clear();
+        }
+        if kind == Overlay::Context {
+            self.scope_edit = self.app.chat.scope;
+        }
         self.overlay = Some(kind);
     }
     fn close(&mut self) {
         self.overlay = None;
+        self.selection = None;
         self.error.clear();
         self.secret.zeroize();
         self.save_secret = false;
@@ -172,11 +202,16 @@ impl Desktop {
         if self.done(result).is_some() {
             if old != self.app.chat.id {
                 let text = std::mem::take(&mut self.draft);
-                if !text.trim().is_empty() && self.drafts.len() < 50 {
+                if !text.trim().is_empty()
+                    && self.drafts.len() < 50
+                    && !light_qwen_cloud::access::has_plan_key(&text)
+                {
                     self.drafts.insert(old, text);
                 }
                 self.draft = self.drafts.remove(&self.app.chat.id).unwrap_or_default();
                 self.filter.clear();
+                self.search = Default::default();
+                self.navigation = Default::default();
                 self.set_focus = true;
             }
             self.close();
@@ -267,6 +302,7 @@ impl Desktop {
         let result = self.app.send(&self.draft);
         if self.done(result).is_some() {
             self.draft.clear();
+            self.navigation.latest(&self.app.chat);
             self.set_focus = true;
         }
     }
@@ -343,6 +379,24 @@ impl Desktop {
             ) {
                 self.export(self.app.chat.id);
             }
+            if icon(ui, c, pos2(right - 120., h), Glyph::Search, "搜索当前对话") {
+                self.open(Overlay::Find);
+            }
+            end -= 80.;
+        }
+        if let Some(card) = self.app.undo_preview()
+            && !self.app.busy()
+        {
+            let id = card.id;
+            if icon(
+                ui,
+                c,
+                pos2(end - 14., h),
+                Glyph::Refresh,
+                "撤销最近一次文本替换",
+            ) {
+                self.open(Overlay::Undo(id));
+            }
             end -= 40.;
         }
         if !self.rail_visible {
@@ -372,15 +426,25 @@ impl Desktop {
         let content = rect(x, r.top() + 62., w, y - r.top() - 74.);
         if self.app.chat.messages.is_empty() {
             self.welcome(ui, c, content);
-        } else if let Some(s) = transcript::draw(
+        } else if let Some(intent) = transcript::draw(
             ui,
             content,
             c,
             self.mark.id(),
             &self.app.chat,
             self.app.busy(),
+            &mut self.navigation,
         ) {
-            self.quote(&s);
+            match intent {
+                transcript::Interaction::Quote(s) => self.quote(&s),
+                transcript::Interaction::Branch(index) => {
+                    if self.app.busy() {
+                        self.alert("请等待本轮结束后再创建分支。", true);
+                    } else {
+                        self.open(Overlay::Branch(self.app.chat.id, index));
+                    }
+                }
+            }
         }
         self.composer(ui, c, rect(x, y, w, bottom - y));
         if let Some((message, bad, start)) = &self.notice {
@@ -431,6 +495,34 @@ impl Desktop {
             }
         });
         if self.overlay.is_none() && !self.ime {
+            let dropped = ctx.input(|i| {
+                i.raw
+                    .dropped_files
+                    .iter()
+                    .map(|f| f.path().to_owned())
+                    .collect::<Vec<_>>()
+            });
+            if let [file] = dropped.as_slice() {
+                self.preview_file(file);
+                return;
+            }
+            if dropped.len() > 1 {
+                self.alert("请一次拖入一个项目文本文件。", true);
+                return;
+            }
+            if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::O)) {
+                self.choose_file();
+                return;
+            }
+            if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F)) {
+                self.open(Overlay::Find);
+            }
+            if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::K)) {
+                self.open(Overlay::Models);
+            }
+            if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::L)) {
+                self.open(Overlay::Context);
+            }
             if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::N)) {
                 self.change(Controller::new_chat);
             }

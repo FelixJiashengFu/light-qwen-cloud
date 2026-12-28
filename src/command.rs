@@ -122,7 +122,7 @@ fn mac_path(path: &std::ffi::OsStr, home: Option<&Path>) -> Result<std::ffi::OsS
 
 pub async fn run(root: &Path, command: &str) -> Result<String> {
     #[cfg(windows)]
-    let mut process = {
+    let process = {
         let sys = std::env::var_os("SystemRoot").context("Windows 系统路径不可用。")?;
         let mut p =
             Command::new(Path::new(&sys).join(r"System32\WindowsPowerShell\v1.0\powershell.exe"));
@@ -139,12 +139,16 @@ pub async fn run(root: &Path, command: &str) -> Result<String> {
         p
     };
     #[cfg(unix)]
-    let mut process = {
+    let process = {
         let mut p = Command::new("/bin/sh");
         p.process_group(0);
         p.args(["-c", command]);
         p
     };
+    collect(root, process).await
+}
+
+async fn collect(root: &Path, mut process: Command) -> Result<String> {
     process.env_clear();
     for name in [
         "PATH",
@@ -243,6 +247,23 @@ mod tests {
         }
         Ok(())
     }
+    /// Exercise job setup and both pipes independently of PowerShell startup.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_job_collects_both_pipes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = std::env::var_os("SystemRoot").context("no system directory")?;
+        let mut cmd = Command::new(Path::new(&root).join(r"System32\cmd.exe"));
+        cmd.creation_flags(0x08000000)
+            .args(["/D", "/C"])
+            .raw_arg("echo test-stdout & echo test-stderr 1>&2");
+        let out = collect(dir.path(), cmd).await?;
+        assert!(
+            out.contains("test-stdout") && out.contains("[stderr]") && out.contains("test-stderr")
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn command_outputs_are_collected() -> Result<()> {
         let d = tempfile::tempdir()?;

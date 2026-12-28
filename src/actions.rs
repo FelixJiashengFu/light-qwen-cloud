@@ -3,7 +3,6 @@
 use crate::{
     access::{has_plan_key, redact},
     model::{Approval, Mode, short},
-    storage::atomic_write,
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
@@ -13,6 +12,8 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 use uuid::Uuid;
+
+pub mod excerpt;
 
 const MAX_FILE: u64 = 1024 * 1024;
 const MAX_VIEW: usize = 24_000;
@@ -273,6 +274,92 @@ fn search(base: &Path, dir: &Path, query: &str) -> Result<String> {
         Ok(hits.join("\n"))
     }
 }
+// Keep only the latest reversible replacement in the active controller.
+// Full file contents are never serializable and never part of a model reply.
+pub struct LastEdit {
+    root: PathBuf,
+    relative: String,
+    before: zeroize::Zeroizing<String>,
+    after: zeroize::Zeroizing<String>,
+    pub(crate) preview: Approval,
+}
+
+impl std::fmt::Debug for LastEdit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LastEdit")
+            .field("id", &self.preview.id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl LastEdit {
+    pub(crate) fn restore(&self, root: &Path) -> Result<()> {
+        ensure!(
+            root == self.root && dunce::canonicalize(root)? == root,
+            "项目已切换，无法撤销。"
+        );
+        let target = resolve_path(root, &self.relative, false)?;
+        replace_if_unchanged(&target, &self.after, &self.before)
+            .context("撤销失败。请检查文件是否已被修改、移动或设为只读。")
+    }
+}
+
+fn replace_if_unchanged(path: &Path, expected: &str, replacement: &str) -> Result<()> {
+    let mut pending = tempfile::NamedTempFile::new_in(path.parent().context("找不到目标目录。")?)?;
+    pending.write_all(replacement.as_bytes())?;
+    let meta = fs::symlink_metadata(path)?;
+    ensure!(
+        meta.is_file() && !meta.permissions().readonly(),
+        "文件不可写，已取消。"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Preserve ordinary access and executable bits on the staged file.
+        pending
+            .as_file()
+            .set_permissions(fs::Permissions::from_mode(
+                meta.permissions().mode() & 0o777,
+            ))?;
+    }
+    pending.as_file().sync_all()?;
+    ensure!(
+        read(path)? == expected,
+        "文件在审批时已变化，取消写入。请重新读取。"
+    );
+    pending.persist(path)?;
+    Ok(())
+}
+
+fn edit_preview(path: &Path, line: usize, column: usize, before: &str, after: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = format!(
+        "{}\n第 {line} 行，第 {column} 列起  ·  原片段 {} 行  →  新片段 {} 行\n\n",
+        path.display(),
+        before.lines().count(),
+        after.lines().count()
+    );
+    for (prefix, fragment) in [('-', before), ('+', after)] {
+        for (i, row) in fragment.split_inclusive('\n').enumerate() {
+            let number = line + i;
+            let _ = write!(out, "{prefix} {number:>4}  │ {row}");
+            if !row.ends_with('\n') {
+                out.push('\n');
+            }
+        }
+    }
+    // Don't reject a previously reviewable multi-line edit because of line numbers.
+    if out.len() > MAX_PREVIEW {
+        return format!(
+            "{}\n\n- {}\n+ {}",
+            path.display(),
+            before.replace('\n', "\n- "),
+            after.replace('\n', "\n+ ")
+        );
+    }
+    out
+}
+
 enum Operation {
     List,
     Read(usize, usize),
@@ -281,6 +368,7 @@ enum Operation {
     Replace {
         before_file: String,
         after_file: String,
+        reverse_preview: String,
     },
     Command(String),
     Question,
@@ -377,20 +465,27 @@ impl Proposal {
                     !before.is_empty() && original.matches(before).count() == 1,
                     "替换内容必须在原文件中恰好出现一次。"
                 );
+                ensure!(before != after, "替换前后内容相同，无需修改。");
+                let offset = original.find(before).context("找不到替换起点。")?;
+                let prefix = &original[..offset];
+                let line = 1 + prefix.bytes().filter(|&b| b == b'\n').count();
+                let column = 1 + prefix
+                    .rsplit('\n')
+                    .next()
+                    .unwrap_or_default()
+                    .chars()
+                    .count();
                 let updated = original.replacen(before, after, 1);
                 ensure!(updated.len() <= MAX_FILE as usize, "目标文件过大。");
-                let diff = format!(
-                    "{}\n\n- {}\n+ {}",
-                    target.display(),
-                    before.replace('\n', "\n- "),
-                    after.replace('\n', "\n+ ")
-                );
+                let diff = edit_preview(&target, line, column, before, after);
+                let reverse_preview = edit_preview(&target, line, column, after, before);
                 (
                     format!("修改 · {path}"),
                     diff,
                     Operation::Replace {
                         before_file: original,
                         after_file: updated,
+                        reverse_preview,
                     },
                 )
             }
@@ -419,6 +514,7 @@ impl Proposal {
             }
             _ => bail!("当前模式不支持此操作。"),
         };
+        ensure!(!has_plan_key(&preview), "操作中包含密钥，已阻止。");
         ensure!(
             preview.len() <= MAX_PREVIEW && !invisible(&preview),
             "操作内容过大或含有不可见控制符，请拆分。"
@@ -440,6 +536,11 @@ impl Proposal {
     }
 
     pub async fn run(self, answer: &str) -> Result<String> {
+        Ok(self.execute(answer).await?.0)
+    }
+
+    pub(crate) async fn execute(self, answer: &str) -> Result<(String, Option<LastEdit>)> {
+        let mut undo = None;
         ensure!(
             dunce::canonicalize(&self.base)? == self.base,
             "工作区已改变。"
@@ -481,16 +582,23 @@ impl Proposal {
             Operation::Replace {
                 before_file,
                 after_file,
+                reverse_preview,
             } => {
-                ensure!(
-                    read(&dest)? == before_file,
-                    "文件在审批时已变化，取消写入。请重新读取。"
-                );
-                let permissions = fs::metadata(&dest)?.permissions();
-                ensure!(!permissions.readonly(), "文件为只读，未修改。");
-                atomic_write(&dest, after_file.as_bytes())?;
-                #[cfg(unix)]
-                fs::set_permissions(&dest, permissions)?;
+                replace_if_unchanged(&dest, &before_file, &after_file)?;
+                undo = Some(LastEdit {
+                    root: self.base,
+                    relative: self.path.clone(),
+                    before: zeroize::Zeroizing::new(before_file),
+                    after: zeroize::Zeroizing::new(after_file),
+                    preview: Approval {
+                        id: Uuid::new_v4(),
+                        tool: "undo_edit".into(),
+                        label: format!("撤销修改 · {}", self.path),
+                        preview: reverse_preview,
+                        question: false,
+                        can_run: false,
+                    },
+                });
                 format!("已更新 {}。", self.path)
             }
             Operation::Command(cmd) => crate::command::run(&self.base, &cmd).await?,
@@ -502,7 +610,7 @@ impl Proposal {
                 answer.trim().to_owned()
             }
         };
-        Ok(short(&redact(&result), MAX_TOOL_RESULT))
+        Ok((short(&redact(&result), MAX_TOOL_RESULT), undo))
     }
 }
 

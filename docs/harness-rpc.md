@@ -15,17 +15,29 @@
 
 | action | 其他字段 | 用途 |
 |---|---|---|
-| state | 无 | 取当前快照。面板可见时轮询。 |
+| state | 可选 `ifVersion` | 返回快照。版本匹配时只返回 `{"ok":true,"unchanged":true}`。 |
+| scope | `scope` | 按对话选择 `All`、`Recent12`、`Recent4` 或 `Current`。 |
+| favorite | `model` | 切换具体模型的星标。 |
+| fork | `index`、`expectedVersion` | 用快照消息的原始非负索引创建分支。源消息必须是有效问答，版本必须匹配。 |
+| pin | `conversationId` | 置顶或取消置顶当前项目内的记录。 |
+| rename | `conversationId`、`title` | 修改当前项目内的名称，1 到 80 个字符。 |
+| undo_edit | `editId`、`confirmed: true` | 空闲时确认撤销当前对话最近一次内置文本替换。要求允许写入，且目标仍与替换后的文件一致。 |
 | workspace | sessionId 字符串 | 宿主解析为 path 字符串和 sessionId 传给子进程。每次需要跟随当前项目时调用，重复传同一项目不会清空会话。 |
 | key | value 字符串，规范化后至多 4096 字节 | 只在当前进程使用。空字符串清除。前端与原生助手使用相同的本地校验。 |
 | configure | model 字符串或 mode 字符串或 thinking 字符串或 share 布尔值，都是可选字段。不能用 configure 开启 YOLO | 配置个人套餐。share 表示允许绑定会话的主聊天读取当前对话正文，默认关闭。 |
 | new | 无 | 当前项目新建会话。 |
 | resume | conversationId 字符串 | 选择当前项目的本机记录。 |
 | enable_yolo | confirmed 必须为 true | 先核对项目并确认风险。要求非空的绑定会话，授权仅限当前对话。 |
-| send | text、expectedMode 字符串 | 用户在面板主动发送时携带当前显示的权限模式。YOLO 不能省略 expectedMode，权限不符时拒绝。 |
+| send | `text`、`expectedMode`、`expectedScope`、`expectedVersion` | 新客户端提交时携带可见的权限、历史范围和版本。任一不符即拒绝，禁止自动重发。旧客户端可省略范围和版本，YOLO 必须携带权限。 |
 | interrupt | 无 | 停止。 |
 | decide | approvalId 字符串、allow 布尔值、answer 字符串 | 允许一次、回复提问或拒绝。 |
 | clear_draft | draftId 字符串 | 用户已接收或放弃来自工具的草稿。 |
+
+`version` 是助手实例和当前修订号组成的不透明字符串。助手先处理工作线程事件，再检查版本。切换工作区、收到回复或审批、修改配置以及重启都会使旧版本失效。没有变化的回执不包含快照，客户端继续使用上一次快照。
+
+`messages` 最多保留最近 250 条原始消息，正文和详情的 UTF-8 字节合计不超过 450,000，截断时另加提示。单条正文显示至多 65,536 个字符，详情为 4,000。每条实际消息的 `index` 始终指向完整记录。`context` 在完整记录上统计，`start` 为历史起点，`included` 与 `available` 按可见问答条数计算，`bytes` 不含未发送的草稿。`history` 最多包含 200 条摘要。
+
+分支动作成功时，顶层的 `editorText` 仅在这一条响应中交给编辑器，新快照的 `branchOf` 指向来源对话。搜索、引用和分支均不发起模型调用。`undo` 是反向差异卡，完整文件副本只留在当前助手的内存中。`turnReport` 是上一轮的本机用量说明，旧记录中可为空。主聊天工具无权调用上述侧栏写动作。
 
 成功响应示例（省略宿主配对用的数字 id）。`revision` 递增，轮询时忽略过期响应。空字符串指无内容。模型列表由助手进程提供。mode 可选 Chat、Read、Review。只有单独调用 enable_yolo 后才会出现 Yolo。thinking 使用快照 thinkingOptions 中当前模型允许的 value。候选有 Default、On、Off、Low、Medium、High、XHigh 和 Max。thinkingHint 解释当前模型的限制，切换模型会恢复上次选择。问题 approval.question 为 true 时需用户填非空 answer。普通决定 answer 可省略。
 
@@ -33,14 +45,16 @@
 {
  "ok":true,
  "snapshot":{
-    "revision":4, "project":"D:\\demo","sessionId":"host-abc",
+    "version":"instance-4","revision":4, "project":"D:\\demo","sessionId":"host-abc",
     "configured":true,"source":"环境变量",
     "models":["auto","qwen4-max"],"model":"auto","mode":"Review","thinking":"Default","share":false,
     "thinkingOptions":[{"value":"Default","label":"跟随模型","description":"使用服务端默认设置"}],
     "thinkingHint":"Auto 由平台路由。请先选择具体模型，再调节推理强度。",
     "busy":false,"status":"就绪",
     "conversationId":"uuid","title":"新对话",
-    "messages":[{"role":"user","text":"你好","at":1798000000000},{"role":"assistant","text":"你好","at":1798000000000}],
+    "scope":"All","context":{"start":0,"available":2,"included":2,"bytes":12},
+    "branchOf":null,"undo":null,"turnReport":null,"favorites":[],
+    "messages":[{"index":0,"role":"user","text":"你好","at":1798000000000},{"index":1,"role":"assistant","text":"你好","at":1798000000000}],
     "usage":{"input":0,"output":0,"requests":0,"unreported":0},
     "history":[{"id":"uuid","title":"会话标题","updated":1798000000000,"pinned":false,"model":"auto","messages":2,"total":0,"snippet":"摘要"}],
     "draft":"","draftId":"","openSeq":0,"approval":null
