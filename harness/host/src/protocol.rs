@@ -45,6 +45,7 @@ impl Failure {
 
 pub struct RequestInfo<'a> {
     pub owner: bool,
+    pub desktop_host: bool,
     pub remote: &'a str,
     pub method: &'a str,
     pub host: &'a str,
@@ -96,14 +97,27 @@ pub fn guard(info: &RequestInfo<'_>) -> Check<()> {
     if info.method != "POST" {
         return Err(Failure(405, "仅支持 POST。"));
     }
-    let expected = origin_parts(info.server_origin.trim_end_matches('/')).ok_or(BLOCKED)?;
-    // Browser origin and HTTP Host must match exactly. DSH may advertise the
-    // same listener on 127.0.0.1 while a user browses localhost or [::1].
-    if info.marker != "1"
-        || !matches!(info.site, "" | "same-origin")
-        || origin_parts(info.origin) != Some(expected)
-        || info.origin.split_once("://").map(|(_, s)| s) != Some(info.host)
-    {
+    let server = info.server_origin.trim_end_matches('/');
+    let expected = origin_parts(server).ok_or(BLOCKED)?;
+    // Web clients must provide a matching browser Origin and Host. Desktop
+    // validates dsh-app://app in Electron, then forwards the request without
+    // Origin or Sec-Fetch-Site. Accept that shape only in the IPC-backed
+    // Electron Host on its exact loopback authority, never in the Web Host.
+    let source_ok = match info.marker {
+        "1" => {
+            matches!(info.site, "" | "same-origin")
+                && origin_parts(info.origin) == Some(expected)
+                && info.origin.split_once("://").map(|(_, s)| s) == Some(info.host)
+        }
+        "desktop-v1" => {
+            info.desktop_host
+                && info.origin.is_empty()
+                && info.site.is_empty()
+                && server.split_once("://").map(|(_, s)| s) == Some(info.host)
+        }
+        _ => false,
+    };
+    if !source_ok {
         return Err(BLOCKED);
     }
     if !info
@@ -207,6 +221,7 @@ mod tests {
     fn local() -> RequestInfo<'static> {
         RequestInfo {
             owner: true,
+            desktop_host: false,
             remote: "::ffff:127.0.0.1",
             method: "POST",
             host: "localhost:51600",
@@ -217,6 +232,92 @@ mod tests {
             content_type: "application/json; charset=utf-8",
             length: "20",
         }
+    }
+    #[test]
+    fn authenticated_desktop_relay_is_distinct_from_the_web_origin() {
+        let desktop = || RequestInfo {
+            desktop_host: true,
+            marker: "desktop-v1",
+            host: "127.0.0.1:51600",
+            remote: "127.0.0.1",
+            origin: "",
+            site: "",
+            ..local()
+        };
+        guard(&desktop()).unwrap();
+        for bad in [
+            RequestInfo {
+                desktop_host: false,
+                ..desktop()
+            },
+            RequestInfo {
+                owner: false,
+                ..desktop()
+            },
+            RequestInfo {
+                remote: "192.0.2.5",
+                ..desktop()
+            },
+            RequestInfo {
+                marker: "1",
+                ..desktop()
+            },
+            RequestInfo {
+                marker: "",
+                ..desktop()
+            },
+            RequestInfo {
+                origin: "null",
+                ..desktop()
+            },
+            RequestInfo {
+                origin: "https://elsewhere.invalid",
+                ..desktop()
+            },
+            RequestInfo {
+                site: "cross-site",
+                ..desktop()
+            },
+            RequestInfo {
+                host: "127.0.0.1:51601",
+                ..desktop()
+            },
+            RequestInfo {
+                host: "localhost:51600",
+                ..desktop()
+            },
+            RequestInfo {
+                server_origin: "http://192.0.2.5:51600",
+                ..desktop()
+            },
+        ] {
+            assert_eq!(guard(&bad), Err(BLOCKED));
+        }
+        assert_eq!(
+            guard(&RequestInfo {
+                method: "GET",
+                ..desktop()
+            })
+            .unwrap_err()
+            .0,
+            405
+        );
+        assert_eq!(
+            guard(&RequestInfo {
+                content_type: "text/plain",
+                ..desktop()
+            })
+            .unwrap_err()
+            .0,
+            415
+        );
+        assert_eq!(
+            guard(&RequestInfo {
+                length: "131073",
+                ..desktop()
+            }),
+            Err(TOO_BIG)
+        );
     }
     #[test]
     fn owner_localhost_guard() {

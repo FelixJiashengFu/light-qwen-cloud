@@ -109,7 +109,15 @@ async fn panel(ctx: &JsValue, req: &JsValue, peer: &JsValue, bridge: &Rc<Bridge>
         .as_string()
         .ok_or(BLOCKED)?;
     let headers = get(req, "headers");
+    // Electron runs the Desktop Host as a Node child with an IPC channel.
+    // Do not infer the host environment from client-supplied headers.
+    let desktop_host = PROCESS.with(|p| {
+        !string(&get(p, "versions"), "electron").is_empty()
+            && get(p, "connected").as_bool() == Some(true)
+            && get(p, "send").is_function()
+    });
     guard(&RequestInfo {
+        desktop_host,
         owner: string(&get(peer, "principal"), "kind") == "owner"
             && get(&get(peer, "signal"), "aborted").as_bool() != Some(true),
         remote: &string(&get(req, "socket"), "remoteAddress"),

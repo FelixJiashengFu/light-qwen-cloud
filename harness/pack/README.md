@@ -1,5 +1,7 @@
 # 构建桌面版与 Harness 插件
 
+桌面应用和插件可独立发版。桌面包版本来自根项目的 Cargo 元数据，插件包版本来自 `harness/package/package.json`，须与打包器版本一致。v0.2.1 只更新插件，独立桌面应用和原生助手仍为 v0.2.0。
+
 ## 单架构插件
 
 在项目根目录运行。构建使用 Rust 2024 和 Cargo 的 `trim-paths` 功能，在 Rust 1.101 上验证。安装 WebAssembly 目标与匹配版本的 wasm-bindgen CLI。已有匹配版本时可省略安装。

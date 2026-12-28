@@ -1,6 +1,13 @@
 # Harness 本地消息协议
 
-宿主在用户电脑上与原生 qwen-panel 子进程通过标准输入输出交换单行 JSON。网页仅向同源 `/plugins/dsh-light-qwen-cloud/rpc` 发送 POST。请求头含 `content-type: application/json` 及 `x-light-qwen: 1`。宿主分配 id。在子进程响应中按 id 配对。通信不使用额外监听端口。
+宿主在用户电脑上与原生 qwen-panel 子进程通过标准输入输出交换单行 JSON。客户端只向同源 `/plugins/dsh-light-qwen-cloud/rpc` 发送 JSON POST。宿主分配 id。在子进程响应中按 id 配对。通信不使用额外监听端口。
+
+## 连接方式
+
+所有请求都通过 Harness 的 `auth: required` 路由，由宿主提供有效的 owner 身份。插件继续验证本机回环连接、POST、JSON 类型及 128 KiB 限制。客户端标记仅区分传输方式，不能代替身份验证。
+
+- Web 使用 `x-light-qwen: 1`，要求浏览器 Origin 和 Host 对应同一回环地址与监听端口。
+- 自 v0.2.1 起，[Harness 桌面版](https://github.com/deepseek-ai/deepseek-harness/blob/master/apps/desktop/README.md) 的 `dsh-app://app` 渲染窗口使用 `x-light-qwen: desktop-v1`。Electron 在转发前校验页面来源，再移除浏览器的 Origin 和 Sec-Fetch-Site。插件仅在有父进程 IPC 连接的 Electron 宿主内接受该转发形式，要求 Host 与本机监听地址和端口完全一致。普通 Web 宿主不接受缺少 Origin 的请求。
 
 ## 侧栏动作
 

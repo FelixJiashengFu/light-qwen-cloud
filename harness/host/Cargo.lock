@@ -66,7 +66,7 @@ dependencies = [
 
 [[package]]
 name = "light-qwen-cloud-host"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "futures-channel",
  "js-sys",

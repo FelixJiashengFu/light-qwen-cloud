@@ -2,11 +2,11 @@
 
 ## 先选入口
 
-从 [GitHub 发布页](https://github.com/FelixJiashengFu/light-qwen-cloud/releases/tag/v0.2.0) 下载对应平台的文件，核对同一版本的 `SHA256SUMS.txt`。
+根据需要下载[独立应用 v0.2.0](https://github.com/FelixJiashengFu/light-qwen-cloud/releases/tag/v0.2.0) 或 [Harness 插件 v0.2.1](https://github.com/FelixJiashengFu/light-qwen-cloud/releases/tag/v0.2.1)，核对所在发布页的 `SHA256SUMS.txt`。
 
 - **Mac** 使用 `Light-QwenCloud-v0.2.0-macOS-universal.dmg`，适用于 macOS 13 及以上系统。Apple Silicon 和 Intel 使用同一个包。打开镜像，把 `Light QwenCloud.app` 拖到「应用程序」，从那里启动。
 - **Windows x64** 完整解压 `Light-QwenCloud-v0.2.0-Windows-x64.zip`，双击 `Light QwenCloud.exe`。
-- **DeepSeek Harness** 使用文件名以 `dsh-light-qwen-cloud` 开头、与系统匹配的插件 ZIP。[安装侧栏插件](../harness/package/README.md) 后可单独使用。
+- **DeepSeek Harness** 使用文件名以 `dsh-light-qwen-cloud-v0.2.1` 开头、与系统匹配的插件 ZIP。[安装侧栏插件](../harness/package/README.md) 后可单独使用。
 
 Mac 可在下载目录执行 `shasum -a 256 Light-QwenCloud-v0.2.0-macOS-universal.dmg`，Windows 可在 PowerShell 执行 `Get-FileHash .\Light-QwenCloud-v0.2.0-Windows-x64.zip`。Mac 版只有本地 ad-hoc 签名，未经 Apple 公证。系统提示无法验证开发者时，请先检查下载来源与校验值，阅读 [Apple 关于未知开发者的说明](https://support.apple.com/zh-cn/guide/mac-help/mh40616/mac)。不确定来源时请勿运行。
 
@@ -103,6 +103,7 @@ Mac 可在下载目录执行 `shasum -a 256 Light-QwenCloud-v0.2.0-macOS-univers
 | 429 提示额度耗尽 | 请到官方用量页核对额度和重置时间 |
 | 429 提示请求频繁 | 减少并发，稍后再试 |
 | 网络中断 | 核对已经完成的操作，按需继续。客户端不会自动重发 |
+| Harness 桌面端提示仅限本机所有者 | 退出 Harness，更新到 v0.2.1 的完整插件目录，再重新启动。仍需使用本人已登录的本机窗口。无需修改全局网络或安全设置 |
 | 另一窗口已切换会话 | 回到目标 Harness 主聊天，重新跟随项目并核对路径 |
 | 未检测到 CLI 会话 | 确认选择的是原始项目目录，日志未移动或删除，且包含可见问答 |
 | 系统阻止运行 | 核对发布页、文件哈希与本机应用控制要求。Mac 版未经公证，Windows 版没有发布者签名 |

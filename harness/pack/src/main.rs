@@ -154,6 +154,24 @@ fn zip_package(dir: &Path, files: &[&str], dest: &Path) -> Result<()> {
     Ok(())
 }
 
+// Desktop and sidebar releases may move independently. Read the native
+// version from its own manifest so a plugin-only fix never relabels an app.
+fn desktop_version(root: &Path) -> Result<String> {
+    let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let result = Command::new(cargo)
+        .current_dir(root)
+        .args(["metadata", "--locked", "--no-deps", "--format-version", "1"])
+        .output()?;
+    ensure!(result.status.success(), "Cannot read the desktop manifest");
+    let metadata: serde_json::Value = serde_json::from_slice(&result.stdout)?;
+    metadata["packages"]
+        .as_array()
+        .and_then(|packages| packages.iter().find(|p| p["name"] == "light-qwen-cloud"))
+        .and_then(|p| p["version"].as_str())
+        .map(str::to_owned)
+        .context("Desktop version missing")
+}
+
 fn main() -> Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
     let option = match args.as_slice() {
@@ -193,15 +211,15 @@ fn main() -> Result<()> {
     fs::create_dir_all(&dist)?;
     if option == "--macos" {
         #[cfg(target_os = "macos")]
-        macos::desktop(root, &dist, version, true)?;
+        macos::desktop(root, &dist, &desktop_version(root)?, true)?;
         #[cfg(not(target_os = "macos"))]
         bail!("Build universal archives on macOS.");
     }
     if option == "--desktop" {
         #[cfg(target_os = "macos")]
-        return macos::desktop(root, &dist, version, false);
+        return macos::desktop(root, &dist, &desktop_version(root)?, false);
         #[cfg(not(target_os = "macos"))]
-        return desktop(root, &dist, version);
+        return desktop(root, &dist, &desktop_version(root)?);
     }
     let temp = tempfile::tempdir_in(&dist)?;
     // A developer can have a live DSH profile linked to the unpacked
@@ -370,6 +388,17 @@ fn desktop(root: &Path, dist: &Path, version: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn desktop_version_follows_the_root_manifest() -> Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let version = desktop_version(&root)?;
+        assert!(
+            fs::read_to_string(root.join("Cargo.toml"))?
+                .lines()
+                .any(|line| line == format!("version = \"{version}\""))
+        );
+        Ok(())
+    }
     #[test]
     fn archive_has_only_explicit_files() -> Result<()> {
         let temp = tempfile::tempdir()?;

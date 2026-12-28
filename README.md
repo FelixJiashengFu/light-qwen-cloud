@@ -25,16 +25,18 @@
 </p>
 
 <a id="downloads"></a>
-## 下载 v0.2.0
+## 下载
 
-| 系统 | 独立桌面版 | DeepSeek Harness 0.4.x 侧栏 |
+**Harness 插件 v0.2.1** 修复了桌面端显示「仅限本机的 Harness 所有者页面调用」的问题。已安装独立桌面版 v0.2.0 的用户只需更新插件。
+
+| 系统 | 独立桌面版 v0.2.0 | DeepSeek Harness 0.4.x 侧栏 v0.2.1 |
 | --- | --- | --- |
-| **macOS 13+** · Apple Silicon 和 Intel | [通用 DMG](https://github.com/FelixJiashengFu/light-qwen-cloud/releases/download/v0.2.0/Light-QwenCloud-v0.2.0-macOS-universal.dmg) | [通用 ZIP](https://github.com/FelixJiashengFu/light-qwen-cloud/releases/download/v0.2.0/dsh-light-qwen-cloud-v0.2.0-macOS-universal.zip) |
-| **Windows x64** | [桌面 ZIP](https://github.com/FelixJiashengFu/light-qwen-cloud/releases/download/v0.2.0/Light-QwenCloud-v0.2.0-Windows-x64.zip) | [插件 ZIP](https://github.com/FelixJiashengFu/light-qwen-cloud/releases/download/v0.2.0/dsh-light-qwen-cloud-v0.2.0-Windows-x64.zip) |
+| **macOS 13+** · Apple Silicon 和 Intel | [通用 DMG](https://github.com/FelixJiashengFu/light-qwen-cloud/releases/download/v0.2.0/Light-QwenCloud-v0.2.0-macOS-universal.dmg) | [通用 ZIP](https://github.com/FelixJiashengFu/light-qwen-cloud/releases/download/v0.2.1/dsh-light-qwen-cloud-v0.2.1-macOS-universal.zip) |
+| **Windows x64** | [桌面 ZIP](https://github.com/FelixJiashengFu/light-qwen-cloud/releases/download/v0.2.0/Light-QwenCloud-v0.2.0-Windows-x64.zip) | [插件 ZIP](https://github.com/FelixJiashengFu/light-qwen-cloud/releases/download/v0.2.1/dsh-light-qwen-cloud-v0.2.1-Windows-x64.zip) |
 
 **Mac** 打开 DMG，将 `Light QwenCloud.app` 拖入「应用程序」。**Windows** 完整解压，双击 `Light QwenCloud.exe`。两种桌面版都无需安装 Qwen Code、Node.js、Electron、Rust 或 Harness。
 
-请从 [GitHub Release](https://github.com/FelixJiashengFu/light-qwen-cloud/releases/tag/v0.2.0) 下载并核对 [SHA-256](https://github.com/FelixJiashengFu/light-qwen-cloud/releases/download/v0.2.0/SHA256SUMS.txt)。Mac 程序和助手使用 ad-hoc 签名，未经 Apple 公证。Windows 文件没有发布者签名。遇到安全提示时，请先核对来源和校验值，参阅 [Apple 说明](https://support.apple.com/zh-cn/guide/mac-help/mh40616/mac)。
+请核对下载文件的 SHA-256。对应的校验值见[桌面版 v0.2.0](https://github.com/FelixJiashengFu/light-qwen-cloud/releases/download/v0.2.0/SHA256SUMS.txt) 和[插件 v0.2.1](https://github.com/FelixJiashengFu/light-qwen-cloud/releases/download/v0.2.1/SHA256SUMS.txt)。Mac 程序和助手使用 ad-hoc 签名，未经 Apple 公证。Windows 文件没有发布者签名。遇到安全提示时，请先核对来源和校验值，参阅 [Apple 说明](https://support.apple.com/zh-cn/guide/mac-help/mh40616/mac)。
 
 ## 第一次使用
 
@@ -76,7 +78,7 @@
 | --- | --- | --- |
 | <img src="docs/images/panel-mac.png" width="275" alt="Harness 侧栏中的模型、权限和推理强度选择"> | <img src="docs/images/panel-yolo.png" width="275" alt="侧栏红色 YOLO 标记和自动执行提示"> | `qwen_open` 打开面板<br><br>`qwen_draft` 把任务放到草稿，等本人发送<br><br>`qwen_status` 查看状态<br><br>`qwen_read` 在主动开启共享后读取最近正文<br><br>`qwen_interrupt` 停止当前回合 |
 
-插件按本机单人使用设计，在 Harness 0.4.0-rc.1 验证。桌面和侧栏各自保存记录与设置，同一订阅共享 Credits。主聊天不能代你开启 YOLO、发送任务或批准操作。[插件安装与操作](harness/package/README.md)
+插件按本机单人使用设计，已在 macOS 的 Harness 0.4.0-rc.1 桌面版与 Web 版验证连接。桌面和侧栏各自保存记录与设置，同一订阅共享 Credits。主聊天不能代你开启 YOLO、发送任务或批准操作。[插件安装与操作](harness/package/README.md)
 
 ## 从源码构建
 

@@ -2,6 +2,10 @@
 
 适用于新加坡区域的 [QwenCloud Individual Token Plan](https://docs.qwencloud.com/token-plan/personal/token-plan-personal-overview)。仅供订阅者本人在编程工具中交互使用。此社区插件独立于桌面应用，可单独安装。
 
+## 0.2.1 更新
+
+修复 Harness 桌面窗口显示「仅限本机的 Harness 所有者页面调用」的问题。插件和桌面应用独立更新，已有 Light QwenCloud 0.2.0 桌面应用可继续使用。替换插件前请先退出 Harness，保留原来安装目录的路径，完整替换插件文件再启动。无需删除历史和配置。
+
 ## 首次使用
 
 1. 从 [Releases](https://github.com/FelixJiashengFu/light-qwen-cloud/releases) 下载名称以 `dsh-light-qwen-cloud` 开头的 ZIP。Mac 选 `macOS-universal`（macOS 13+，Apple Silicon 和 Intel 通用），Windows 选 `Windows-x64`。完整解压到固定位置，保留目录里的 `lib` 文件夹和所有文件。

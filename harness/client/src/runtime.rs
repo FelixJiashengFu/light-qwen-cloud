@@ -299,7 +299,11 @@ async fn rpc(body: Value, controller: &AbortController) -> Result<Reply, JsValue
     let win = web_sys::window().ok_or(JsValue::UNDEFINED)?;
     let headers = Headers::new()?;
     headers.set("content-type", "application/json")?;
-    headers.set("x-light-qwen", "1")?;
+    // Only the installed renderer uses the desktop relay. An owner is
+    // authenticated separately by Harness before our handler ever runs.
+    let location = win.location();
+    let desktop = location.protocol()? == "dsh-app:" && location.host()? == "app";
+    headers.set("x-light-qwen", if desktop { "desktop-v1" } else { "1" })?;
     let request = RequestInit::new();
     request.set_method("POST");
     request.set_headers_headers(&headers);

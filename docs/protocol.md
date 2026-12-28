@@ -51,6 +51,15 @@ cargo run --locked --manifest-path harness/pack/Cargo.toml -- --macos
 
 [构建 Harness 插件](../harness/pack/README.md) · [通用应用打包器](../harness/pack/src/macos.rs)
 
+## Harness 插件 v0.2.1
+
+v0.2.0 的侧栏已通过 Web 版测试，但安装到 macOS 桌面版后，Electron 转发的请求缺少浏览器 Origin，被原来的 Web 校验拦截。新版明确区分两条[本地消息通道](harness-rpc.md)，保留所有者认证和回环限制。此更新只涉及插件，原生助手、独立应用以及数据格式保持不变。
+
+- **桌面版**　在 macOS 27.3.1 的 DeepSeek Harness 0.4.0-rc.1 中安装并重启。侧栏正常启动原生助手、跟随本机项目、显示可配置状态。没有发送付费任务。
+- **Web 版**　在隔离的同版本 Web 环境测试 Qwen4 Max 超高、GLM-5.4 最高、按模型记忆，以及 YOLO 取消、确认和新建对话重置。
+- **构建**　Rust 宿主、浏览器客户端和打包器包含 5、4、3 项测试。Mac 和 Windows 插件使用相同的新版 Wasm 和生成的绑定，沿用各平台 v0.2.0 的原生助手。Mac 通用包内两种架构的助手各通过 122 次离线消息交互。未在 Windows 桌面实机复测。
+- **范围**　没有读取个人套餐密钥或调用真实云端推理。实际服务权限和扣费以官网为准。
+
 ## v0.2.0 验证范围
 
 | 检查 | 结果与范围 |
