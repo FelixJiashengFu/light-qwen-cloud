@@ -1,0 +1,4 @@
+- insert:
+    - id: light-qwen-cloud
+      name: dsh-light-qwen-cloud
+      config: {}

@@ -1,0 +1,336 @@
+//! Single-flight polling with a mutation barrier. GETs are deliberately
+//! avoided so browser caches and speculative prefetch cannot obtain sessions.
+use crate::{
+    binding,
+    model::{Reply, Snapshot},
+    view::{Kind, View},
+};
+use serde_json::{Value, json};
+use std::{
+    cell::{Cell, RefCell},
+    rc::{Rc, Weak},
+};
+use wasm_bindgen::{JsCast, prelude::*};
+use wasm_bindgen_futures::{JsFuture, spawn_local};
+use web_sys::{
+    AbortController, Headers, RequestCache, RequestCredentials, RequestInit, RequestMode,
+    RequestRedirect, Response,
+};
+
+const ROUTE: &str = "/plugins/dsh-light-qwen-cloud/rpc";
+type Timer = (i32, Closure<dyn FnMut()>);
+
+pub struct Runtime {
+    pub ctx: JsValue,
+    pub snapshot: RefCell<Option<Rc<Snapshot>>>,
+    pub waiting: Cell<bool>,
+    pub error: RefCell<String>,
+    pub drafts: RefCell<std::collections::HashMap<String, String>>,
+    views: RefCell<Vec<Weak<View>>>,
+    timer: RefCell<Option<Timer>>,
+    inflight: RefCell<Option<AbortController>>,
+    seq: Cell<u64>,
+    closed: Cell<bool>,
+    last_poll: Cell<f64>,
+    opened: Cell<u64>,
+}
+impl Runtime {
+    pub fn new(ctx: JsValue) -> Rc<Self> {
+        Rc::new(Self {
+            ctx,
+            snapshot: RefCell::new(None),
+            waiting: Cell::new(false),
+            error: RefCell::default(),
+            drafts: RefCell::default(),
+            views: RefCell::default(),
+            timer: RefCell::default(),
+            inflight: RefCell::default(),
+            seq: Cell::new(0),
+            closed: Cell::new(false),
+            last_poll: Cell::new(0.),
+            opened: Cell::new(0),
+        })
+    }
+    pub fn start(self: &Rc<Self>) {
+        if self.timer.borrow().is_some() {
+            return;
+        }
+        let Some(win) = web_sys::window() else { return };
+        let weak = Rc::downgrade(self);
+        let pulse = Closure::<dyn FnMut()>::new(move || {
+            if let Some(app) = weak.upgrade() {
+                app.tick()
+            }
+        });
+        if let Ok(id) = win.set_interval_with_callback_and_timeout_and_arguments_0(
+            pulse.as_ref().unchecked_ref(),
+            320,
+        ) {
+            *self.timer.borrow_mut() = Some((id, pulse));
+        }
+    }
+    pub fn dispose(&self) {
+        self.closed.set(true);
+        if let Some((id, _timer)) = self.timer.borrow_mut().take()
+            && let Some(win) = web_sys::window()
+        {
+            win.clear_interval_with_handle(id)
+        }
+        if let Some(abort) = self.inflight.borrow_mut().take() {
+            abort.abort()
+        }
+        self.views.borrow_mut().clear();
+        self.drafts.borrow_mut().clear();
+        self.snapshot.borrow_mut().take();
+    }
+    pub fn attach(self: &Rc<Self>, view: &Rc<View>) {
+        self.views.borrow_mut().push(Rc::downgrade(view));
+        self.last_poll.set(0.);
+        self.paint();
+        let app = Rc::clone(self);
+        spawn_local(async move {
+            app.tick();
+        });
+    }
+    fn live(&self) -> Vec<Rc<View>> {
+        let mut list = self.views.borrow_mut();
+        list.retain(|v| v.strong_count() > 0);
+        list.iter().filter_map(Weak::upgrade).collect()
+    }
+    pub fn tab(&self, sid: &str) -> Option<String> {
+        self.live()
+            .iter()
+            .find(|v| v.kind == Kind::Panel && v.session == sid && v.visible())
+            .map(|v| v.tab_id.clone())
+    }
+    pub fn paint(&self) {
+        let current = self.snapshot.borrow().clone();
+        let views = self.live();
+        for v in &views {
+            v.render(current.as_deref(), self)
+        }
+    }
+    pub fn fail(&self, error: &str) {
+        *self.error.borrow_mut() = error.into();
+        self.paint();
+    }
+    fn tick(self: &Rc<Self>) {
+        if self.closed.get() || self.inflight.borrow().is_some() {
+            return;
+        }
+        let views = self.live();
+        if views.is_empty() {
+            return;
+        }
+        if web_sys::window()
+            .and_then(|win| win.document())
+            .is_some_and(|d| d.hidden())
+        {
+            return;
+        }
+        let snap = self.snapshot.borrow().clone();
+        let panel = views.iter().find(|v| v.kind == Kind::Panel && v.visible());
+        if let (Some(v), Some(s)) = (panel, snap.as_deref())
+            && !s.busy
+            && s.session_id.is_empty()
+            && !v.session.is_empty()
+            && !v.binding_attempted.replace(true)
+        {
+            self.act(v, json!({"action":"workspace","sessionId":v.session}));
+            return;
+        }
+        let interval = if !self.error.borrow().is_empty() {
+            3_000.
+        } else if panel.is_some() && snap.as_ref().is_some_and(|s| s.busy) {
+            280.
+        } else if panel.is_some() {
+            950.
+        } else {
+            2450.
+        };
+        if js_sys::Date::now() - self.last_poll.get() >= interval {
+            self.request(None, json!({"action":"state"}));
+        }
+    }
+    pub fn act(self: &Rc<Self>, view: &Rc<View>, mut payload: Value) {
+        let Some(current) = self.snapshot.borrow().clone() else {
+            return;
+        };
+        if payload["action"] != "workspace" && current.foreign(&view.session) {
+            return;
+        }
+        current.bind(&mut payload);
+        self.request(Some(Rc::downgrade(view)), payload)
+    }
+    fn request(self: &Rc<Self>, source: Option<Weak<View>>, body: Value) {
+        if self.closed.get() || self.waiting.get() {
+            return;
+        }
+        let Ok(controller) = AbortController::new() else {
+            self.fail("浏览器不支持请求取消。");
+            return;
+        };
+        let action = body["action"].as_str().unwrap_or("").to_owned();
+        let mutation = source.is_some();
+        if mutation {
+            self.waiting.set(true);
+            self.error.borrow_mut().clear();
+        }
+        // A user action preempts a stale poll, never another user action.
+        if let Some(prev) = self.inflight.replace(Some(controller.clone())) {
+            prev.abort();
+        }
+        let seq = self.seq.get().wrapping_add(1);
+        self.seq.set(seq);
+        self.last_poll.set(js_sys::Date::now());
+        if mutation {
+            self.paint();
+        }
+        let app = Rc::clone(self);
+        let sent_key = source
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .map(|view| view.current());
+        let sent = if action == "send" {
+            body["text"].as_str().unwrap_or("").to_owned()
+        } else {
+            String::new()
+        };
+        spawn_local(async move {
+            let outcome = rpc(body, &controller).await;
+            if app.closed.get() || seq != app.seq.get() {
+                return;
+            }
+            app.inflight.borrow_mut().take();
+            app.waiting.set(false);
+            match outcome {
+                Ok(Reply {
+                    ok: true,
+                    snapshot: Some(s),
+                    ..
+                }) => {
+                    let old = app.snapshot.borrow().clone();
+                    let stale = !mutation
+                        && old.as_ref().is_some_and(|p| {
+                            p.revision > s.revision && p.conversation_id == s.conversation_id
+                        });
+                    if !stale {
+                        if app.error.borrow().starts_with("无法连接") || mutation {
+                            app.error.borrow_mut().clear()
+                        }
+                        let destination = if s.open_session_id.is_empty() {
+                            &s.session_id
+                        } else {
+                            &s.open_session_id
+                        };
+                        let open = s.open_seq > app.opened.get()
+                            && s.open_seq != 0
+                            && app.live().iter().any(|v| {
+                                v.kind == Kind::Toggle
+                                    && (destination.is_empty() || &v.session == destination)
+                                    && v.visible()
+                            });
+                        if open || s.open_seq == 0 {
+                            app.opened.set(s.open_seq)
+                        }
+                        let first = old.as_ref().is_none_or(|p| {
+                            p.conversation_id != s.conversation_id
+                                || p.revision != s.revision
+                                || p.session_id != s.session_id
+                        });
+                        if first || mutation {
+                            if s.warning.as_ref().is_some_and(|m| !m.is_empty())
+                                && s.warning != old.as_ref().and_then(|p| p.warning.clone())
+                                && app.error.borrow().is_empty()
+                            {
+                                app.error.replace(s.warning.clone().unwrap_or_default());
+                            }
+                            app.snapshot.replace(Some(Rc::new(s)));
+                        }
+                        if let Some(target) = source.and_then(|v| v.upgrade())
+                            && (action != "send" || sent_key.as_ref() == Some(&target.current()))
+                        {
+                            target.accepted(&action, &sent);
+                        }
+                        if action == "send"
+                            && let Some(k) = sent_key
+                        {
+                            let mut drafts = app.drafts.borrow_mut();
+                            if drafts.get(&k) == Some(&sent) {
+                                drafts.remove(&k);
+                            }
+                        }
+                        if open && binding::open(&app.ctx).is_err() {
+                            app.fail("无法打开右侧栏，请确认侧栏插件已启用。")
+                        }
+                    }
+                }
+                Ok(reply) => {
+                    let error = if action == "key" {
+                        "无法设置密钥，请使用 Token Plan 的 sk-sp- 专属密钥。".into()
+                    } else if reply.error.is_empty()
+                        || reply.error.to_ascii_lowercase().contains("sk-sp-")
+                    {
+                        "操作未完成，请重试。".into()
+                    } else {
+                        reply.error.chars().take(500).collect()
+                    };
+                    app.error.replace(error);
+                }
+                Err(_) => {
+                    app.error.replace(if mutation {
+                        "操作未确认，请先核对会话状态。客户端不会自动重发。".into()
+                    } else {
+                        "无法连接本机插件，正在重试。".into()
+                    });
+                }
+            }
+            app.paint();
+            if !mutation {
+                app.tick();
+            }
+        });
+    }
+}
+
+/// Authorization is enforced by the owner-only Harness route. The secret is
+/// sent once to the local helper and never appears in a URL or state response.
+async fn rpc(body: Value, controller: &AbortController) -> Result<Reply, JsValue> {
+    let win = web_sys::window().ok_or(JsValue::UNDEFINED)?;
+    let headers = Headers::new()?;
+    headers.set("content-type", "application/json")?;
+    headers.set("x-light-qwen", "1")?;
+    let request = RequestInit::new();
+    request.set_method("POST");
+    request.set_headers_headers(&headers);
+    request.set_mode(RequestMode::SameOrigin);
+    request.set_credentials(RequestCredentials::SameOrigin);
+    request.set_cache(RequestCache::NoStore);
+    request.set_redirect(RequestRedirect::Error);
+    request.set_signal(Some(&controller.signal()));
+    request.set_body_opt_str(Some(&body.to_string()));
+    drop(body);
+    let stop = controller.clone();
+    let on_timeout = Closure::<dyn FnMut()>::new(move || stop.abort());
+    let id = win.set_timeout_with_callback_and_timeout_and_arguments_0(
+        on_timeout.as_ref().unchecked_ref(),
+        20_000,
+    )?;
+    let data: Result<Reply, JsValue> = async {
+        let resp = JsFuture::from(win.fetch_with_str_and_init(ROUTE, &request))
+            .await?
+            .dyn_into::<Response>()?;
+        let raw = JsFuture::from(resp.text()?)
+            .await?
+            .as_string()
+            .ok_or(JsValue::UNDEFINED)?;
+        let reply: Reply = serde_json::from_str(&raw).map_err(|_| JsValue::UNDEFINED)?;
+        if !resp.ok() && reply.ok {
+            return Err(JsValue::UNDEFINED);
+        }
+        Ok(reply)
+    }
+    .await;
+    win.clear_timeout_with_handle(id);
+    data
+}

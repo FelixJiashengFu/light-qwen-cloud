@@ -1,0 +1,21 @@
+# Light QwenCloud 侧栏
+
+这里的 Rust 代码编译到 WebAssembly。Harness 自带的 React 仅负责在输入区和右侧标签页创建挂载点。图标与插件清单共用 [icon.svg](../package/icon.svg)，面板的布局、事件、草稿和数据更新由本目录维护。
+
+- [binding.rs](src/binding.rs) 注册 `conversation.input.left` 和 `sidebar.right.pane.tab`，卸载时释放面板和主题样式。
+- [runtime.rs](src/runtime.rs) 仅访问同源的 Harness [本机消息接口](../../docs/harness-rpc.md)。浏览器只与插件宿主通信，不直接请求模型。
+- [view.rs](src/view.rs) 处理用户操作。草稿保留在内存里，按主聊天、项目和会话隔离。加入主聊天提供的草稿不会发送任务。
+- [model.rs](src/model.rs) 绑定写入动作的会话编号。打开其他窗口后，旧窗口仍在显示的按钮不能直接操作已经切换的会话。
+- [template.rs](src/template.rs) 对会话与工具文本做转义，支持代码块和复制操作。远程内容不会作为 HTML 运行。
+
+## 从仓库根目录构建
+
+准备 Rust 稳定版、`wasm32-unknown-unknown` 目标和 `wasm-bindgen-cli 0.2.130`。运行下列命令可单独验证客户端。
+
+```sh
+cargo test --manifest-path harness/client/Cargo.toml --locked
+cargo clippy --manifest-path harness/client/Cargo.toml --locked --target wasm32-unknown-unknown -- -D warnings
+cargo run --manifest-path harness/pack/Cargo.toml --locked -- --client-only
+```
+
+[打包器](../pack/src/main.rs) 把 Wasm 和自动生成的加载绑定写入 `dist/dsh-light-qwen-cloud/lib/client.js`。生成物供 Harness 加载，单独构建客户端不会更新插件压缩包。

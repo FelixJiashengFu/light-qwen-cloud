@@ -1,0 +1,326 @@
+//! QwenCloud Individual (Singapore) only. The endpoint cannot be set in a
+//! project file or changed at runtime. See docs/protocol.md for our sources.
+use anyhow::{Result, ensure};
+use chrono::{Local, Utc};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use uuid::Uuid;
+
+pub const BASE: &str = "https://token-plan.maas.qwencloudapi.com/compatible-mode/v1";
+pub const KEY_PAGE: &str = "https://home.qwencloud.com/api-keys?region=ap-southeast-1";
+pub const PLAN_PAGE: &str =
+    "https://home.qwencloud.com/analytics/token-plan/individual?region=ap-southeast-1";
+pub const PLAN_DOC: &str =
+    "https://docs.qwencloud.com/token-plan/personal/token-plan-personal-overview";
+pub const TOKEN_ENV: &str = "QWENCLOUD_TOKEN_PLAN_API_KEY";
+pub const MODELS: &[&str] = &[
+    "auto",
+    "qwen4-max",
+    "qwen4-35b-a3b",
+    "qwen3.8-max",
+    "qwen3.8-flash",
+    "qwen3.7-max",
+    "qwen3.7-plus",
+    "qwen3.6-flash",
+    "glm-5.4",
+    "glm-5.3",
+    "glm-5.2",
+    "deepseek-v4-pro",
+    "deepseek-v4-pro-0813",
+    "deepseek-v4-flash-0731",
+    "deepseek-v4.1-flash",
+    "deepseek-v4.1-flash-1017",
+    "deepseek-v4.1-flash-1214",
+];
+
+pub fn short(text: &str, n: usize) -> String {
+    match text.char_indices().nth(n) {
+        Some((i, _)) => format!("{}…", &text[..i]),
+        None => text.to_owned(),
+    }
+}
+
+pub fn count(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, b) in s.bytes().enumerate() {
+        if i != 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',')
+        }
+        out.push(b as char);
+    }
+    out
+}
+
+pub fn now() -> i64 {
+    Utc::now().timestamp_millis()
+}
+
+pub fn local_time(stamp: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(stamp)
+        .map(|t| t.with_timezone(&Local).format("%Y-%m-%d %H:%M").to_string())
+        .unwrap_or_default()
+}
+
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Mode {
+    /// No project tools are exposed to the model.
+    Chat,
+    /// Reading and searching still require a user decision.
+    Read,
+    #[default]
+    Review,
+}
+impl Mode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Chat => "仅对话",
+            Self::Read => "只读分析",
+            Self::Review => "逐项确认",
+        }
+    }
+    pub fn note(self) -> &'static str {
+        match self {
+            Self::Chat => "只发送对话，不开放项目工具。",
+            Self::Read => "仅提供目录、读文件与搜索工具，每次读取前确认。",
+            Self::Review => "每次读写文件或运行命令前，由你确认。",
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Thinking {
+    #[default]
+    Default,
+    On,
+    Off,
+}
+impl Thinking {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Default => "跟随模型",
+            Self::On => "开启思考",
+            Self::Off => "关闭思考",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Preferences {
+    pub model: String,
+    pub mode: Mode,
+    pub thinking: Thinking,
+    pub max_rounds: u32,
+    pub max_output: u32,
+    pub token_stop: u64,
+    pub dark: bool,
+    pub projects: Vec<PathBuf>,
+    pub without_project: bool,
+    pub credit_used: Option<u64>,
+    pub credit_limit: u64,
+    pub credit_updated: i64,
+}
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            model: "auto".into(),
+            mode: Mode::Review,
+            thinking: Thinking::Default,
+            max_rounds: 12,
+            max_output: 8192,
+            token_stop: 0,
+            dark: false,
+            projects: Vec::new(),
+            without_project: false,
+            credit_used: None,
+            credit_limit: 200_000,
+            credit_updated: 0,
+        }
+    }
+}
+impl Preferences {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            MODELS.contains(&self.model.as_str()),
+            "请从个人套餐的模型列表中选择。"
+        );
+        ensure!(
+            (1..=32).contains(&self.max_rounds),
+            "每轮请求上限应在 1 到 32 之间。"
+        );
+        ensure!(
+            (256..=65536).contains(&self.max_output),
+            "单次输出上限应在 256 到 65,536 之间。"
+        );
+        ensure!(self.token_stop <= 100_000_000, "会话阈值过大。");
+        ensure!(
+            (1..=100_000_000).contains(&self.credit_limit)
+                && self.credit_used.unwrap_or(0) <= self.credit_limit,
+            "已用 Credits 应在 0 和总额度之间。"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct Usage {
+    pub input: u64,
+    pub output: u64,
+    pub requests: u64,
+    pub unreported: u64,
+}
+impl Usage {
+    pub fn total(self) -> u64 {
+        self.input.saturating_add(self.output)
+    }
+    pub fn add(&mut self, u: Self) {
+        self.input = self.input.saturating_add(u.input);
+        self.output = self.output.saturating_add(u.output);
+        self.requests = self.requests.saturating_add(u.requests);
+        self.unreported = self.unreported.saturating_add(u.unreported);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    User,
+    Assistant,
+    Tool,
+    Notice,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Message {
+    pub role: Role,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub detail: String,
+    pub at: i64,
+}
+impl Message {
+    pub fn new(role: Role, text: impl Into<String>) -> Self {
+        Self {
+            role,
+            text: text.into(),
+            detail: String::new(),
+            at: now(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Conversation {
+    pub id: Uuid,
+    pub title: String,
+    pub project: Option<PathBuf>,
+    pub model: String,
+    pub updated: i64,
+    pub pinned: bool,
+    pub messages: Vec<Message>,
+    pub usage: Usage,
+    #[serde(default)]
+    pub imported_from: Option<String>,
+}
+impl Conversation {
+    pub fn new(project: Option<PathBuf>, model: &str) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            title: "新对话".into(),
+            project,
+            model: model.into(),
+            updated: now(),
+            pinned: false,
+            messages: Vec::new(),
+            usage: Usage::default(),
+            imported_from: None,
+        }
+    }
+    pub fn heading(&mut self, prompt: &str) {
+        if self.messages.is_empty() {
+            self.title = short(&prompt.split_whitespace().collect::<Vec<_>>().join(" "), 46);
+        }
+    }
+    pub fn summary(&self) -> Summary {
+        Summary {
+            id: self.id,
+            title: self.title.clone(),
+            updated: self.updated,
+            model: self.model.clone(),
+            pinned: self.pinned,
+            total: self.usage.total(),
+            messages: self.messages.len(),
+            snippet: short(
+                self.messages
+                    .iter()
+                    .rev()
+                    .find(|m| matches!(m.role, Role::Assistant | Role::User))
+                    .map(|m| m.text.as_str())
+                    .unwrap_or(""),
+                128,
+            ),
+        }
+    }
+    pub fn markdown(&self) -> String {
+        let mut text = format!(
+            "# {}\n\nLight QwenCloud · {} · {}  \n输入 {} · 输出 {} tokens\n\n",
+            self.title,
+            self.model,
+            local_time(self.updated),
+            self.usage.input,
+            self.usage.output
+        );
+        for m in &self.messages {
+            let title = match m.role {
+                Role::User => "我",
+                Role::Assistant => "QwenCloud",
+                Role::Tool | Role::Notice => continue,
+            };
+            text.push_str(&format!(
+                "## {} · {}\n\n{}\n\n",
+                title,
+                local_time(m.at),
+                m.text
+            ));
+        }
+        text
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Summary {
+    pub id: Uuid,
+    pub title: String,
+    pub updated: i64,
+    pub model: String,
+    pub pinned: bool,
+    pub total: u64,
+    pub messages: usize,
+    pub snippet: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Approval {
+    pub id: Uuid,
+    pub tool: String,
+    pub label: String,
+    pub preview: String,
+    pub question: bool,
+    pub can_run: bool,
+}
+#[derive(Debug)]
+pub struct Decision {
+    pub id: Uuid,
+    pub allow: bool,
+    pub answer: String,
+}
+#[derive(Debug)]
+pub enum Event {
+    Status(String),
+    Text(String),
+    EndText,
+    Usage(Usage),
+    Ask(Approval),
+    Tool { label: String, detail: String },
+    End(Result<()>),
+}

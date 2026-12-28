@@ -1,0 +1,13 @@
+//! Shared engine for the native desktop and Harness sidebar.
+pub mod access;
+pub mod actions;
+pub mod agent;
+pub mod cloud;
+mod command;
+pub mod controller;
+pub mod import;
+pub mod model;
+pub mod panel;
+#[cfg(test)]
+mod roundtrip_tests;
+pub mod storage;

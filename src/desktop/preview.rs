@@ -1,0 +1,114 @@
+//! Debug-only screenshot driver with an empty, disposable data directory.
+use super::*;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+pub(super) struct Capture {
+    frames: usize,
+    name: String,
+    sent: bool,
+    complete: Arc<AtomicBool>,
+}
+pub(super) fn configure(app: &mut Desktop, ctx: &Context) {
+    let Ok(name) = std::env::var("LQC_PREVIEW") else {
+        return;
+    };
+    if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return;
+    }
+    let dark = name.contains("dark");
+    if dark {
+        app.app.prefs.dark = true;
+        theme(ctx, Palette::new(true));
+    }
+    if !name.starts_with("welcome") {
+        app.app.key("sk-sp-local-preview-only", false).unwrap();
+        app.app.chat.project = Some(std::path::PathBuf::from("D:/Projects/OrbitalLab"));
+        app.app.prefs.model = "qwen4-max".into();
+        app.app.chat.model = "qwen4-max".into();
+        for title in [
+            "读取轨道能量文件",
+            "分析苯分子的对称性",
+            "给积分模块补充单元测试",
+            "检查绘图脚本",
+        ] {
+            let mut s = app.app.chat.summary();
+            s.id = Uuid::new_v4();
+            s.title = title.into();
+            app.app.history.push(s);
+        }
+        if !name.starts_with("ready") {
+            let c = &mut app.app.chat;
+            c.title = "轨道能级的单位换算".into();
+            c.messages.push(Message::new(
+                light_qwen_cloud::model::Role::User,
+                "这个项目把轨道能量从 Hartree 转换成 eV。帮我检查换算，并写一个最小测试。",
+            ));
+            c.messages.push(Message::new(
+                light_qwen_cloud::model::Role::Tool,
+                "读取 · src/energy.rs",
+            ));
+            c.messages.push(Message::new(light_qwen_cloud::model::Role::Assistant,"换算方向正确。建议把换算常量放在一处，让绘图和导出结果使用同一个值。\n\n### 用已知数值检验\n\n当输入为 `-0.25` Hartree 时，输出应当约为 **-6.803 eV**。测试可以写成这样。\n\n```rust\n#[test]\nfn converts_hartree_to_ev() {\n    let ev = to_ev(-0.25);\n    assert!((ev + 6.802_846_56).abs() < 1e-6);\n}\n```\n\n再用零值检查一次，可以排除额外偏移量的影响。"));
+            c.usage = Usage {
+                input: 1850,
+                output: 352,
+                requests: 2,
+                unreported: 0,
+            };
+            app.app.history.insert(0, c.summary());
+        }
+        if name.starts_with("usage") {
+            app.open(Overlay::Usage);
+        }
+        if name.starts_with("models") {
+            app.open(Overlay::Models);
+        }
+        if name.starts_with("settings") {
+            app.open(Overlay::Settings);
+        }
+        if name.starts_with("approve") {
+            let proposal=Approval{id:Uuid::new_v4(),tool:"replace_text".into(),label:"修改 · src/energy.rs".into(),
+                preview:"src/energy.rs\n\n- let energy_ev = hartree * 27.2;\n+ let energy_ev = hartree * HARTREE_TO_EV;".into(),question:false,can_run:false};
+            app.app.approval = Some(proposal);
+        }
+    }
+    app.capture = Some(Capture {
+        frames: 0,
+        name,
+        sent: false,
+        complete: Arc::new(AtomicBool::new(false)),
+    });
+}
+pub(super) fn step(app: &mut Desktop, ctx: &Context) {
+    let Some(capture) = app.capture.as_mut() else {
+        return;
+    };
+    capture.frames += 1;
+    if capture.complete.load(Ordering::Acquire) || capture.frames > 400 {
+        ctx.send_viewport_cmd(ViewportCommand::Close);
+        return;
+    }
+    if capture.frames >= 10 && !capture.sent {
+        capture.sent = true;
+        let done = capture.complete.clone();
+        let path = format!("preview-{}.png", capture.name);
+        let cb = ScreenshotCallback::new(move |img| {
+            let file = std::fs::File::create(path).unwrap();
+            let mut encoder = png::Encoder::new(
+                std::io::BufWriter::new(file),
+                img.resolution()[0] as u32,
+                img.resolution()[1] as u32,
+            );
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut png = encoder.write_header().unwrap();
+            let bytes: Vec<u8> = img.pixels().iter().flat_map(|p| p.to_array()).collect();
+            png.write_image_data(&bytes).unwrap();
+            png.finish().unwrap();
+            done.store(true, Ordering::Release);
+        });
+        ctx.send_viewport_cmd(ViewportCommand::Screenshot(cb));
+    }
+    ctx.request_repaint_after(Duration::from_millis(30));
+}

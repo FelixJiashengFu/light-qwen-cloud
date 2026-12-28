@@ -1,0 +1,420 @@
+//! Exercise the production request encoder, HTTP stream parser, approval
+//! channel and project operations together. Cloud::url admits only loopback
+//! addresses and this specific non-secret fixture key in test builds.
+use crate::{
+    access::checked,
+    agent::turn,
+    cloud::Cloud,
+    model::{Approval, Conversation, Decision, Event, Message, Mode, Preferences, Role, Usage},
+    storage::Store,
+};
+use anyhow::{Context, Result, ensure};
+use serde_json::{Value, json};
+use std::{
+    sync::mpsc::{self, Receiver},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{TcpListener, TcpStream},
+    sync::mpsc::unbounded_channel,
+    time::{sleep, timeout},
+};
+
+const FIXTURE: &str = "sk-sp-loopback-only";
+const DEADLINE: Duration = Duration::from_secs(12);
+
+async fn fixture() -> Result<(Cloud, TcpListener)> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let mut api = Cloud::new(checked(FIXTURE)?)?;
+    api.loopback = Some(listener.local_addr()?);
+    Ok((api, listener))
+}
+
+async fn request(listener: &TcpListener) -> Result<(TcpStream, Value)> {
+    let (mut stream, peer) = listener.accept().await?;
+    ensure!(peer.ip().is_loopback(), "nonlocal test peer");
+    let mut r = BufReader::new(&mut stream);
+    let mut headers = String::new();
+    loop {
+        let n = r.read_line(&mut headers).await?;
+        ensure!(n > 0 && headers.len() < 16_384, "invalid test HTTP header");
+        if headers.ends_with("\r\n\r\n") {
+            break;
+        }
+    }
+    let mut lines = headers.lines();
+    assert_eq!(
+        lines.next(),
+        Some("POST /compatible-mode/v1/chat/completions HTTP/1.1")
+    );
+    let mut authorized = false;
+    let mut size = 0;
+    for line in lines {
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        if k.eq_ignore_ascii_case("authorization") {
+            authorized = v.trim() == format!("Bearer {FIXTURE}")
+        }
+        if k.eq_ignore_ascii_case("content-length") {
+            size = v.trim().parse::<usize>()?
+        }
+    }
+    assert!(authorized);
+    assert!((1..=4 * 1024 * 1024).contains(&size));
+    let mut bytes = vec![0; size];
+    r.read_exact(&mut bytes).await?;
+    let body: Value = serde_json::from_slice(&bytes)?;
+    assert_eq!(body["stream"], true);
+    assert_eq!(body["stream_options"]["include_usage"], true);
+    assert!(!body.to_string().contains(FIXTURE));
+    Ok((stream, body))
+}
+
+/// HTTP transfer chunks are deliberately independent of JSON and UTF-8
+/// boundaries. The usage-only event follows the final finish_reason.
+async fn sse(
+    mut stream: TcpStream,
+    deltas: Vec<Value>,
+    finish: &str,
+    report: bool,
+    done: bool,
+) -> Result<()> {
+    let mut body = String::from(": ping\r\n\r\n");
+    for delta in deltas {
+        body.push_str(&format!(
+            "data: {}\r\n\r\n",
+            json!({"choices":[{"index":0,"delta":delta}]})
+        ));
+    }
+    body.push_str(&format!(
+        "data: {}\n\n",
+        json!({"choices":[{"index":0,"delta":{},"finish_reason":finish}]})
+    ));
+    if report {
+        body.push_str(
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":19,\"completion_tokens\":4}}\n\n",
+        )
+    }
+    if done {
+        body.push_str("data: [DONE]\n\n")
+    }
+    let mut wire=b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".to_vec();
+    for chunk in body.as_bytes().chunks(7) {
+        wire.extend_from_slice(format!("{:x}\r\n", chunk.len()).as_bytes());
+        wire.extend_from_slice(chunk);
+        wire.extend_from_slice(b"\r\n");
+    }
+    wire.extend_from_slice(b"0\r\n\r\n");
+    stream.write_all(&wire).await?;
+    stream.shutdown().await?;
+    Ok(())
+}
+
+/// Assemble two interleaved calls. Both function names and arguments arrive
+/// over multiple frames, and only the first operation should run.
+fn proposals() -> Vec<Value> {
+    vec![
+        json!({"reasoning_content":"PRIVATE_ROUND_REASONING"}),
+        json!({"content":"准备操作。"}),
+        json!({"tool_calls":[{"index":0,"id":"accepted","type":"function",
+            "function":{"name":"create_","arguments":"{\"path\":\"通过"}}]}),
+        json!({"tool_calls":[{"index":1,"id":"declined","type":"function",
+            "function":{"name":"create_file","arguments":"{\"path\":\"拒绝.txt\","}}]}),
+        json!({"tool_calls":[{"index":0,"function":{"name":"file","arguments":".txt\",\"content\":\"写入成功\"}"}}]}),
+        json!({"tool_calls":[{"index":1,"function":{"arguments":"\"content\":\"不得写入\"}"}}]}),
+    ]
+}
+
+async fn next_card(events: &Receiver<Event>, seen: &mut Vec<Event>) -> Result<Approval> {
+    loop {
+        while let Ok(event) = events.try_recv() {
+            if let Event::Ask(card) = event {
+                return Ok(card);
+            }
+            seen.push(event);
+        }
+        sleep(Duration::from_millis(1)).await;
+    }
+}
+
+#[tokio::test]
+async fn restored_history_and_reviewed_interleaved_calls() -> Result<()> {
+    let (api, listener) = fixture().await?;
+    let tmp = tempfile::tempdir()?;
+    let root = dunce::canonicalize(tmp.path())?;
+    let project = root.join("project");
+    std::fs::create_dir(&project)?;
+    let store = Store::at(root.join("state"))?;
+    let mut c = Conversation::new(Some(project.clone()), "qwen4-max");
+    c.messages = vec![
+        Message::new(Role::User, "第一问"),
+        Message::new(Role::Tool, "DO_NOT_REPLAY_TOOL"),
+        Message::new(Role::Assistant, "第一答"),
+        Message::new(Role::Notice, "DO_NOT_REPLAY_NOTICE"),
+    ];
+    store.save(&c)?;
+    let id = c.id;
+    drop(store);
+    drop(c);
+    let mut chat = Store::at(root.join("state"))?.get(id, Some(&project))?;
+    chat.messages.push(Message::new(Role::User, "第二问"));
+    let prefs = Preferences {
+        model: "qwen4-max".into(),
+        mode: Mode::Review,
+        ..Default::default()
+    };
+    let (tx, events) = mpsc::channel();
+    let (decide, replies) = unbounded_channel();
+    let mut seen = Vec::new();
+    let server = async {
+        let (stream, body) = request(&listener).await?;
+        assert_eq!(body["model"], "qwen4-max");
+        assert!(!body.to_string().contains("DO_NOT_REPLAY"));
+        let dialogue: Vec<_> = body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["role"] != "system")
+            .map(|m| m["content"].as_str().unwrap())
+            .collect();
+        assert_eq!(dialogue, ["第一问", "第一答", "第二问"]);
+        assert!(
+            body["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["function"]["name"] == "create_file")
+        );
+        sse(stream, proposals(), "tool_calls", true, true).await?;
+        let a = next_card(&events, &mut seen).await?;
+        assert_eq!(a.tool, "create_file");
+        assert!(a.preview.contains("通过.txt") && a.preview.contains("写入成功"));
+        assert!(!project.join("通过.txt").exists());
+        decide.send(Decision {
+            id: a.id,
+            allow: true,
+            answer: String::new(),
+        })?;
+        let b = next_card(&events, &mut seen).await?;
+        assert_ne!(a.id, b.id);
+        assert!(b.preview.contains("拒绝.txt"));
+        assert_eq!(
+            std::fs::read_to_string(project.join("通过.txt"))?,
+            "写入成功"
+        );
+        // A duplicated approval for the first operation must be ignored.
+        decide.send(Decision {
+            id: a.id,
+            allow: true,
+            answer: String::new(),
+        })?;
+        decide.send(Decision {
+            id: b.id,
+            allow: false,
+            answer: String::new(),
+        })?;
+        let (stream, second) = request(&listener).await?;
+        assert!(!project.join("拒绝.txt").exists());
+        let messages = second["messages"].as_array().unwrap();
+        let tail = &messages[messages.len() - 3..];
+        assert_eq!(tail[0]["role"], "assistant");
+        assert_eq!(tail[0]["reasoning_content"], "PRIVATE_ROUND_REASONING");
+        assert_eq!(tail[0]["tool_calls"][0]["function"]["name"], "create_file");
+        assert_eq!(tail[1]["tool_call_id"], "accepted");
+        assert!(tail[1]["content"].as_str().unwrap().contains("已创建"));
+        assert_eq!(tail[2]["tool_call_id"], "declined");
+        assert!(tail[2]["content"].as_str().unwrap().contains("拒绝"));
+        sse(
+            stream,
+            vec![
+                json!({"content":"写入一项，"}),
+                json!({"content":"拒绝一项。"}),
+            ],
+            "stop",
+            true,
+            true,
+        )
+        .await
+    };
+    timeout(DEADLINE, async {
+        tokio::try_join!(turn(&api, &prefs, &chat, &tx, replies), server)
+    })
+    .await??;
+    seen.extend(events.try_iter());
+    let mut usage = Usage::default();
+    let mut text = String::new();
+    for event in &seen {
+        match event {
+            Event::Usage(u) => usage.add(*u),
+            Event::Text(s) => text.push_str(s),
+            _ => {}
+        }
+    }
+    assert_eq!(
+        usage,
+        Usage {
+            input: 38,
+            output: 8,
+            requests: 2,
+            unreported: 0
+        }
+    );
+    assert_eq!(text, "准备操作。写入一项，拒绝一项。");
+    assert_eq!(
+        seen.iter().filter(|e| matches!(e, Event::EndText)).count(),
+        2
+    );
+    assert_eq!(
+        seen.iter()
+            .filter(|e| matches!(e, Event::Tool { .. }))
+            .count(),
+        2
+    );
+    assert!(!format!("{seen:?}").contains("PRIVATE_ROUND_REASONING"));
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Halt {
+    Limit,
+    MissingUsage,
+    Interrupted,
+    LastRound,
+    Quota,
+    Rate,
+    Redirect,
+    Dismissed,
+    Chat,
+}
+
+async fn halt_case(reason: Halt) -> Result<()> {
+    let (api, listener) = fixture().await?;
+    let dir = tempfile::tempdir()?;
+    let root = dunce::canonicalize(dir.path())?;
+    let mut chat = Conversation::new(Some(root.clone()), "auto");
+    chat.usage.input = 7;
+    chat.messages.push(Message::new(Role::User, "测试停止条件"));
+    let prefs = Preferences {
+        mode: if matches!(reason, Halt::Chat) {
+            Mode::Chat
+        } else {
+            Mode::Review
+        },
+        token_stop: match reason {
+            Halt::Limit => 30,
+            Halt::MissingUsage => 100,
+            _ => 0,
+        },
+        max_rounds: if matches!(reason, Halt::LastRound) {
+            1
+        } else {
+            3
+        },
+        ..Default::default()
+    };
+    let (tx, events) = mpsc::channel();
+    let (reply, replies) = unbounded_channel();
+    drop(reply);
+    let server = async {
+        let (mut stream, body) = request(&listener).await?;
+        if matches!(reason, Halt::Chat) {
+            assert!(body.get("tools").is_none())
+        }
+        match reason {
+            Halt::Quota | Halt::Rate => {
+                let code = if matches!(reason, Halt::Quota) {
+                    "insufficient_quota"
+                } else {
+                    "rate_limit_exceeded"
+                };
+                let body = json!({"error":{"code":code,"message":FIXTURE}}).to_string();
+                stream.write_all(format!("HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await?;
+            }
+            Halt::Redirect => {
+                stream.write_all(format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{}/unexpected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",listener.local_addr()?).as_bytes()).await?;
+            }
+            _ => {
+                sse(
+                    stream,
+                    proposals(),
+                    "tool_calls",
+                    !matches!(reason, Halt::MissingUsage),
+                    !matches!(reason, Halt::Interrupted),
+                )
+                .await?
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    let (res, srv) = timeout(DEADLINE, async {
+        tokio::join!(turn(&api, &prefs, &chat, &tx, replies), server)
+    })
+    .await?;
+    srv?;
+    let error = res
+        .err()
+        .context("turn unexpectedly succeeded")?
+        .to_string();
+    let expected = match reason {
+        Halt::Limit => "阈值",
+        Halt::MissingUsage => "未返回完整用量",
+        Halt::Interrupted => "连接中断",
+        Halt::LastRound => "请求次数上限",
+        Halt::Quota => "额度已用尽",
+        Halt::Rate => "频繁",
+        Halt::Redirect => "跳转",
+        Halt::Dismissed => "审批已取消",
+        Halt::Chat => "仅对话",
+    };
+    assert!(error.contains(expected), "{reason:?} returned {error}");
+    assert!(!error.contains(FIXTURE));
+    let seen: Vec<_> = events.try_iter().collect();
+    assert_eq!(
+        seen.iter().filter(|e| matches!(e, Event::Ask(_))).count(),
+        usize::from(matches!(reason, Halt::Dismissed))
+    );
+    assert!(!seen.iter().any(|e| matches!(e, Event::Tool { .. })));
+    assert!(!root.join("通过.txt").exists() && !root.join("拒绝.txt").exists());
+    if matches!(reason, Halt::MissingUsage) {
+        assert!(
+            seen.iter()
+                .any(|e| matches!(e,Event::Usage(u) if u.unreported==1))
+        );
+    }
+    assert!(
+        timeout(Duration::from_millis(30), listener.accept())
+            .await
+            .is_err(),
+        "unexpected follow-up request"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn limits_and_incomplete_streams_prevent_approval() -> Result<()> {
+    for case in [
+        Halt::Limit,
+        Halt::MissingUsage,
+        Halt::Interrupted,
+        Halt::LastRound,
+        Halt::Chat,
+    ] {
+        halt_case(case).await?
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn closed_approval_channel_prevents_writes() -> Result<()> {
+    halt_case(Halt::Dismissed).await
+}
+
+#[tokio::test]
+async fn quota_rate_and_redirect_do_not_retry_or_leak_keys() -> Result<()> {
+    for case in [Halt::Quota, Halt::Rate, Halt::Redirect] {
+        halt_case(case).await?
+    }
+    Ok(())
+}

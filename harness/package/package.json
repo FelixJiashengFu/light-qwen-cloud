@@ -1,0 +1,31 @@
+{
+  "name": "dsh-light-qwen-cloud",
+  "version": "0.1.0",
+  "description": "QwenCloud Individual Token Plan coding panel for DeepSeek Harness. Interactive only. Rust host, sidebar and local engine.",
+  "author": "Jiasheng Fu",
+  "license": "MIT",
+  "private": true,
+  "main": "./lib/index.js",
+  "type": "commonjs",
+  "engines": { "dsh": ">=0.4.0-rc.1 <0.5.0-0" },
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./lib/client.js",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": ["lib/", "locale/*.json", "cordis.patch.yml", "icon.svg", "LICENSE", "README.md"],
+  "keywords": ["dsh", "dsh-plugin", "qwencloud", "token-plan", "rust"],
+  "dsh": {
+    "bundle": { "patch": "./cordis.patch.yml" },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-sidebar-right"
+      ]
+    }
+  }
+}

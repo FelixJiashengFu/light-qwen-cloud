@@ -1,0 +1,13 @@
+/target
+/dist
+**/target/
+**/.env
+*.log
+*.pdb
+*.trim-paths.json
+**/.tmp/
+*.dpapi
+*.jsonl
+*.nupkg
+*.zip
+.DS_Store
