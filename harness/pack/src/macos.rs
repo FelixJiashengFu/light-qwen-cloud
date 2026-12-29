@@ -16,11 +16,11 @@ mod mark;
 const MIN_OS: &str = "13.0";
 const ARCHES: [&str; 2] = ["aarch64-apple-darwin", "x86_64-apple-darwin"];
 
-fn universal(root: &Path, bin: &str, output: &Path) -> Result<()> {
+fn universal_paths(paths: &[&Path], output: &Path) -> Result<()> {
     let mut lipo = Command::new("/usr/bin/lipo");
     lipo.arg("-create");
-    for target in ARCHES {
-        lipo.arg(root.join("target").join(target).join("release").join(bin));
+    for path in paths {
+        lipo.arg(path);
     }
     run(lipo.arg("-output").arg(output))?;
     let info = Command::new("/usr/bin/lipo")
@@ -38,6 +38,82 @@ fn universal(root: &Path, bin: &str, output: &Path) -> Result<()> {
         "Expected arm64 + x86_64, got {archs:?}"
     );
     Ok(())
+}
+
+fn universal(root: &Path, bin: &str, output: &Path) -> Result<()> {
+    let a = root.join("target").join(ARCHES[0]).join("release").join(bin);
+    let b = root.join("target").join(ARCHES[1]).join("release").join(bin);
+    universal_paths(&[&a, &b], output)
+}
+
+fn universal_from(stage_dir: &Path, bin: &str, output: &Path) -> Result<()> {
+    let a = stage_dir.join(ARCHES[0]).join(bin);
+    let b = stage_dir.join(ARCHES[1]).join(bin);
+    universal_paths(&[&a, &b], output)
+}
+
+fn build_arches(root: &Path, bins: &[&str], stage_dir: &Path) -> Result<()> {
+    let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let low_disk = env::var_os("LIGHT_QWEN_LOW_DISK").is_some();
+    if low_disk {
+        for target in ARCHES {
+            let mut build = Command::new(&cargo);
+            build
+                .current_dir(root)
+                .env("MACOSX_DEPLOYMENT_TARGET", MIN_OS)
+                .args(["build", "--release", "--locked", "--target", target, "--target-dir"])
+                .arg(root.join("target"));
+            for bin in bins {
+                build.args(["--bin", bin]);
+            }
+            run(&mut build)
+                .context("Install aarch64-apple-darwin and x86_64-apple-darwin via rustup")?;
+            let out_dir = stage_dir.join(target);
+            fs::create_dir_all(&out_dir)?;
+            for bin in bins {
+                let src = root.join("target").join(target).join("release").join(bin);
+                fs::copy(&src, out_dir.join(bin))
+                    .with_context(|| format!("Missing built binary {}", src.display()))?;
+            }
+            let _ = fs::remove_dir_all(root.join("target").join(target));
+        }
+        return Ok(());
+    }
+    let mut build = Command::new(&cargo);
+    build
+        .current_dir(root)
+        .env("MACOSX_DEPLOYMENT_TARGET", MIN_OS)
+        .args(["build", "--release", "--locked", "--target-dir"])
+        .arg(root.join("target"));
+    for bin in bins {
+        build.args(["--bin", bin]);
+    }
+    for target in ARCHES {
+        build.args(["--target", target]);
+    }
+    run(&mut build).context("Install aarch64-apple-darwin and x86_64-apple-darwin via rustup")?;
+    for target in ARCHES {
+        let out_dir = stage_dir.join(target);
+        fs::create_dir_all(&out_dir)?;
+        for bin in bins {
+            let src = root.join("target").join(target).join("release").join(bin);
+            fs::copy(&src, out_dir.join(bin))
+                .with_context(|| format!("Missing built binary {}", src.display()))?;
+        }
+    }
+    Ok(())
+}
+
+pub fn build_both(root: &Path, stage_dir: &Path) -> Result<()> {
+    build_arches(root, &["light-qwen-mcp", "light-qwen-cloud"], stage_dir)
+}
+
+pub fn sign_mcp_from(stage_dir: &Path, output: &Path) -> Result<()> {
+    if let Some(parent) = output.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    universal_from(stage_dir, "light-qwen-mcp", output)?;
+    sign(output, "com.JiashengFu.LightQwenCloud.mcp")
 }
 
 fn sign(path: &Path, id: &str) -> Result<()> {
@@ -59,6 +135,12 @@ fn sign(path: &Path, id: &str) -> Result<()> {
 pub fn helper(root: &Path, output: &Path) -> Result<()> {
     universal(root, "qwen-panel", output)?;
     sign(output, "com.JiashengFu.LightQwenCloud.panel")
+}
+
+pub fn mcp(root: &Path, output: &Path) -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    build_arches(root, &["light-qwen-mcp"], tmp.path())?;
+    sign_mcp_from(tmp.path(), output)
 }
 
 // Reuse the project mark at every icon size with space for the Dock inset.
@@ -93,23 +175,41 @@ fn icon(dir: &Path, resources: &Path) -> Result<()> {
 }
 
 pub fn desktop(root: &Path, dist: &Path, version: &str, with_panel: bool) -> Result<()> {
-    let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let mut build = Command::new(cargo);
-    build
-        .current_dir(root)
-        .env("MACOSX_DEPLOYMENT_TARGET", MIN_OS)
-        .args(["build", "--release", "--locked", "--target-dir"])
-        .arg(root.join("target"));
+    let staged = tempfile::tempdir_in(dist)?;
     if with_panel {
-        build.arg("--bins");
+        let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+        let mut build = Command::new(cargo);
+        build
+            .current_dir(root)
+            .env("MACOSX_DEPLOYMENT_TARGET", MIN_OS)
+            .args(["build", "--release", "--locked", "--bins", "--target-dir"])
+            .arg(root.join("target"));
+        for target in ARCHES {
+            build.args(["--target", target]);
+        }
+        run(&mut build)
+            .context("Install aarch64-apple-darwin and x86_64-apple-darwin via rustup")?;
+        for target in ARCHES {
+            let out_dir = staged.path().join(target);
+            fs::create_dir_all(&out_dir)?;
+            let src = root
+                .join("target")
+                .join(target)
+                .join("release/light-qwen-cloud");
+            fs::copy(&src, out_dir.join("light-qwen-cloud"))?;
+        }
     } else {
-        build.args(["--bin", "light-qwen-cloud"]);
+        build_arches(root, &["light-qwen-cloud"], staged.path())?;
     }
-    for target in ARCHES {
-        build.args(["--target", target]);
-    }
-    run(&mut build).context("Install aarch64-apple-darwin and x86_64-apple-darwin via rustup")?;
+    package_desktop_from(root, dist, version, staged.path())
+}
 
+pub fn package_desktop_from(
+    root: &Path,
+    dist: &Path,
+    version: &str,
+    stage_dir: &Path,
+) -> Result<()> {
     let temp = tempfile::tempdir_in(dist)?;
     let stage = temp.path().join("install");
     let app = stage.join("Light QwenCloud.app");
@@ -118,7 +218,7 @@ pub fn desktop(root: &Path, dist: &Path, version: &str, with_panel: bool) -> Res
     fs::create_dir_all(contents.join("MacOS"))?;
     fs::create_dir(&resources)?;
     let exe = contents.join("MacOS/Light QwenCloud");
-    universal(root, "light-qwen-cloud", &exe)?;
+    universal_from(stage_dir, "light-qwen-cloud", &exe)?;
     icon(temp.path(), &resources)?;
     let plist = contents.join("Info.plist");
     fs::write(

@@ -1,0 +1,15 @@
+{
+  "name": "light-qwen-cloud-antigravity-app",
+  "version": "0.4.0",
+  "private": true,
+  "type": "module",
+  "description": "Self-contained MCP App UI for Light QwenCloud inside Antigravity.",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "verify": "node scripts/verify.mjs"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/ext-apps": "^2.2.0",
+    "esbuild": "^0.28.1"
+  }
+}

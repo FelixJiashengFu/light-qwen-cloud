@@ -1,6 +1,7 @@
 /target
 /dist
 **/target
+antigravity/app/node_modules
 **/.env
 *.log
 *.pdb

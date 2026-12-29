@@ -72,6 +72,9 @@ impl Completion {
         if let Some(u) = obj.get("usage").filter(|v| v.is_object()) {
             self.usage.input = u["prompt_tokens"].as_u64().unwrap_or(0);
             self.usage.output = u["completion_tokens"].as_u64().unwrap_or(0);
+            self.usage.cached = u["prompt_tokens_details"]["cached_tokens"]
+                .as_u64()
+                .unwrap_or(0);
             self.usage.unreported =
                 u64::from(!(u["prompt_tokens"].is_u64() && u["completion_tokens"].is_u64()));
         }
@@ -90,6 +93,7 @@ impl Completion {
                 let _ = tx.send(Event::Status("正在思考".into()));
             }
             self.reasoning.push_str(s);
+            let _ = tx.send(Event::Reasoning(s.to_owned()));
         }
         if let Some(s) = delta["content"].as_str().filter(|s| !s.is_empty()) {
             self.text.push_str(s);
@@ -371,13 +375,13 @@ mod tests {
     }
     #[test]
     fn fragmented_sse_with_tools_and_usage() -> Result<()> {
-        let (tx, _) = std::sync::mpsc::channel();
+        let (tx, rx) = std::sync::mpsc::channel();
         let mut c = Completion::default();
         let parts = [
             json!({"choices":[{"delta":{"content":"中文","reasoning_content":"private"}}]}),
             json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"one","function":{"name":"read_file","arguments":"{\"pa"}}]}}]}),
             json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"th\":\"a\"}"}}]},"finish_reason":"tool_calls"}]}),
-            json!({"choices":[],"usage":{"prompt_tokens":20,"completion_tokens":17}}),
+            json!({"choices":[],"usage":{"prompt_tokens":20,"completion_tokens":17,"prompt_tokens_details":{"cached_tokens":12}}}),
         ];
         let mut data = parts
             .iter()
@@ -390,8 +394,15 @@ mod tests {
         c.validate()?;
         assert_eq!(c.text, "中文");
         assert_eq!(c.usage.total(), 37);
+        assert_eq!(c.usage.cached, 12);
         assert_eq!(c.calls[&0].arguments, r#"{"path":"a"}"#);
         assert_eq!(c.assistant()["reasoning_content"], "private");
+        let events: Vec<_> = rx.try_iter().collect();
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Event::Reasoning(s) if s == "private"))
+        );
         Ok(())
     }
     #[test]

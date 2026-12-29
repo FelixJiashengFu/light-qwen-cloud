@@ -269,6 +269,7 @@ fn parse(bytes: &[u8], source: &Transcript, project: &Path, modified: i64) -> Re
                 text,
                 at: timestamp,
                 detail: String::new(),
+                reasoning: String::new(),
             })
         } else {
             None

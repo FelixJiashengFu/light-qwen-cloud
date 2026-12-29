@@ -43,6 +43,7 @@ enum Overlay {
     Context,
     Find,
     File,
+    QuickFile,
     Branch(Uuid, usize),
     Guide,
 }
@@ -54,6 +55,7 @@ pub struct Desktop {
     draft: String,
     drafts: std::collections::HashMap<Uuid, String>,
     filter: String,
+    quick_file_query: String,
     navigation: transcript::Navigation,
     search: session::Search,
     selection: Option<excerpt::Selection>,
@@ -101,6 +103,7 @@ impl Desktop {
             draft: String::new(),
             drafts: Default::default(),
             filter: String::new(),
+            quick_file_query: String::new(),
             navigation: Default::default(),
             search: Default::default(),
             selection: None,
@@ -167,9 +170,12 @@ impl Desktop {
         if kind != Overlay::File {
             self.selection = None;
         }
-        self.focus_filter = matches!(kind, Overlay::Find | Overlay::Models);
+        self.focus_filter = matches!(kind, Overlay::Find | Overlay::Models | Overlay::QuickFile);
         if kind == Overlay::Models {
             self.model_filter.clear();
+        }
+        if kind == Overlay::QuickFile {
+            self.quick_file_query.clear();
         }
         if kind == Overlay::Context {
             self.scope_edit = self.app.chat.scope;
@@ -388,13 +394,13 @@ impl Desktop {
             && !self.app.busy()
         {
             let id = card.id;
-            if icon(
-                ui,
-                c,
-                pos2(end - 14., h),
-                Glyph::Refresh,
-                "撤销最近一次文本替换",
-            ) {
+            let count = self.app.undo_count();
+            let tip = if count > 1 {
+                format!("撤销最近一次文本替换（共 {count} 步）")
+            } else {
+                "撤销最近一次文本替换".to_owned()
+            };
+            if icon(ui, c, pos2(end - 14., h), Glyph::Refresh, &tip) {
                 self.open(Overlay::Undo(id));
             }
             end -= 40.;
@@ -442,6 +448,14 @@ impl Desktop {
                         self.alert("请等待本轮结束后再创建分支。", true);
                     } else {
                         self.open(Overlay::Branch(self.app.chat.id, index));
+                    }
+                }
+                transcript::Interaction::RetryLast => {
+                    if !self.app.busy()
+                        && let Some(prev) = self.app.last_user_prompt().map(str::to_owned)
+                    {
+                        self.draft = prev;
+                        self.start();
                     }
                 }
             }
@@ -519,6 +533,13 @@ impl Desktop {
             }
             if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::K)) {
                 self.open(Overlay::Models);
+            }
+            if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::P)) {
+                if self.app.chat.project.is_some() && self.app.prefs.mode != Mode::Chat {
+                    self.open(Overlay::QuickFile);
+                } else {
+                    self.alert("请先选择项目并启用文件模式。", true);
+                }
             }
             if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::L)) {
                 self.open(Overlay::Context);

@@ -2,12 +2,16 @@
 //! socket. The main chat can only propose a draft, never submit a turn.
 use crate::{
     access::{has_plan_key, redact},
+    actions::{excerpt::Excerpt, git_diff_text, list_project_files},
     controller::Controller,
-    model::{HistoryScope, MODELS, Mode, Role, Thinking, short},
+    model::{HistoryScope, MODELS, Mode, Role, Thinking, now, short},
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
-use std::path::Path;
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
 use uuid::Uuid;
 
 pub struct Panel {
@@ -19,29 +23,63 @@ pub struct Panel {
     draft_id: String,
     open: u64,
     open_session: String,
+    editor_drafts: HashMap<Uuid, String>,
+    import_cache: Vec<crate::import::Candidate>,
 }
 impl Panel {
     pub fn new(controller: Controller) -> Self {
+        Self::new_with_session(controller, String::new())
+    }
+    pub fn new_with_session(controller: Controller, session: impl Into<String>) -> Self {
         Self {
             controller,
             instance: Uuid::new_v4(),
-            session: String::new(),
+            session: session.into(),
             shared: false,
             draft: String::new(),
             draft_id: String::new(),
             open: 0,
             open_session: String::new(),
+            editor_drafts: HashMap::new(),
+            import_cache: Vec::new(),
         }
+    }
+    pub fn session_id(&self) -> &str {
+        &self.session
+    }
+    pub fn is_shared(&self) -> bool {
+        self.shared
+    }
+    pub fn open_seq(&self) -> u64 {
+        self.open
+    }
+    pub fn has_draft(&self) -> bool {
+        !self.draft.is_empty()
+    }
+    pub fn bind_session_workspace(&mut self, session: &str, path: &Path) -> Result<()> {
+        ensure!(session.len() <= 512, "会话编号无效。");
+        let previous = self.controller.chat.project.clone();
+        self.controller.project(path)?;
+        if self.session != session && previous == self.controller.chat.project {
+            self.controller.new_chat()?;
+        }
+        if self.session != session || previous != self.controller.chat.project {
+            self.clear_sharing();
+            self.import_cache.clear();
+            self.session = session.into();
+            self.controller.touch();
+        }
+        Ok(())
     }
     fn clear_sharing(&mut self) {
         self.shared = false;
         self.draft.clear();
         self.draft_id.clear();
     }
-    fn version(&self) -> String {
+    pub(crate) fn version(&self) -> String {
         format!("{}-{}", self.instance, self.controller.revision)
     }
-    fn snapshot(&self) -> Value {
+    pub fn snapshot(&self) -> Value {
         let app = &self.controller;
         let chat = &app.chat;
         // Bound the payload copied over the plugin transport; the full
@@ -51,12 +89,19 @@ impl Panel {
         for (index, m) in chat.messages.iter().enumerate().rev().take(250) {
             let detail = redact(&short(&m.detail, 4000));
             let text = redact(&short(&m.text, 65_536));
-            size += text.len() + detail.len();
+            let reasoning = redact(&short(&m.reasoning, 16_000));
+            size += text.len() + detail.len() + reasoning.len();
             if size > 450_000 {
                 break;
             }
-            messages
-                .push(json!({"index":index,"role":m.role,"text":text,"at":m.at,"detail":detail}));
+            messages.push(json!({
+                "index": index,
+                "role": m.role,
+                "text": text,
+                "at": m.at,
+                "detail": detail,
+                "reasoning": reasoning,
+            }));
         }
         if messages.len() < chat.messages.len() {
             messages.push(json!({"role":Role::Notice,"text":"面板只显示最近的记录，完整对话仍在本机。","at":0}));
@@ -66,10 +111,24 @@ impl Panel {
         let choices: Vec<_> = Thinking::options(&app.prefs.model).iter().map(|level| {
             json!({"value":level, "label":level.label(), "description":level.description(&app.prefs.model)})
         }).collect();
-        json!({"ok":true,"snapshot":{
-            "version":self.version(),"revision":app.revision,"project":project,"sessionId":self.session,
-            "configured":app.access.configured(),"source":app.access.source,
-            "models":MODELS,"model":app.prefs.model,"mode":app.prefs.mode,"thinking":app.prefs.thinking,"share":self.shared,
+        let projects: Vec<String> = app
+            .prefs
+            .projects
+            .iter()
+            .filter_map(|p| p.to_str().map(str::to_owned))
+            .collect();
+        let inst_meta = app.project_instructions().map(|i| i.meta());
+        let git = if !app.busy() { app.git_summary() } else { None };
+        let saved_draft = self
+            .editor_drafts
+            .get(&chat.id)
+            .cloned()
+            .unwrap_or_default();
+        let thinking_by_model = &app.prefs.thinking_by_model;
+        let mut snapshot = json!({
+            "version":self.version(),"revision":app.revision,"project":project,"projects":projects,"sessionId":self.session,
+            "configured":app.access.configured(),"source":app.access.source,"canPersistKey":app.access.can_persist(),
+            "models":MODELS,"model":app.prefs.model,"mode":app.prefs.mode,"thinking":app.prefs.thinking,"thinkingByModel":thinking_by_model,"share":self.shared,
             "scope":chat.scope,"context":chat.context_info(chat.scope),"favorites":app.prefs.favorites,
             "branchOf":chat.branch_of,
             "turnReport":chat.last_turn.as_ref().map(|r| format!("{}\n{}", chat.model, r.label())),
@@ -77,8 +136,39 @@ impl Panel {
             "busy":app.busy(),"status":app.status,"warning":app.warning,
             "conversationId":chat.id,"title":chat.title,"messages":messages,"usage":chat.usage,
             "history":&app.history[..app.history.len().min(200)],"draft":self.draft,"draftId":self.draft_id,
-            "openSeq":self.open,"openSessionId":self.open_session,"approval":app.approval,"undo":app.undo_preview(),
-        }})
+            "savedDraft":saved_draft,
+            "openSeq":self.open,"openSessionId":self.open_session,"approval":app.approval,
+        });
+        if let Some(map) = snapshot.as_object_mut() {
+            map.insert("undo".into(), json!(app.undo_preview()));
+            map.insert("undoCount".into(), json!(app.undo_count()));
+            map.insert(
+                "commandTimeoutSecs".into(),
+                json!(app.prefs.command_timeout_secs),
+            );
+            map.insert("maxRounds".into(), json!(app.prefs.max_rounds));
+            map.insert("maxOutput".into(), json!(app.prefs.max_output));
+            map.insert("tokenStop".into(), json!(app.prefs.token_stop));
+            map.insert(
+                "loadProjectInstructions".into(),
+                json!(app.prefs.load_project_instructions),
+            );
+            map.insert(
+                "customInstructions".into(),
+                json!(app.prefs.custom_instructions),
+            );
+            map.insert("creditUsed".into(), json!(app.prefs.credit_used));
+            map.insert("creditLimit".into(), json!(app.prefs.credit_limit));
+            map.insert("creditUpdated".into(), json!(app.prefs.credit_updated));
+            map.insert("templates".into(), json!(app.prefs.templates));
+            map.insert("projectInstructions".into(), json!(inst_meta));
+            map.insert("git".into(), json!(git));
+            map.insert(
+                "lastPrompt".into(),
+                json!(app.last_user_prompt().map(|s| redact(&short(s, 4000)))),
+            );
+        }
+        json!({"ok":true,"snapshot":snapshot})
     }
     pub fn handle(&mut self, v: &Value) -> Result<Value> {
         self.controller.poll();
@@ -86,7 +176,7 @@ impl Panel {
             v[field].as_str().context("请求缺少必要字段。")
         };
         let action = get("action")?;
-        if !matches!(action, "state" | "workspace" | "tool") {
+        if !matches!(action, "state" | "workspace" | "tool" | "browse_dirs") {
             ensure!(
                 v["expectedSessionId"].as_str() == Some(self.session.as_str())
                     && v["expectedConversationId"]
@@ -105,19 +195,20 @@ impl Panel {
             "state" => {}
             "workspace" => {
                 let session = get("sessionId")?;
-                ensure!(session.len() <= 512, "Harness 会话编号无效。");
-                let previous = self.controller.chat.project.clone();
-                self.controller.project(Path::new(get("path")?))?;
-                if self.session != session && previous == self.controller.chat.project {
-                    self.controller.new_chat()?;
-                }
-                if self.session != session || previous != self.controller.chat.project {
-                    self.clear_sharing();
-                    self.session = session.into();
-                    self.controller.touch();
-                }
+                self.bind_session_workspace(session, Path::new(get("path")?))?;
             }
-            "key" => self.controller.key(get("value")?, false)?,
+            "detach_project" => {
+                self.controller.detach_project()?;
+                self.clear_sharing();
+                self.import_cache.clear();
+            }
+            "key" => {
+                let save = v["save"].as_bool().unwrap_or(false);
+                if save && !self.controller.access.can_persist() {
+                    bail!("当前宿主不支持持久化保存密钥，请取消勾选仅在本次运行中使用。");
+                }
+                self.controller.key(get("value")?, save)?;
+            }
             "scope" => {
                 let scope: HistoryScope =
                     serde_json::from_value(v["scope"].clone()).context("未知上下文范围。")?;
@@ -148,6 +239,182 @@ impl Panel {
             "rename" => self
                 .controller
                 .rename(Uuid::parse_str(get("conversationId")?)?, get("title")?)?,
+            "delete" => {
+                let del_id = Uuid::parse_str(get("conversationId")?)?;
+                self.controller.remove(del_id)?;
+                self.editor_drafts.remove(&del_id);
+            }
+            "export_markdown" => {
+                let exp_id = v["conversationId"]
+                    .as_str()
+                    .and_then(|s| Uuid::parse_str(s).ok())
+                    .unwrap_or(self.controller.chat.id);
+                let chat = if exp_id == self.controller.chat.id {
+                    self.controller.chat.clone()
+                } else {
+                    self.controller
+                        .store
+                        .get(exp_id, self.controller.chat.project.as_deref())?
+                };
+                let filename = format!(
+                    "QwenCloud-{}-{}.md",
+                    chrono::Local::now().format("%Y%m%d-%H%M"),
+                    &exp_id.to_string()[..8]
+                );
+                return Ok(json!({
+                    "ok": true,
+                    "filename": filename,
+                    "markdown": redact(&chat.markdown()),
+                }));
+            }
+            "import_list" => {
+                let project = self
+                    .controller
+                    .chat
+                    .project
+                    .as_deref()
+                    .context("请先选择项目文件夹。")?;
+                let list = crate::import::discover(project)?;
+                let items: Vec<Value> = list
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| {
+                        json!({
+                            "index": i,
+                            "id": c.id,
+                            "title": c.title,
+                            "source": c.source,
+                            "updated": c.updated,
+                            "count": c.count,
+                            "preview": redact(&short(&c.preview, 800)),
+                        })
+                    })
+                    .collect();
+                self.import_cache = list;
+                return Ok(json!({"ok": true, "items": items}));
+            }
+            "import_run" => {
+                let project = self
+                    .controller
+                    .chat
+                    .project
+                    .as_deref()
+                    .context("请先选择项目文件夹。")?;
+                let idx = usize::try_from(v["index"].as_u64().context("请选择要导入的会话。")?)?;
+                let candidate = self
+                    .import_cache
+                    .get(idx)
+                    .context("导入列表已过期，请刷新后重试。")?
+                    .clone();
+                let imported =
+                    crate::import::load(project, &candidate, &self.controller.prefs.model)?;
+                self.controller.import(imported)?;
+                self.import_cache.clear();
+                self.clear_sharing();
+            }
+            "browse_files" => {
+                let project = self
+                    .controller
+                    .chat
+                    .project
+                    .as_deref()
+                    .context("请先选择项目文件夹。")?;
+                let query = v["query"].as_str().unwrap_or("");
+                let limit = v["limit"].as_u64().unwrap_or(200).clamp(1, 500) as usize;
+                let files = list_project_files(project, query, limit)?;
+                return Ok(json!({"ok": true, "files": files}));
+            }
+            "file_preview" => {
+                let project = self
+                    .controller
+                    .chat
+                    .project
+                    .as_deref()
+                    .context("请先选择项目文件夹。")?;
+                let rel = get("path")?;
+                let full = project.join(rel);
+                let excerpt = Excerpt::open(project, &full)?;
+                let total_lines = excerpt.lines();
+                let first = v["first"]
+                    .as_u64()
+                    .unwrap_or(1)
+                    .clamp(1, total_lines as u64) as usize;
+                let last = v["last"]
+                    .as_u64()
+                    .unwrap_or(total_lines.min(120) as u64)
+                    .clamp(first as u64, total_lines.min(first + 499) as u64)
+                    as usize;
+                let content = excerpt.fragment(first, last)?;
+                return Ok(json!({
+                    "ok": true,
+                    "path": excerpt.path(),
+                    "totalLines": total_lines,
+                    "first": first,
+                    "last": last,
+                    "content": content,
+                }));
+            }
+            "file_excerpt" => {
+                let project = self
+                    .controller
+                    .chat
+                    .project
+                    .as_deref()
+                    .context("请先选择项目文件夹。")?;
+                let rel = get("path")?;
+                let full = project.join(rel);
+                let excerpt = Excerpt::open(project, &full)?;
+                let total_lines = excerpt.lines();
+                let first = v["first"]
+                    .as_u64()
+                    .unwrap_or(1)
+                    .clamp(1, total_lines as u64) as usize;
+                let last = v["last"]
+                    .as_u64()
+                    .unwrap_or(total_lines.min(80) as u64)
+                    .clamp(first as u64, total_lines.min(first + 499) as u64)
+                    as usize;
+                let draft = v["draft"].as_str().unwrap_or("");
+                let text = excerpt.append(project, first, last, draft)?;
+                return Ok(json!({"ok": true, "text": text, "path": excerpt.path()}));
+            }
+            "git_status" => {
+                let project = self
+                    .controller
+                    .chat
+                    .project
+                    .as_deref()
+                    .context("请先选择项目文件夹。")?;
+                let git = crate::actions::git_summary(project);
+                let diff_path = v["path"].as_str();
+                let staged = v["staged"].as_bool().unwrap_or(false);
+                let diff = if git.is_some() {
+                    git_diff_text(project, diff_path, staged).unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                return Ok(json!({"ok": true, "git": git, "diff": diff}));
+            }
+            "browse_dirs" => {
+                return Ok(browse_dirs(v["path"].as_str()));
+            }
+            "save_draft" => {
+                let text = v["text"].as_str().unwrap_or("");
+                let cid = self.controller.chat.id;
+                if text.is_empty() || has_plan_key(text) || text.len() > 64 * 1024 {
+                    self.editor_drafts.remove(&cid);
+                } else if self.editor_drafts.len() < 64 || self.editor_drafts.contains_key(&cid) {
+                    self.editor_drafts.insert(cid, text.to_owned());
+                }
+                return Ok(json!({"ok": true}));
+            }
+            "template_save" => {
+                self.controller
+                    .set_template(v["id"].as_str(), get("name")?, get("text")?)?;
+            }
+            "template_delete" => {
+                self.controller.remove_template(get("id")?)?;
+            }
             "configure" => {
                 let mut p = self.controller.prefs.clone();
                 if let Some(model) = v.get("model") {
@@ -160,12 +427,42 @@ impl Panel {
                 if let Some(t) = v.get("thinking") {
                     p.thinking = serde_json::from_value(t.clone()).context("未知思考模式。")?;
                 }
+                if let Some(n) = v.get("maxRounds").and_then(Value::as_u64) {
+                    p.max_rounds = n.min(u32::MAX as u64) as u32;
+                }
+                if let Some(n) = v.get("maxOutput").and_then(Value::as_u64) {
+                    p.max_output = n.min(u32::MAX as u64) as u32;
+                }
+                if let Some(n) = v.get("tokenStop").and_then(Value::as_u64) {
+                    p.token_stop = n;
+                }
+                if let Some(n) = v.get("commandTimeoutSecs").and_then(Value::as_u64) {
+                    p.command_timeout_secs = n.min(u32::MAX as u64) as u32;
+                }
+                if let Some(b) = v.get("loadProjectInstructions").and_then(Value::as_bool) {
+                    p.load_project_instructions = b;
+                }
+                if let Some(s) = v.get("customInstructions").and_then(Value::as_str) {
+                    p.custom_instructions = s.to_owned();
+                }
+                if let Some(used_val) = v.get("creditUsed") {
+                    if used_val.is_null() {
+                        p.credit_used = None;
+                    } else if let Some(n) = used_val.as_u64() {
+                        p.credit_used = Some(n);
+                    }
+                    p.credit_updated = now();
+                }
+                if let Some(limit_val) = v.get("creditLimit").and_then(Value::as_u64) {
+                    p.credit_limit = limit_val;
+                    p.credit_updated = now();
+                }
                 let share = v
                     .get("share")
                     .map(|s| s.as_bool().context("共享设置无效。"))
                     .transpose()?;
                 if share == Some(true) {
-                    ensure!(!self.session.is_empty(), "请先跟随当前 Harness 项目。");
+                    ensure!(!self.session.is_empty(), "请先跟随当前项目。");
                 }
                 self.controller.settings(p)?;
                 if let Some(b) = share {
@@ -210,6 +507,7 @@ impl Panel {
                     );
                 }
                 self.controller.send(get("text")?)?;
+                self.editor_drafts.remove(&self.controller.chat.id);
             }
             "undo_edit" => {
                 ensure!(v["confirmed"] == true, "请确认撤销这次修改。");
@@ -242,7 +540,7 @@ impl Panel {
         }
         Ok(self.snapshot())
     }
-    fn tool(&mut self, name: &str, session: &str, text: &str) -> Result<Value> {
+    pub fn tool(&mut self, name: &str, session: &str, text: &str) -> Result<Value> {
         let attached = !session.is_empty() && session == self.session;
         let message = match name {
             "qwen_open" => {
@@ -323,6 +621,55 @@ impl Panel {
         };
         Ok(json!({"ok":true,"text":message}))
     }
+}
+
+fn browse_dirs(start: Option<&str>) -> Value {
+    let fallback = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let candidate = start
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| fallback.clone());
+    let current = match dunce::canonicalize(&candidate) {
+        Ok(p) if p.is_dir() => p,
+        _ => match dunce::canonicalize(&fallback) {
+            Ok(p) => p,
+            Err(_) => return json!({"ok": false, "error": "无法读取目录。"}),
+        },
+    };
+    let parent = current.parent().and_then(Path::to_str).map(str::to_owned);
+    let mut entries = Vec::new();
+    if let Ok(read_dir) = std::fs::read_dir(&current) {
+        for entry in read_dir.take(500).flatten() {
+            let Ok(ft) = entry.file_type() else { continue };
+            if !ft.is_dir() || ft.is_symlink() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if name.starts_with('.') || name.chars().any(char::is_control) {
+                continue;
+            }
+            if let Some(full) = entry.path().to_str() {
+                entries.push((name.to_lowercase(), name, full.to_owned()));
+            }
+        }
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let out: Vec<Value> = entries
+        .into_iter()
+        .take(200)
+        .map(|(_, name, path)| json!({"name": name, "path": path}))
+        .collect();
+    json!({
+        "ok": true,
+        "current": current.to_str().unwrap_or(""),
+        "parent": parent,
+        "entries": out,
+    })
 }
 
 #[cfg(test)]
@@ -511,6 +858,127 @@ mod tests {
                 .handle(&json!({"action":"tool","name":"send","sessionId":"one"}))
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn v04_actions_autoread_multi_undo_files_templates_and_drafts() -> Result<()> {
+        use crate::actions::Proposal;
+        use crate::model::Event;
+        use std::fs;
+        let dir = tempfile::tempdir()?;
+        let root = dunce::canonicalize(dir.path())?;
+        fs::write(root.join("sample.rs"), "fn a() {}\nfn b() {}\nfn c() {}\n")?;
+        let mut panel = Panel::new(Controller::open(Store::at(root.join("db"))?, false)?);
+        let ws = panel.handle(&json!({"action":"workspace","path":root,"sessionId":"ag"}))?;
+        let id = ws["snapshot"]["conversationId"].clone();
+        let bind = |mut v: Value| {
+            v["expectedSessionId"] = json!("ag");
+            v["expectedConversationId"] = id.clone();
+            v
+        };
+        // AutoRead allowed via configure; YOLO still blocked.
+        let cfg = panel.handle(&bind(json!({
+            "action":"configure",
+            "mode":"AutoRead",
+            "commandTimeoutSecs":240,
+            "customInstructions":"Be concise"
+        })))?;
+        assert_eq!(cfg["snapshot"]["mode"], "AutoRead");
+        assert_eq!(cfg["snapshot"]["commandTimeoutSecs"], 240);
+        // Key persistence rejected when Access cannot persist.
+        assert!(
+            panel
+                .handle(&bind(
+                    json!({"action":"key","value":"sk-sp-test-only-1234","save":true})
+                ))
+                .is_err()
+        );
+        // File browse / preview / excerpt.
+        let files = panel.handle(&bind(json!({"action":"browse_files","query":"*.rs"})))?;
+        assert!(
+            files["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|x| x == "sample.rs")
+        );
+        let prev = panel.handle(&bind(
+            json!({"action":"file_preview","path":"sample.rs","first":1,"last":2}),
+        ))?;
+        assert_eq!(prev["totalLines"], 3);
+        let exc = panel.handle(&bind(
+            json!({"action":"file_excerpt","path":"sample.rs","first":2,"last":2,"draft":"check"}),
+        ))?;
+        assert!(exc["text"].as_str().unwrap().contains("fn b() {}"));
+        // Templates.
+        let tpl = panel.handle(&bind(
+            json!({"action":"template_save","name":"审查","text":"请审查改动"}),
+        ))?;
+        let tid = tpl["snapshot"]["templates"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let tpl_del = panel.handle(&bind(json!({"action":"template_delete","id":tid})))?;
+        assert!(
+            tpl_del["snapshot"]["templates"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        // Saved draft round-trip and secret rejection.
+        panel.handle(&bind(json!({"action":"save_draft","text":"draft content"})))?;
+        assert_eq!(
+            panel.handle(&json!({"action":"state"}))?["snapshot"]["savedDraft"],
+            "draft content"
+        );
+        panel.handle(&bind(
+            json!({"action":"save_draft","text":"sk-sp-secret-must-drop"}),
+        ))?;
+        assert_eq!(
+            panel.handle(&json!({"action":"state"}))?["snapshot"]["savedDraft"],
+            ""
+        );
+        // Multi-step undo stack (LIFO).
+        let p1 = Proposal::new(
+            Mode::Review,
+            &root,
+            "replace_text",
+            &json!({"path":"sample.rs","before":"fn a()","after":"fn a1()"}).to_string(),
+        )?;
+        let (_, r1) = p1.execute("").await?;
+        let p2 = Proposal::new(
+            Mode::Review,
+            &root,
+            "replace_text",
+            &json!({"path":"sample.rs","before":"fn b()","after":"fn b1()"}).to_string(),
+        )?;
+        let (_, r2) = p2.execute("").await?;
+        let r1 = r1.unwrap();
+        let r2 = r2.unwrap();
+        let id1 = r1.preview.id;
+        let id2 = r2.preview.id;
+        panel.controller.handle(Event::Edited(Box::new(r1)));
+        panel.controller.handle(Event::Edited(Box::new(r2)));
+        let st = panel.handle(&json!({"action":"state"}))?;
+        assert_eq!(st["snapshot"]["undoCount"], 2);
+        let u1 = panel.handle(&bind(
+            json!({"action":"undo_edit","editId":id2,"confirmed":true}),
+        ))?;
+        assert_eq!(u1["snapshot"]["undoCount"], 1);
+        assert!(fs::read_to_string(root.join("sample.rs"))?.contains("fn a1()"));
+        assert!(fs::read_to_string(root.join("sample.rs"))?.contains("fn b()"));
+        let u2 = panel.handle(&bind(
+            json!({"action":"undo_edit","editId":id1,"confirmed":true}),
+        ))?;
+        assert_eq!(u2["snapshot"]["undoCount"], 0);
+        assert!(fs::read_to_string(root.join("sample.rs"))?.contains("fn a()"));
+        // Export markdown & browse_dirs & delete.
+        let exp = panel.handle(&bind(json!({"action":"export_markdown"})))?;
+        assert!(exp["filename"].as_str().unwrap().ends_with(".md"));
+        let dirs = panel.handle(&bind(json!({"action":"browse_dirs","path":root})))?;
+        assert_eq!(dirs["ok"], true);
+        let _ = Event::EndText;
         Ok(())
     }
 }

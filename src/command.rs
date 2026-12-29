@@ -69,25 +69,44 @@ impl Drop for Group {
 }
 
 async fn drain(mut stream: impl AsyncRead + Unpin) -> std::io::Result<String> {
-    let mut kept = Vec::new();
+    const HEAD_MAX: usize = 12_000;
+    const TAIL_MAX: usize = 24_000;
+    let mut head = Vec::new();
+    let mut tail = std::collections::VecDeque::new();
+    let mut dropped = 0usize;
     let mut buf = [0u8; 8192];
-    let mut cut = false;
     loop {
         let n = stream.read(&mut buf).await?;
         if n == 0 {
             break;
         }
-        let take = n.min(36_000 - kept.len());
-        kept.extend_from_slice(&buf[..take]);
-        if take < n {
-            cut = true
+        let mut slice = &buf[..n];
+        if head.len() < HEAD_MAX {
+            let take = slice.len().min(HEAD_MAX - head.len());
+            head.extend_from_slice(&slice[..take]);
+            slice = &slice[take..];
+        }
+        if !slice.is_empty() {
+            for &b in slice {
+                if tail.len() == TAIL_MAX {
+                    tail.pop_front();
+                    dropped += 1;
+                }
+                tail.push_back(b);
+            }
         }
     }
-    let mut text = String::from_utf8_lossy(&kept).into_owned();
-    if cut {
-        text.push_str("\n… 输出已截断")
+    if dropped == 0 {
+        head.extend(tail);
+        return Ok(String::from_utf8_lossy(&head).into_owned());
     }
-    Ok(text)
+    let tail_bytes: Vec<u8> = tail.into_iter().collect();
+    Ok(format!(
+        "{}\n… [中间省略 {} 字节，已保留首尾输出] …\n{}",
+        String::from_utf8_lossy(&head),
+        dropped,
+        String::from_utf8_lossy(&tail_bytes)
+    ))
 }
 
 // Finder-started apps often inherit only the system PATH. Append common
@@ -104,15 +123,18 @@ fn mac_path(path: &std::ffi::OsStr, home: Option<&Path>) -> Result<std::ffi::OsS
         "/usr/sbin",
         "/sbin",
         "/opt/homebrew/bin",
+        "/opt/homebrew/sbin",
         "/usr/local/bin",
     ]
     .into_iter()
     .map(PathBuf::from)
-    .chain(
-        home.filter(|h| h.is_absolute())
-            .into_iter()
-            .flat_map(|h| [h.join(".cargo/bin"), h.join(".local/bin")]),
-    ) {
+    .chain(home.filter(|h| h.is_absolute()).into_iter().flat_map(|h| {
+        [
+            h.join(".cargo/bin"),
+            h.join(".local/bin"),
+            h.join(".deno/bin"),
+        ]
+    })) {
         if !paths.contains(&dir) && !dir.as_os_str().as_encoded_bytes().contains(&b':') {
             paths.push(dir);
         }
@@ -120,7 +142,7 @@ fn mac_path(path: &std::ffi::OsStr, home: Option<&Path>) -> Result<std::ffi::OsS
     Ok(std::env::join_paths(paths)?)
 }
 
-pub async fn run(root: &Path, command: &str) -> Result<String> {
+pub async fn run_with_timeout(root: &Path, command: &str, timeout_secs: u32) -> Result<String> {
     #[cfg(windows)]
     let process = {
         let sys = std::env::var_os("SystemRoot").context("Windows 系统路径不可用。")?;
@@ -145,10 +167,25 @@ pub async fn run(root: &Path, command: &str) -> Result<String> {
         p.args(["-c", command]);
         p
     };
-    collect(root, process).await
+    collect(root, process, timeout_secs.clamp(30, 600)).await
 }
 
-async fn collect(root: &Path, mut process: Command) -> Result<String> {
+pub(crate) async fn run_program(
+    root: &Path,
+    program: &str,
+    args: &[&str],
+    timeout_secs: u32,
+) -> Result<String> {
+    let mut p = Command::new(program);
+    #[cfg(windows)]
+    p.creation_flags(0x08000000);
+    #[cfg(unix)]
+    p.process_group(0);
+    p.args(args);
+    collect(root, p, timeout_secs.clamp(1, 60)).await
+}
+
+async fn collect(root: &Path, mut process: Command, timeout_secs: u32) -> Result<String> {
     process.env_clear();
     for name in [
         "PATH",
@@ -202,11 +239,12 @@ async fn collect(root: &Path, mut process: Command) -> Result<String> {
     let _group = Group(child.id().context("无法读取进程号。")? as i32);
     let stdout = child.stdout.take().context("标准输出不可用")?;
     let stderr = child.stderr.take().context("错误输出不可用")?;
-    let (status, out, err) = tokio::time::timeout(Duration::from_secs(120), async {
-        tokio::try_join!(child.wait(), drain(stdout), drain(stderr))
-    })
-    .await
-    .context("命令超过 120 秒，已停止。")??;
+    let (status, out, err) =
+        tokio::time::timeout(Duration::from_secs(timeout_secs as u64), async {
+            tokio::try_join!(child.wait(), drain(stdout), drain(stderr))
+        })
+        .await
+        .with_context(|| format!("命令超过 {timeout_secs} 秒，已停止。"))??;
     Ok(format!(
         "退出状态 {status}\n{out}{}",
         if err.is_empty() {
@@ -240,11 +278,25 @@ mod tests {
         for dir in [
             "/usr/bin",
             "/opt/homebrew/bin",
+            "/opt/homebrew/sbin",
             "/usr/local/bin",
             "/Users/Demo/.cargo/bin",
+            "/Users/Demo/.deno/bin",
         ] {
             assert!(paths.contains(&dir.into()));
         }
+        Ok(())
+    }
+    #[tokio::test]
+    async fn drain_preserves_head_and_tail_on_large_output() -> Result<()> {
+        let mut raw = Vec::with_capacity(50_000);
+        raw.extend_from_slice(b"HEAD_MARKER_START\n");
+        raw.extend(std::iter::repeat_n(b'x', 49_000));
+        raw.extend_from_slice(b"\nTAIL_MARKER_ERROR");
+        let text = drain(std::io::Cursor::new(raw)).await?;
+        assert!(text.starts_with("HEAD_MARKER_START\n"));
+        assert!(text.ends_with("\nTAIL_MARKER_ERROR"));
+        assert!(text.contains("中间省略"));
         Ok(())
     }
     /// Exercise job setup and both pipes independently of PowerShell startup.
@@ -257,7 +309,7 @@ mod tests {
         cmd.creation_flags(0x08000000)
             .args(["/D", "/C"])
             .raw_arg("echo test-stdout & echo test-stderr 1>&2");
-        let out = collect(dir.path(), cmd).await?;
+        let out = collect(dir.path(), cmd, 30).await?;
         assert!(
             out.contains("test-stdout") && out.contains("[stderr]") && out.contains("test-stderr")
         );
@@ -272,7 +324,7 @@ mod tests {
         } else {
             "echo test_中; echo example >&2"
         };
-        let v = run(d.path(), cmd).await?;
+        let v = run_with_timeout(d.path(), cmd, 120).await?;
         assert!(v.contains("test_中") && v.contains("example"));
         Ok(())
     }

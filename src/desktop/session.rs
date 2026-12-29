@@ -318,7 +318,8 @@ impl Desktop {
         );
         let width = ui.available_width();
         let (r, _) = ui.allocate_exact_size(vec2(width, 38.), Sense::hover());
-        let cell = (width - 18.) / 4.;
+        let n = HistoryScope::CHOICES.len() as f32;
+        let cell = (width - 6. * (n - 1.)) / n;
         for (col, scope) in HistoryScope::CHOICES.into_iter().enumerate() {
             let box_rect = rect(r.left() + (cell + 6.) * col as f32, r.top(), cell, 38.);
             if button(
@@ -355,9 +356,10 @@ impl Desktop {
             summary.right_center(),
             Align2::RIGHT_CENTER,
             &format!(
-                "{} / {} 字节",
+                "{} / {} 字节 · ~{} tok",
                 count(bytes as u64),
-                count(MAX_CONTEXT_BYTES as u64)
+                count(MAX_CONTEXT_BYTES as u64),
+                count((bytes / 3) as u64)
             ),
             12.5,
             false,

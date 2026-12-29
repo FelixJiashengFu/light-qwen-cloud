@@ -11,20 +11,29 @@
 
 ## 侧栏动作
 
-除了 state、workspace 和宿主专用 tool 以外，每次写操作都要附上快照的 conversationId 和 sessionId，分别使用 expectedConversationId 和 expectedSessionId 字段。未绑定时后者为空字符串。会话已切换时拒绝操作，避免多个窗口之间误发。
+除了 `state`、`workspace`、`browse_dirs` 和宿主专用 `tool` 以外，每次写操作都要附上快照的 `conversationId` 和 `sessionId`，分别使用 `expectedConversationId` 和 `expectedSessionId` 字段。未绑定时后者为空字符串。会话已切换时拒绝操作，避免多个窗口之间误发。
 
 | action | 其他字段 | 用途 |
 |---|---|---|
 | state | 可选 `ifVersion` | 返回快照。版本匹配时只返回 `{"ok":true,"unchanged":true}`。 |
-| scope | `scope` | 按对话选择 `All`、`Recent12`、`Recent4` 或 `Current`。 |
+| scope | `scope` | 按对话选择 `All`、`Recent12`、`Recent8`、`Recent4` 或 `Current`。 |
 | favorite | `model` | 切换具体模型的星标。 |
 | fork | `index`、`expectedVersion` | 用快照消息的原始非负索引创建分支。源消息必须是有效问答，版本必须匹配。 |
 | pin | `conversationId` | 置顶或取消置顶当前项目内的记录。 |
 | rename | `conversationId`、`title` | 修改当前项目内的名称，1 到 80 个字符。 |
-| undo_edit | `editId`、`confirmed: true` | 空闲时确认撤销当前对话最近一次内置文本替换。要求允许写入，且目标仍与替换后的文件一致。 |
+| undo_edit | `editId`、`confirmed: true` | 空闲时确认按 LIFO 顺序撤销当前对话最近一次内置单次或批量文本替换（最多保留 16 步）。要求允许写入，且目标仍与替换后的文件一致。 |
 | workspace | sessionId 字符串 | 宿主解析为 path 字符串和 sessionId 传给子进程。每次需要跟随当前项目时调用，重复传同一项目不会清空会话。 |
-| key | value 字符串，规范化后至多 4096 字节 | 只在当前进程使用。空字符串清除。前端与原生助手使用相同的本地校验。 |
-| configure | model 字符串或 mode 字符串或 thinking 字符串或 share 布尔值，都是可选字段。不能用 configure 开启 YOLO | 配置个人套餐。share 表示允许绑定会话的主聊天读取当前对话正文，默认关闭。 |
+| key | value 字符串，`save` 可选布尔值 | `save` 仅在宿主支持持久化存储时允许（如 `light-qwen-mcp` 隔离钥匙串），桌面/DSH 默认仅内存。空字符串清除。 |
+| configure | model、mode、thinking、share、`maxRounds`、`maxOutput`、`tokenStop`、`commandTimeoutSecs`、`loadProjectInstructions`、`customInstructions`、`creditUsed`、`creditLimit`（均可选）。不能用 configure 开启 YOLO | 配置个人套餐与高级参数。`mode` 新增 `AutoRead`（读自动 · 写确认）。 |
+| detach_project | 无 | 解除当前项目绑定，切回无项目仅对话状态。 |
+| delete | `conversationId` | 删除当前项目内的指定本机记录。 |
+| export_markdown | 可选 `conversationId` | 导出脱敏 Markdown 文本与建议文件名。 |
+| import_list / import_run | 无 / `index` | 发现并导入当前项目的 Qwen Code 本机会话副本。 |
+| browse_files / file_preview / file_excerpt | `query`,`limit` / `path`,`first`,`last` / `path`,`first`,`last`,`draft` | 安全浏览项目文件、行预览与生成引用草稿。 |
+| git_status | 可选 `path`、`staged` | 查询 Git 分支与差异文本。 |
+| browse_dirs | 可选 `path` | 安全浏览本机目录（无须绑定项目）。 |
+| save_draft | `text` | 在内存中按会话缓存编辑草稿（拒收疑似密钥与超长文本）。 |
+| template_save / template_delete | `id`(可选),`name`,`text` / `id` | 管理快捷提示模板。 |
 | new | 无 | 当前项目新建会话。 |
 | resume | conversationId 字符串 | 选择当前项目的本机记录。 |
 | enable_yolo | confirmed 必须为 true | 先核对项目并确认风险。要求非空的绑定会话，授权仅限当前对话。 |
@@ -38,6 +47,8 @@
 `messages` 最多保留最近 250 条原始消息，正文和详情的 UTF-8 字节合计不超过 450,000，截断时另加提示。单条正文显示至多 65,536 个字符，详情为 4,000。每条实际消息的 `index` 始终指向完整记录。`context` 在完整记录上统计，`start` 为历史起点，`included` 与 `available` 按可见问答条数计算，`bytes` 不含未发送的草稿。`history` 最多包含 200 条摘要。
 
 分支动作成功时，顶层的 `editorText` 仅在这一条响应中交给编辑器，新快照的 `branchOf` 指向来源对话。搜索、引用和分支均不发起模型调用。`undo` 是反向差异卡，完整文件副本只留在当前助手的内存中。`turnReport` 是上一轮的本机用量说明，旧记录中可为空。主聊天工具无权调用上述侧栏写动作。
+
+v0.4.0 快照新增字段：`projects`、`canPersistKey`、`thinkingByModel`、`savedDraft`、`undoCount`、`commandTimeoutSecs`、`maxRounds`、`maxOutput`、`tokenStop`、`loadProjectInstructions`、`customInstructions`、`creditUsed`、`creditLimit`、`creditUpdated`、`templates`、`projectInstructions`、`git`、`lastPrompt`、`usage.cached`、`context.estTokens` 及每条消息的 `reasoning`。Antigravity MCP App 通过 `_meta.ui.visibility = ["app"]` 专用工具 `qwen_panel_rpc` 复用同一套协议，详见 [docs/antigravity.md](antigravity.md)。
 
 成功响应示例（省略宿主配对用的数字 id）。`revision` 递增，轮询时忽略过期响应。空字符串指无内容。模型列表由助手进程提供。mode 可选 Chat、Read、Review。只有单独调用 enable_yolo 后才会出现 Yolo。thinking 使用快照 thinkingOptions 中当前模型允许的 value。候选有 Default、On、Off、Low、Medium、High、XHigh 和 Max。thinkingHint 解释当前模型的限制，切换模型会恢复上次选择。问题 approval.question 为 true 时需用户填非空 answer。普通决定 answer 可省略。
 

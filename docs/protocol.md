@@ -11,7 +11,7 @@
 | 输出 | 解析 SSE 增量，按 index 合并工具参数，收到完整结束标记后才提出操作 |
 | 模型 | 8 个 Qwen 选项（含 Auto）、3 个 GLM、6 个 DeepSeek。Auto 省略 tool_choice、thinking_budget、reasoning_effort 和思考开关 |
 | 推理 | [模型能力表](../src/thinking.rs) 同时驱动桌面、侧栏及请求编码。GLM-5.3/5.4 不发送关闭思考。Qwen3.7 使用预算，其余自选模型用有效的 reasoning_effort，二者互斥。[对照表](user-guide.md#effort) |
-| 用量 | 读取 prompt_tokens 与 completion_tokens。计量缺失时标记未知，启用阈值后暂停下一次请求 |
+| 用量 | 读取 `prompt_tokens`、`completion_tokens` 以及可选 `prompt_tokens_details.cached_tokens`。计量缺失时标记未知，启用阈值后暂停下一次请求 |
 | 错误 | 区分密钥、模型权限、额度、限流和超时。失败任务不自动重发 |
 
 - [密钥类型](https://docs.qwencloud.com/api-reference/preparation/api-key)、[服务地址](https://docs.qwencloud.com/developer-guides/getting-started/regions)、[个人套餐使用范围](https://docs.qwencloud.com/token-plan/token-plan-permissions-and-usage)
@@ -23,7 +23,9 @@
 - [桌面入口](../src/main.rs) 使用 [eframe](https://docs.rs/eframe/0.38.0/eframe/trait.App.html) 和 egui。两端使用系统字体。macOS 读取系统字体集合，按 PostScript 名称选取简体字形和字重，找不到固定路径的苹方时回退到冬青黑体等字体。Markdown 排版、首屏图形和审批卡均在本机绘制。
 - [Controller](../src/controller.rs) 维护当前工作区、会话、用量和审批。[Agent](../src/agent.rs) 只运行本人提交的一轮任务。工具结果与推理仅用于本轮必要的上下文。重开会话从可见问答正文接续，必要时重新读取文件。
 - [传输](../src/cloud.rs) 使用 [reqwest](https://docs.rs/reqwest/0.13.5/reqwest/struct.ClientBuilder.html)。正式构建锁定专属域名，回环地址只存在于单元测试构建中并要求使用固定合成凭证。
-- [项目工具](../src/actions.rs) 在只读和逐项确认模式依次等待指定操作 ID 的决定。YOLO 只授权当前对话，应用打开和写入偏好时都会移除该授权。提问仍使用交互卡。所有模式下文件工具都限定项目相对路径。精确替换前核对原文，内容不同即取消。命令以所选项目为工作目录，以当前用户的权限运行，最长 120 秒。Windows 使用 PowerShell，Mac 使用 `/bin/sh`。为从 Finder 启动的应用补充 Homebrew 和常用开发工具的路径，不加载登录脚本。
+- [项目工具](../src/actions.rs) 提供 10 个工具：`list_directory`、`find_files`、`read_file`、`search_text`（支持正则、大小写、glob 与 0–3 行上下文）、`git_inspect`、`create_file`（支持创建嵌套目录并校验全路径无符号链接）、`replace_text`、`multi_replace_text`（1–20 处原子顺序预览替换）、`run_command` 与 `ask_user`。在只读和逐项确认模式依次等待审批；`AutoRead`（读自动 · 写确认）自动执行只读工具，其余仍需确认；`YOLO` 仅授权当前对话且提问始终暂停。命令以当前用户权限运行，超时可配 30–600 秒（默认 120 秒），大输出采用头（12 KiB）+ 尾（24 KiB）保留并标注省略字节数。
+- [项目规则](../src/instructions.rs) 自动按优先级读取 `AGENTS.md` > `GEMINI.md` > `CLAUDE.md` > `.qwen/rules.md`（限 16 KiB、拒符号链接/密钥）并支持自定义指令（≤ 8 KiB）。
+- [Antigravity MCP App](../src/mcp.rs) 通过独立二进制 `light-qwen-mcp`（stdio JSON-RPC 2.0）暴露 6 个宿主工具和 1 个 app-only `qwen_panel_rpc`，内嵌 esbuild 打包的单文件离线 UI（`antigravity/app/dist/app.html`），并隔离存储于 `antigravity` 数据目录及 `Antigravity Token Plan` 钥匙串账户。详情见 [docs/antigravity.md](antigravity.md)。
 - [密钥管理](../src/access.rs) 默认仅使用内存，Mac 桌面可选 [系统钥匙串](https://developer.apple.com/documentation/security/keychain-services)，使用独立的通用密码项目，插件与离线启动检查不访问它。Windows 可选 [DPAPI 用户加密](https://learn.microsoft.com/en-us/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata)。应用快照、记录和导出不含密钥设置。正文会尝试遮盖常见密钥样式，无法识别全部敏感信息。
 - [记录](../src/storage.rs) 使用本地 UUID 文件与原子更新。存盘移除工具正文，导出排除工具与通知。会话按规范化项目路径筛选，记录以明文保存。
 - [Qwen Code 导入器](../src/import.rs) 处理 [0.32.0](https://github.com/QwenLM/qwen-code/releases/tag/v0.32.0) 和 [1.0.0-preview.2](https://github.com/QwenLM/qwen-code/releases/tag/v1.0.0-preview.2) 两种日志布局。选择时重新核对工作目录和文件内容。工具、思考和已离开的分支不导入。原 CLI 会话保持独立。
@@ -50,6 +52,13 @@ cargo run --locked --manifest-path harness/pack/Cargo.toml -- --macos
 ```
 
 [构建 Harness 插件](../harness/pack/README.md) · [通用应用打包器](../harness/pack/src/macos.rs)
+
+## v0.4.0 引擎强化与 Antigravity 原生适配
+
+- 新增 `Mode::AutoRead`（读自动 · 写确认）、`HistoryScope::Recent8`、`est_tokens` 估算、`Usage.cached` 缓存命中统计、可折叠 `Event::Reasoning`（`reasoning_content`，落盘与分支时清空）、多步 LIFO 撤销栈（最多 16 步）、失败通知一键重试、模板管理与编辑器草稿安全回写。
+- 词法高亮 [code_color.rs](../src/code_color.rs) 扩展支持 `diff`/`patch`、`css`/`scss`、`zig`、`typst`、`dockerfile`、`makefile`、`nix`、`md`、`sql`、`lua`、`html`/`xml`/`svg` 与 `tex`/`latex`。
+- `harness/pack` 新增 `--antigravity`：在 macOS 上构建通用 `light-qwen-mcp` 并 ad-hoc 签名，执行离线 MCP 握手/权限/草稿/模式/撤销/过期窗口烟雾测试，回读校验 ZIP 与可执行权限。
+- 本机验证边界：未在真实 QwenCloud 账户上发起付费 API 调用；未使用原生 Windows 实机验证 PowerShell；未在本机安装 `wasm-bindgen-cli 0.2.130`，因此 DSH 侧栏仅运行 `harness/host`、`harness/client` 的单元测试与 `wasm32-unknown-unknown` Clippy 检查。
 
 ## v0.3.0 桌面与 Harness
 

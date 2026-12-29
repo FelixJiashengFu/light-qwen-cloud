@@ -2,13 +2,13 @@
 
 ## 先选入口
 
-从 [v0.3.0 发布页](https://github.com/FelixJiashengFu/light-qwen-cloud/releases/tag/v0.3.0) 下载独立应用或 Harness 插件，核对同一发布页的 `SHA256SUMS.txt`。
+从 [v0.4.0 发布页](https://github.com/FelixJiashengFu/light-qwen-cloud/releases/tag/v0.4.0) 下载独立应用或 Antigravity 插件，核对同一发布页的 `SHA256SUMS.txt`。
 
-- **Mac** 使用 `Light-QwenCloud-v0.3.0-macOS-universal.dmg`，适用于 macOS 13 及以上系统。Apple Silicon 和 Intel 使用同一个包。打开镜像，把 `Light QwenCloud.app` 拖到「应用程序」，从那里启动。
-- **Windows x64** 完整解压 `Light-QwenCloud-v0.3.0-Windows-x64.zip`，双击 `Light QwenCloud.exe`。
-- **DeepSeek Harness** 使用文件名以 `dsh-light-qwen-cloud-v0.3.0` 开头、与系统匹配的插件 ZIP。[安装侧栏插件](../harness/package/README.md) 后可单独使用。
+- **Mac** 使用 `Light-QwenCloud-v0.4.0-macOS-universal.dmg`，适用于 macOS 13 及以上系统。Apple Silicon 和 Intel 使用同一个包。打开镜像，把 `Light QwenCloud.app` 拖到「应用程序」，从那里启动。
+- **Antigravity** 使用 `antigravity-light-qwen-cloud-v0.4.0-macOS-universal.zip`（原生 Rust MCP App 插件，v0.4.0 新增）。请参阅 [Antigravity 使用与安装指南](antigravity.md)。
+- **Windows x64** 与 **DeepSeek Harness** 的 v0.4.0 源码已同步，本机 macOS 发布不含对应预构建 ZIP；可从源码构建，或从 [v0.3.0 发布页](https://github.com/FelixJiashengFu/light-qwen-cloud/releases/tag/v0.3.0) 获取旧版预构建包。[安装侧栏插件](../harness/package/README.md)。
 
-Mac 可在下载目录执行 `shasum -a 256 Light-QwenCloud-v0.3.0-macOS-universal.dmg`，Windows 可在 PowerShell 执行 `Get-FileHash .\Light-QwenCloud-v0.3.0-Windows-x64.zip`。Mac 版只有本地 ad-hoc 签名，未经 Apple 公证。系统提示无法验证开发者时，请先检查下载来源与校验值，阅读 [Apple 关于未知开发者的说明](https://support.apple.com/zh-cn/guide/mac-help/mh40616/mac)。不确定来源时请勿运行。
+Mac 可在下载目录执行 `shasum -a 256 Light-QwenCloud-v0.4.0-macOS-universal.dmg antigravity-light-qwen-cloud-v0.4.0-macOS-universal.zip` 核对校验值，Windows 若自行构建可按 `Get-FileHash` 核对。Mac 版只有本地 ad-hoc 签名，未经 Apple 公证。系统提示无法验证开发者时，请先检查下载来源与校验值，阅读 [Apple 关于未知开发者的说明](https://support.apple.com/zh-cn/guide/mac-help/mh40616/mac)。不确定来源时请勿运行。
 
 **从旧版升级**　先保存未发送的草稿，等待正在执行的任务结束，再退出要替换的应用。桌面版替换应用，侧栏在原安装位置替换整个插件目录。两个入口各自保存设置和本地记录。旧记录默认携带全部历史，进入对话后可调整。退回旧版前请备份记录，旧版不会识别新的历史范围和分支标记。
 
@@ -66,8 +66,8 @@ v0.2.2 起，桌面和侧栏都支持纯密钥、引号包裹、Bearer、Authori
 
 1. **找回一段代码**　在桌面按 ⌘ F 或 Ctrl + F，输入关键词。结果按时间从近到远排列，Enter 定位最新匹配，也可点具体条目。桌面每次展示最多 48 条消息，搜索覆盖整段已打开的记录。用「回到最新」返回末尾。侧栏只搜索当前可见范围的问答，焦点在侧栏时加 Shift 可打开历史记录。
 2. **比较两种方案**　点一条旧问题的「编辑」，此前的问答复制到新分支，该问题放入草稿。点回复的「分支」会连同这条回复一起保留。在侧栏用消息旁的分支图标。原对话不变，分支单独计量，继承历史范围，不继承已批准的操作、YOLO 和共享权限。未发送的草稿仅保存在内存里。
-3. **限制下次携带的内容**　打开「上下文」选择全部、近 12 轮、近 4 轮或仅本条。桌面点「应用到本对话」，侧栏选择后即保存。一轮从一个用户问题开始。预览中的历史条数按问答消息计，正文大小还包括当前草稿。选择范围不会删除本地消息。旧的工具输出、系统通知和推理过程不会进入下一轮。
-4. **查看长代码**　常见语言的代码块会显示基础语法高亮。点击折行或横滚切换显示方式，复制仍使用原文。引用消息或文件只写入草稿，发送前请核对。
+3. **限制下次携带的内容**　打开「上下文」选择全部、近 12 轮、近 8 轮、近 4 轮或仅本条。预览中会显示条数、UTF-8 字节数与估算 tokens。桌面点「应用到本对话」，侧栏与 Antigravity 选择后即保存。一轮从一个用户问题开始。选择范围不会删除本地消息。旧的工具输出、系统通知和推理过程不会进入下一轮。
+4. **查看思考过程与长代码**　支持 `reasoning_content` 的模型会在助手回复上方提供可折叠的「思考过程」卡片，不混入正文。常见语言（含 Rust、TS/JS、Python、Diff、CSS、Zig、Typst、Dockerfile、Makefile、Nix、SQL、Lua、HTML/XML/SVG、Markdown、LaTeX）的代码块会显示基础语法高亮。点击折行或横滚切换显示方式，复制仍使用原文。引用消息或文件只写入草稿，发送前请核对。
 
 单条任务最多 64 KiB，所选历史问答与新问题正文合计最多 1,200,000 个 UTF-8 字节。此处统计不包含系统提示、工具参数和本轮新增工具结果。服务端的 token 限制另行计算。
 
@@ -80,9 +80,12 @@ v0.2.2 起，桌面和侧栏都支持纯密钥、引号包裹、Bearer、Authori
 | 权限 | 可用操作 |
 | --- | --- |
 | 仅对话 | 只发送问题和会话正文，没有项目工具 |
-| 只读分析 | 逐次确认目录列表、文本搜索、按行读取和提问 |
-| 逐项确认 | 另可确认新建文件、精确替换和执行命令 |
+| 只读分析 | 逐次确认目录列表、`find_files`、正则 `search_text`、按行读取、`git_inspect` 和提问 |
+| 读自动 · 写确认 | 自动执行只读工具（`list_directory`、`find_files`、`read_file`、`search_text`、`git_inspect`），写入、命令与 `ask_user` 仍需本人审批（v0.4.0 新增） |
+| 逐项确认 | 另可确认新建文件（支持多级目录创建）、精确替换、`multi_replace_text` 批量替换和执行命令 |
 | YOLO | 在当前对话自动读写文件、搜索和执行命令，模型提问仍需本人回答 |
+
+**项目规则与自定义指令**（v0.4.0）：开启后自动读取项目根目录中首个存在的规则文件（优先级：`AGENTS.md` > `GEMINI.md` > `CLAUDE.md` > `.qwen/rules.md`，限 16 KiB，拦截符号链接与密钥），并可附加自定义指令（最多 8 KiB）。可在桌面设置或 Antigravity 设置页配置，也可调整命令超时（30–600 秒，默认 120 秒）。
 
 ### 只引用文件中的几行
 
@@ -110,11 +113,11 @@ v0.2.2 起，桌面和侧栏都支持纯密钥、引号包裹、Bearer、Authori
 
 文件工具限定在所选项目内，过滤常见敏感路径，支持 1 MiB 以内的 UTF-8 文本。新建文件需要已有父目录，替换要求原文唯一匹配。若审批期间目标内容发生变化，客户端放弃替换。**命令使用本机用户权限**，可访问项目以外的文件、程序和网络，不受文件工具的路径限制。确认前请核对完整命令。
 
-### 撤销最近一次文本替换
+### 多步撤销文本替换
 
-在逐项确认或 YOLO 下，等待当前任务结束。桌面点右上角的撤销图标，侧栏点「撤销最近一次文本替换」，核对反向差异和路径，点「确认撤销」。恢复文件不会向模型发出请求。
+在逐项确认、`读自动 · 写确认` 或 YOLO 下，等待当前任务结束。桌面点右上角的撤销图标（显示可撤销步数），Antigravity 或侧栏点「撤销」，核对反向差异和路径后确认恢复。恢复文件不会向模型发出请求。
 
-只保留当前对话**最近一次内置文本替换**的前后内容，存放在进程内存中。再次替换会覆盖此记录，切换项目、切换对话、开分支或退出程序也会清空。若文件已被编辑、移动或设为只读，应用会停止恢复。此功能不处理新建文件、命令或其他程序的改动。复杂修改请先提交版本控制或另行备份。
+当前对话最多在进程内存中保留 **16 步**内置文本替换（`replace_text` / `multi_replace_text`），按 LIFO 后进先出顺序逐步撤销。切换项目、切换对话、开分支或退出程序时会清空。若文件已被外部编辑、移动或设为只读，应用会停止恢复。此功能不处理新建文件、命令或其他程序的改动。复杂修改请先提交版本控制或另行备份。
 
 ## 记录和导入
 
@@ -162,6 +165,7 @@ v0.2.2 起，桌面和侧栏都支持纯密钥、引号包裹、Bearer、Authori
 | ⌘ F | Ctrl + F | 搜索当前对话 |
 | ⌘ K | Ctrl + K | 搜索并切换模型 |
 | ⌘ L | Ctrl + L | 调整发送上下文 |
+| ⌘ P | Ctrl + P | 快速查找并引用项目文件 |
 | ⌘ Shift O | Ctrl + Shift + O | 引用项目中的文本文件 |
 | ⌘ , | Ctrl + , | 打开设置 |
 | Enter / Shift + Enter | Enter / Shift + Enter | 发送 / 换行 |

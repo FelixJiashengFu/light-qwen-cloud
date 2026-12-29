@@ -176,6 +176,7 @@ impl Store {
         let mut clean = c.clone();
         for m in &mut clean.messages {
             m.detail.clear();
+            m.reasoning.clear();
         }
         let data = serde_json::to_vec(&clean)?;
         ensure!(

@@ -2,7 +2,7 @@
 
 桌面应用和插件可独立发版。桌面包版本来自根项目的 Cargo 元数据，插件包版本来自 `harness/package/package.json`，须与打包器版本一致。v0.2.1 只更新了插件。v0.2.2 同步更新原生应用、助手与插件，确保两种套餐前缀使用相同的本地处理规则。
 
-v0.3.0 的桌面、Wasm 和助手使用同一版本号。打包时会使用临时目录和离线会话检查版本轮询、收藏、上下文、推理档位及 YOLO 权限重置。更完整的验证方法见[性能测试](../../docs/performance.md)。
+v0.4.0 的桌面、Antigravity MCP App、Wasm 和助手统一使用 `0.4.0`。打包 `--antigravity` 时会自动构建并签名 `light-qwen-mcp`（macOS 通用 `arm64` + `x86_64`），并在临时目录运行离线 JSON-RPC 烟雾测试（覆盖 `initialize`、`tools/list`、`resources/read`、`qwen_open`/`models`/`status`/`draft`/`read`、`AutoRead`、`Recent8`、收藏、YOLO 复位与过期窗口拒绝）。更完整的验证方法见[性能测试](../../docs/performance.md)与 [Antigravity 说明](../../docs/antigravity.md)。
 
 ## 单架构插件
 
@@ -19,6 +19,7 @@ cargo run --locked --manifest-path harness/pack/Cargo.toml -- --archive-only
 
 | 参数 | 产物 |
 | --- | --- |
+| `--antigravity` | 构建并打包 Antigravity 原生插件 + MCP App（`dist/light-qwen-cloud-antigravity/` 与 `dist/antigravity-light-qwen-cloud-v<版本>-<系统>-<架构>.zip`），不需要 Wasm 或 `wasm-bindgen`。macOS 上自动构建通用 `arm64` + `x86_64` 二进制并执行离线 MCP 协议检查。 |
 | `--desktop` | macOS 自动构建并打包通用 DMG。Windows x64 先在项目根运行 `cargo build --locked --release --bins`，再打包桌面 ZIP。 |
 | `--macos` | 仅在 macOS 使用，生成通用桌面 DMG 与通用插件 ZIP。不会替换已安装的插件目录。 |
 | 无参数 | 正式 ZIP 与 `dist/dsh-light-qwen-cloud` 可安装目录。替换文件前请关闭正在使用此目录的 Harness。 |
