@@ -286,6 +286,7 @@ async fn restored_history_and_reviewed_interleaved_calls() -> Result<()> {
         Usage {
             input: 38,
             output: 8,
+            cached: 0,
             requests: 2,
             unreported: 0
         }
@@ -301,7 +302,15 @@ async fn restored_history_and_reviewed_interleaved_calls() -> Result<()> {
             .count(),
         2
     );
-    assert!(!format!("{seen:?}").contains("PRIVATE_ROUND_REASONING"));
+    assert!(
+        seen.iter()
+            .any(|e| matches!(e, Event::Reasoning(s) if s == "PRIVATE_ROUND_REASONING"))
+    );
+    assert!(
+        !seen
+            .iter()
+            .any(|e| matches!(e, Event::Text(s) if s.contains("PRIVATE_ROUND_REASONING")))
+    );
     Ok(())
 }
 
@@ -472,7 +481,7 @@ async fn yolo_runs_tools_without_cards_but_asks_questions_and_keeps_guards() -> 
         assert_eq!(body["reasoning_effort"], "xhigh");
         assert_eq!(body["enable_thinking"], true);
         assert!(body.get("thinking_budget").is_none());
-        assert_eq!(body["tools"].as_array().unwrap().len(), 7);
+        assert_eq!(body["tools"].as_array().unwrap().len(), 10);
         let command = if cfg!(windows) {
             "Write-Output 'YOLO-CHECK'"
         } else {
@@ -633,5 +642,65 @@ async fn current_only_turn_excludes_old_dialogue_and_can_undo_a_yolo_edit() -> R
     }
     assert!(restored);
     assert_eq!(std::fs::read_to_string(&file)?, "private line\r\nold\r\n");
+    Ok(())
+}
+
+#[tokio::test]
+async fn auto_read_runs_read_tools_automatically_but_reviews_writes() -> Result<()> {
+    let (api, listener) = fixture().await?;
+    let tmp = tempfile::tempdir()?;
+    let root = dunce::canonicalize(tmp.path())?;
+    std::fs::write(root.join("hello.txt"), "AUTO_READ_OK\n")?;
+    let mut chat = Conversation::new(Some(root.clone()), "auto");
+    chat.messages
+        .push(Message::new(Role::User, "读取并创建文件"));
+    let prefs = Preferences {
+        mode: Mode::AutoRead,
+        ..Default::default()
+    };
+    let (tx, events) = mpsc::channel();
+    let (decide, replies) = unbounded_channel();
+    let mut seen = Vec::new();
+    let server = async {
+        let (stream, _) = request(&listener).await?;
+        let calls = vec![
+            json!({"index":0,"id":"r1","type":"function","function":{"name":"read_file","arguments":json!({"path":"hello.txt"}).to_string()}}),
+            json!({"index":1,"id":"w1","type":"function","function":{"name":"create_file","arguments":json!({"path":"out.txt","content":"blocked"}).to_string()}}),
+        ];
+        sse(
+            stream,
+            vec![json!({"tool_calls":calls})],
+            "tool_calls",
+            true,
+            true,
+        )
+        .await?;
+        let card = next_card(&events, &mut seen).await?;
+        assert_eq!(card.tool, "create_file");
+        assert!(
+            seen.iter()
+                .any(|e| matches!(e, Event::Tool { label, detail } if label.starts_with("自动读取 ·") && detail.contains("AUTO_READ_OK")))
+        );
+        assert!(!root.join("out.txt").exists());
+        decide.send(Decision {
+            id: card.id,
+            allow: false,
+            answer: String::new(),
+        })?;
+        let (stream, _) = request(&listener).await?;
+        sse(
+            stream,
+            vec![json!({"content":"已跳过写入"})],
+            "stop",
+            true,
+            true,
+        )
+        .await
+    };
+    timeout(DEADLINE, async {
+        tokio::try_join!(turn(&api, &prefs, &chat, &tx, replies), server)
+    })
+    .await??;
+    assert!(!root.join("out.txt").exists());
     Ok(())
 }

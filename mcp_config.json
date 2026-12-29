@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "qwen": {
+      "command": "/bin/sh",
+      "args": [
+        "${PLUGIN_ROOT}/antigravity/launch.sh",
+        "--data-dir=${PLUGIN_DATA}"
+      ]
+    }
+  }
+}

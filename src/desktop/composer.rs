@@ -303,6 +303,7 @@ impl Desktop {
         let mode_g = match mode {
             Mode::Chat => Glyph::Chat,
             Mode::Read => Glyph::Eye,
+            Mode::AutoRead => Glyph::Search,
             Mode::Review => Glyph::Shield,
             Mode::Yolo => Glyph::Terminal,
         };
@@ -328,7 +329,16 @@ impl Desktop {
             self.open(Overlay::Models);
         }
         l += width + 5.;
-        let config = rect(l, y - 16., if mode == Mode::Chat { 96. } else { 109. }, 32.);
+        let config = rect(
+            l,
+            y - 16.,
+            match mode {
+                Mode::Chat => 96.,
+                Mode::AutoRead => 138.,
+                _ => 109.,
+            },
+            32.,
+        );
         if choice(ui, c, config, mode_g, mode_name, false) {
             self.open(Overlay::Mode);
         }

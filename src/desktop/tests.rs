@@ -422,3 +422,32 @@ fn file_drop_requires_preview_then_only_appends_visible_lines() {
     drop_file(&mut screen);
     assert!(screen.app.selection.is_none() && screen.app.overlay.is_none());
 }
+
+#[test]
+fn v04_desktop_autoread_recent8_quickfile_and_reasoning() {
+    use light_qwen_cloud::model::Role;
+    let mut screen = Screen::new(1160., 788.);
+    let project = dunce::canonicalize(screen.temp.path()).unwrap();
+    std::fs::write(project.join("alpha.rs"), "fn main() {}\n").unwrap();
+    screen.app.app.key("sk-sp-loopback-only", false).unwrap();
+    screen.app.select_project(&project);
+    screen.frames();
+    screen.click("逐项确认");
+    screen.click("读自动 · 写确认");
+    assert_eq!(screen.app.app.prefs.mode, Mode::AutoRead);
+    screen.shortcut(Key::L);
+    screen.click("近 8 轮");
+    screen.click("应用到本对话");
+    assert_eq!(screen.app.app.chat.scope, HistoryScope::Recent8);
+    screen.shortcut(Key::P);
+    assert!(screen.shown("alpha.rs"));
+    screen.click("alpha.rs");
+    assert!(screen.shown("加入草稿"));
+    screen.click("取消");
+    let mut msg = Message::new(Role::Assistant, "最终结论");
+    msg.reasoning = "内部思考步骤".into();
+    screen.app.app.chat.messages.push(msg);
+    screen.frames();
+    assert!(screen.labels.iter().any(|(s, _)| s.contains("思考过程")));
+    assert!(!screen.shown("内部思考步骤"));
+}

@@ -69,6 +69,8 @@ pub enum Mode {
     Chat,
     /// Reading and searching still require a user decision.
     Read,
+    /// Read-only inspection tools run automatically; writes and commands require review.
+    AutoRead,
     #[default]
     Review,
     /// Explicit, temporary grant for one interactive conversation.
@@ -76,7 +78,10 @@ pub enum Mode {
 }
 impl Mode {
     pub fn can_write(self) -> bool {
-        matches!(self, Self::Review | Self::Yolo)
+        matches!(self, Self::Review | Self::AutoRead | Self::Yolo)
+    }
+    pub fn auto_read(self) -> bool {
+        matches!(self, Self::AutoRead | Self::Yolo)
     }
     pub fn reset_yolo(&mut self) {
         if *self == Self::Yolo {
@@ -87,6 +92,7 @@ impl Mode {
         match self {
             Self::Chat => "仅对话",
             Self::Read => "只读分析",
+            Self::AutoRead => "读自动 · 写确认",
             Self::Review => "逐项确认",
             Self::Yolo => "YOLO",
         }
@@ -95,6 +101,7 @@ impl Mode {
         match self {
             Self::Chat => "只发送对话，不开放项目工具。",
             Self::Read => "仅提供目录、读文件与搜索工具，每次读取前确认。",
+            Self::AutoRead => "自动读取、搜索与查看 Git 状态，修改文件与运行命令前仍需逐项确认。",
             Self::Review => "每次读写文件或运行命令前，由你确认。",
             Self::Yolo => "本次对话自动读写文件和执行命令，风险较高。",
         }
@@ -102,6 +109,14 @@ impl Mode {
 }
 
 pub use crate::thinking::Thinking;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct PromptTemplate {
+    pub id: String,
+    pub name: String,
+    pub text: String,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -115,6 +130,10 @@ pub struct Preferences {
     pub max_rounds: u32,
     pub max_output: u32,
     pub token_stop: u64,
+    pub command_timeout_secs: u32,
+    pub load_project_instructions: bool,
+    pub custom_instructions: String,
+    pub templates: Vec<PromptTemplate>,
     pub dark: bool,
     pub projects: Vec<PathBuf>,
     pub without_project: bool,
@@ -133,6 +152,10 @@ impl Default for Preferences {
             max_rounds: 12,
             max_output: 8192,
             token_stop: 0,
+            command_timeout_secs: 120,
+            load_project_instructions: true,
+            custom_instructions: String::new(),
+            templates: Vec::new(),
             dark: false,
             projects: Vec::new(),
             without_project: false,
@@ -180,6 +203,11 @@ impl Preferences {
                 && MODELS.contains(&model.as_str())
                 && Thinking::options(model).contains(choice)
         });
+        if self.command_timeout_secs == 0 {
+            self.command_timeout_secs = 120;
+        }
+        self.command_timeout_secs = self.command_timeout_secs.clamp(30, 600);
+        self.templates.truncate(24);
     }
     pub fn validate(&self) -> Result<()> {
         ensure!(
@@ -200,6 +228,32 @@ impl Preferences {
         );
         ensure!(self.token_stop <= 100_000_000, "会话阈值过大。");
         ensure!(
+            (30..=600).contains(&self.command_timeout_secs),
+            "命令超时时间应在 30 到 600 秒之间。"
+        );
+        ensure!(
+            self.custom_instructions.len() <= 8192,
+            "自定义指令不能超过 8 KiB。"
+        );
+        ensure!(
+            !crate::access::has_plan_key(&self.custom_instructions),
+            "自定义指令中不能包含密钥。"
+        );
+        ensure!(self.templates.len() <= 24, "快捷模板最多保存 24 条。");
+        for t in &self.templates {
+            ensure!(
+                !t.id.is_empty()
+                    && t.id.len() <= 64
+                    && !t.name.trim().is_empty()
+                    && t.name.chars().count() <= 40
+                    && !t.text.trim().is_empty()
+                    && t.text.len() <= 8192
+                    && !crate::access::has_plan_key(&t.text)
+                    && !crate::access::has_plan_key(&t.name),
+                "快捷模板内容无效或含有密钥。"
+            );
+        }
+        ensure!(
             (1..=100_000_000).contains(&self.credit_limit)
                 && self.credit_used.unwrap_or(0) <= self.credit_limit,
             "已用 Credits 应在 0 和总额度之间。"
@@ -213,6 +267,7 @@ impl Preferences {
 pub struct Usage {
     pub input: u64,
     pub output: u64,
+    pub cached: u64,
     pub requests: u64,
     pub unreported: u64,
 }
@@ -223,6 +278,7 @@ impl Usage {
     pub fn add(&mut self, u: Self) {
         self.input = self.input.saturating_add(u.input);
         self.output = self.output.saturating_add(u.output);
+        self.cached = self.cached.saturating_add(u.cached);
         self.requests = self.requests.saturating_add(u.requests);
         self.unreported = self.unreported.saturating_add(u.unreported);
     }
@@ -254,9 +310,14 @@ impl TurnReport {
         } else {
             ""
         };
+        let cached_note = if self.usage.cached > 0 {
+            format!("（含缓存 {}）", count(self.usage.cached))
+        } else {
+            String::new()
+        };
         format!(
             "上轮{status}  ·  {}  ·  {:.1} 秒（含等待）
-输入 {}  ·  输出 {} tokens{warning}
+输入 {}{cached_note}  ·  输出 {} tokens{warning}
 {} 次请求  ·  {} 条工具记录",
             self.thinking.label(),
             self.elapsed_ms as f64 / 1000.,
@@ -282,6 +343,8 @@ pub struct Message {
     pub text: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub detail: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reasoning: String,
     pub at: i64,
 }
 impl Message {
@@ -290,6 +353,7 @@ impl Message {
             role,
             text: text.into(),
             detail: String::new(),
+            reasoning: String::new(),
             at: now(),
         }
     }
@@ -419,6 +483,7 @@ pub struct Decision {
 #[derive(Debug)]
 pub enum Event {
     Status(String),
+    Reasoning(String),
     Text(String),
     EndText,
     Usage(Usage),

@@ -49,12 +49,38 @@ pub fn spans<'a>(lang: &str, s: &'a str) -> Vec<(Ink, &'a str)> {
     if s.len() > 96 * 1024 || lang.len() > 40 {
         return plain();
     }
-    let (hash, slash) = match lang.to_ascii_lowercase().as_str() {
+    let lowered = lang.to_ascii_lowercase();
+    if matches!(lowered.as_str(), "diff" | "patch") {
+        let mut out = Vec::new();
+        for chunk in s.split_inclusive('\n') {
+            let ink = if chunk.starts_with("+++")
+                || chunk.starts_with("---")
+                || chunk.starts_with("@@")
+            {
+                Ink::Word
+            } else if chunk.starts_with('+') {
+                Ink::Literal
+            } else if chunk.starts_with('-') {
+                Ink::Number
+            } else {
+                Ink::Plain
+            };
+            out.push((ink, chunk));
+            if out.len() > 4096 {
+                return plain();
+            }
+        }
+        return if out.is_empty() { plain() } else { out };
+    }
+    let (hash, slash, dash) = match lowered.as_str() {
         "rs" | "rust" | "js" | "jsx" | "javascript" | "ts" | "tsx" | "typescript" | "java"
-        | "c" | "cpp" | "c++" | "cs" | "c#" | "go" | "swift" | "kotlin" | "jsonc" => (false, true),
+        | "c" | "cpp" | "c++" | "cs" | "c#" | "go" | "swift" | "kotlin" | "jsonc" | "css"
+        | "scss" | "zig" | "typst" => (false, true, false),
         "py" | "python" | "sh" | "zsh" | "bash" | "shell" | "ps1" | "powershell" | "ruby" | "r"
-        | "toml" | "yaml" | "yml" => (true, false),
-        "json" => (false, false),
+        | "toml" | "yaml" | "yml" | "dockerfile" | "makefile" | "make" | "nix" | "md"
+        | "markdown" => (true, false, false),
+        "sql" | "lua" => (false, false, true),
+        "html" | "xml" | "svg" | "tex" | "latex" | "json" => (false, false, false),
         _ => return plain(),
     };
     let b = s.as_bytes();
@@ -62,7 +88,11 @@ pub fn spans<'a>(lang: &str, s: &'a str) -> Vec<(Ink, &'a str)> {
     let (mut i, mut start) = (0, 0);
     while i < b.len() {
         let ch = b[i];
-        let (ink, end) = if (hash && ch == b'#') || (slash && b[i..].starts_with(b"//")) {
+        let (ink, end) = if (hash && ch == b'#')
+            || (slash && b[i..].starts_with(b"//"))
+            || (dash && b[i..].starts_with(b"--"))
+            || (matches!(lowered.as_str(), "tex" | "latex") && ch == b'%')
+        {
             (
                 Ink::Comment,
                 s[i..].find('\n').map_or(b.len(), |offset| i + offset),
@@ -73,6 +103,14 @@ pub fn spans<'a>(lang: &str, s: &'a str) -> Vec<(Ink, &'a str)> {
                 s[i + 2..]
                     .find("*/")
                     .map_or(b.len(), |offset| i + 4 + offset),
+            )
+        } else if matches!(lowered.as_str(), "html" | "xml" | "svg") && b[i..].starts_with(b"<!--")
+        {
+            (
+                Ink::Comment,
+                s[i + 4..]
+                    .find("-->")
+                    .map_or(b.len(), |offset| i + 7 + offset),
             )
         } else if matches!(ch, b'"' | b'\'' | b'`') {
             (Ink::Literal, i + quoted(&b[i..]))
@@ -125,12 +163,20 @@ mod tests {
             ("js", "const t = `<i>汉字</i>`; /* blocks */"),
             ("json", "{\"水\": \"incomplete\\"),
             ("sh", "echo \"hello\""),
+            ("sql", "SELECT * FROM users -- 备注\nWHERE id = 1;"),
+            ("html", "<!-- comment --><div>hi</div>"),
+            ("diff", "--- a\n+++ b\n@@ -1 +1 @@\n-old\n+new\n"),
+            ("css", "body { color: #333; /* style */ }"),
+            ("lua", "local x = 1 -- lua"),
+            ("typst", "let f(x) = x + 1 // typst"),
             ("text", "plain `{}`"),
         ] {
             let result = spans(language, s);
             assert_eq!(result.iter().map(|(_, t)| *t).collect::<String>(), s);
         }
         assert!(spans("py", "x='foo#bar' # yes").contains(&(Ink::Comment, "# yes")));
+        assert!(spans("sql", "SELECT 1 -- hi").contains(&(Ink::Comment, "-- hi")));
+        assert!(spans("diff", "-old\n+new\n").contains(&(Ink::Literal, "+new\n")));
         assert_eq!(spans("rs", &"fn test ".repeat(8000)).len(), 1);
     }
 }

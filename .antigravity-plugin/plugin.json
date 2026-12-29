@@ -1,0 +1,18 @@
+{
+  "name": "light-qwen-cloud",
+  "displayName": "Light QwenCloud",
+  "version": "0.4.0",
+  "description": "QwenCloud Individual Token Plan 原生 Rust 编程工作台，支持 Antigravity 侧栏与全屏 MCP App、自动只读/逐项确认/YOLO 权限、多步撤销、Git 差异与文件引用。",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "Jiasheng Fu",
+    "url": "https://github.com/FelixJiashengFu"
+  },
+  "homepage": "https://github.com/FelixJiashengFu/light-qwen-cloud",
+  "repository": "https://github.com/FelixJiashengFu/light-qwen-cloud",
+  "suggestedPrompts": [
+    "打开 Light QwenCloud 面板，先绑定当前项目（不自动发请求）",
+    "查看 Light QwenCloud 当前模型、权限模式、Git 分支和可用型号",
+    "帮我把这段代码审查任务放到 Light QwenCloud 草稿里，等我确认发送"
+  ]
+}

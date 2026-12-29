@@ -6,13 +6,13 @@
 
 <p align="center">
   用 QwenCloud 个人 Token Plan 阅读、修改和测试本地项目。<br>
-  Rust 原生桌面应用与 DeepSeek Harness 侧栏，支持 macOS 和 Windows。
+  Rust 原生桌面应用、Antigravity 原生 MCP App 与 DeepSeek Harness 侧栏，支持 macOS 和 Windows。
 </p>
 
 <p align="center">
-  <a href="https://github.com/FelixJiashengFu/light-qwen-cloud/releases/download/v0.3.0/Light-QwenCloud-v0.3.0-macOS-universal.dmg"><strong>下载 Mac 通用版</strong></a> ·
-  <a href="https://github.com/FelixJiashengFu/light-qwen-cloud/releases/download/v0.3.0/Light-QwenCloud-v0.3.0-Windows-x64.zip"><strong>下载 Windows 版</strong></a> ·
-  <a href="#downloads">Harness 插件</a> ·
+  <a href="https://github.com/FelixJiashengFu/light-qwen-cloud/releases/download/v0.4.0/Light-QwenCloud-v0.4.0-macOS-universal.dmg"><strong>下载 Mac 通用版</strong></a> ·
+  <a href="https://github.com/FelixJiashengFu/light-qwen-cloud/releases/download/v0.4.0/antigravity-light-qwen-cloud-v0.4.0-macOS-universal.zip"><strong>下载 Antigravity 插件</strong></a> ·
+  <a href="docs/antigravity.md">Antigravity 指南</a> ·
   <a href="docs/user-guide.md">使用指南</a> ·
   <a href="docs/protocol.md">开发与验证</a>
 </p>
@@ -25,34 +25,37 @@
 </p>
 
 <a id="downloads"></a>
-## 下载
+## 下载与产物
 
-**v0.3.0** 可从旧消息分支、按轮数控制上下文、收藏模型，并撤销最近一次文本替换。桌面版还能拖入文件选行引用。旧包仍在[历史版本](https://github.com/FelixJiashengFu/light-qwen-cloud/releases)。
+**v0.4.0** 新增原生 **Antigravity 插件 + 离线 MCP App**（侧栏 `aux_pane` 与全屏 `global`），并全面增强核心引擎与桌面端：新增 **`读自动 · 写确认`（AutoRead）** 模式、`find_files` / `git_inspect` / `multi_replace_text` 工具、正则与上下文 `search_text`、自动加载项目规则文件（`AGENTS.md` / `GEMINI.md` / `CLAUDE.md` / `.qwen/rules.md`）、可折叠 `思考过程`、多步 LIFO 撤销栈（最多 16 步）、`近 8 轮` 上下文、桌面 **⌘ P 快速找文件**、缓存命中 tokens 统计、失败重试、命令超时可配（30–600s）及大输出头尾保留。
 
-| 系统 | 独立桌面版 v0.3.0 | DeepSeek Harness 0.4.x 侧栏 v0.3.0 |
-| --- | --- | --- |
-| **macOS 13+** · Apple Silicon 和 Intel | [通用 DMG](https://github.com/FelixJiashengFu/light-qwen-cloud/releases/download/v0.3.0/Light-QwenCloud-v0.3.0-macOS-universal.dmg) | [通用 ZIP](https://github.com/FelixJiashengFu/light-qwen-cloud/releases/download/v0.3.0/dsh-light-qwen-cloud-v0.3.0-macOS-universal.zip) |
-| **Windows x64** | [桌面 ZIP](https://github.com/FelixJiashengFu/light-qwen-cloud/releases/download/v0.3.0/Light-QwenCloud-v0.3.0-Windows-x64.zip) | [插件 ZIP](https://github.com/FelixJiashengFu/light-qwen-cloud/releases/download/v0.3.0/dsh-light-qwen-cloud-v0.3.0-Windows-x64.zip) |
+请核对[v0.4.0 发布页](https://github.com/FelixJiashengFu/light-qwen-cloud/releases/tag/v0.4.0)与 [SHA256SUMS.txt](https://github.com/FelixJiashengFu/light-qwen-cloud/releases/download/v0.4.0/SHA256SUMS.txt)。
 
-**Mac** 打开 DMG，将 `Light QwenCloud.app` 拖入「应用程序」。**Windows** 完整解压，双击 `Light QwenCloud.exe`。两种桌面版都无需安装 Qwen Code、Node.js、Electron、Rust 或 Harness。
+| 入口 | v0.4.0 下载 / 状态 |
+| --- | --- |
+| **独立桌面版（macOS 13+ · Apple Silicon & Intel）** | [Light-QwenCloud-v0.4.0-macOS-universal.dmg](https://github.com/FelixJiashengFu/light-qwen-cloud/releases/download/v0.4.0/Light-QwenCloud-v0.4.0-macOS-universal.dmg) |
+| **Antigravity 插件 + MCP App（macOS 通用）** | [antigravity-light-qwen-cloud-v0.4.0-macOS-universal.zip](https://github.com/FelixJiashengFu/light-qwen-cloud/releases/download/v0.4.0/antigravity-light-qwen-cloud-v0.4.0-macOS-universal.zip) |
+| **Windows x64 / DeepSeek Harness 0.4.x 预构建包** | 本次 macOS 发布环境未预构建（无 `mingw` / `wasm-bindgen-cli 0.2.130`）；v0.4.0 源码已合并并通过单测与 `wasm32` Clippy，可从源码构建。历史预构建包保留在 [v0.3.0 Releases](https://github.com/FelixJiashengFu/light-qwen-cloud/releases/tag/v0.3.0)。 |
 
-请核对[发布页](https://github.com/FelixJiashengFu/light-qwen-cloud/releases/tag/v0.3.0)中的 [SHA-256](https://github.com/FelixJiashengFu/light-qwen-cloud/releases/download/v0.3.0/SHA256SUMS.txt)。Mac 程序和助手使用 ad-hoc 签名，未经 Apple 公证。Windows 文件没有发布者签名。遇到安全提示时，请先核对来源和校验值，参阅 [Apple 说明](https://support.apple.com/zh-cn/guide/mac-help/mh40616/mac)。
+**Mac** 打开 DMG，将 `Light QwenCloud.app` 拖入「应用程序」。**Antigravity 插件** 解压后按 [Antigravity 安装指南](docs/antigravity.md) 校验并安装到 `~/.gemini/config/plugins/light-qwen-cloud`。桌面版与 Antigravity 原生插件均无需安装 Qwen Code、Node.js、Electron 或 Harness。
 
-升级时先保留草稿，退出要替换的程序。桌面版替换应用，Harness 在原位置替换整个插件目录。原有设置和会话继续保留。
+Mac 程序、助手和 MCP 服务使用 ad-hoc 签名，未经 Apple 公证。Windows 文件没有发布者签名。遇到安全提示时，请先核对来源和校验值，参阅 [Apple 说明](https://support.apple.com/zh-cn/guide/mac-help/mh40616/mac)。
+
+升级时先保留草稿，退出要替换的程序。桌面版替换应用，插件在原位置替换整个目录。原有设置和会话继续保留。
 
 ## 用一段代码比较两种方案
 
 | 1 · 引用几行文件 | 2 · 控制带入的历史 |
 | --- | --- |
 | <img src="docs/images/file.png" alt="拖入文件并选择起止行，在输入框中继续编辑" width="490"> | <img src="docs/images/context.png" alt="近四轮的问答和正文大小预览" width="490"> |
-| 在桌面版拖入项目内文本，选好起止行，点「加入草稿」。发送前仍可编辑。 | 点「上下文」，选全部、近 12 轮、近 4 轮或仅本条。按对话保存，不删除旧消息。 |
+| 在桌面版拖入项目内文本或按 ⌘ P 快速查找，选好起止行加入草稿。发送前仍可编辑。 | 点「上下文」，选全部、近 12 轮、近 8 轮、近 4 轮或仅本条，并显示估算 token。按对话保存，不删除旧消息。 |
 | **3 · 找回原问题** | **4 · 从这里开分支** |
 | <img src="docs/images/find.png" alt="在长会话中定位关键词" width="490"> | <img src="docs/images/branch.png" alt="选择旧问题后确认分支起点" width="490"> |
 | 按 ⌘ F 或 Ctrl + F 搜索消息和代码，点击结果跳转。代码块支持语法高亮、折行和复制。 | 点旧问题的「编辑」再改写，或从任意回复继续。原对话保留，新分支单独计量，清空 YOLO 和共享权限。 |
 
-**撤销最近一次替换**　内置文本替换完成后，从桌面顶部或侧栏查看反向差异，核对后恢复。只保留当前对话最近一次替换，文件变化时停止。切换对话或退出后清空。新建文件和命令产生的改动不在此范围。
+**多步撤销文本替换**　内置单次或批量文本替换（`replace_text` / `multi_replace_text`）完成后，从桌面顶部、Antigravity 或侧栏查看反向差异，核对后按 LIFO 顺序逐步恢复（最多保留 16 步）。文件变化时停止，切换对话或退出后清空。新建文件和命令产生的改动不在此范围。
 
-**长对话与性能**　桌面按页绘制长记录，跨页搜索仍覆盖完整对话。侧栏空闲时只交换状态回执，历史切换复用未更改的会话摘要。[本机对照测试与复现步骤](docs/performance.md)
+**长对话与性能**　桌面按页绘制长记录，跨页搜索仍覆盖完整对话。侧栏和 MCP App 空闲时只交换状态回执，历史切换复用未更改的会话摘要。[本机对照测试与复现步骤](docs/performance.md)
 
 ## 第一次使用
 
@@ -94,6 +97,10 @@
 - **会话**　按项目搜索、置顶、改名、接续、引用、复制代码或导出 Markdown。桌面版支持预览并导入 Qwen Code 本机记录，仅保留所选分支的可见问答。原始日志保持不变。
 - **用量**　分别显示本次会话总量和上轮的模型、推理档位、耗时、请求数、工具记录及输入输出 tokens。可设置请求次数、输出长度和会话暂停阈值。实际 Credits 以[个人套餐用量页](https://home.qwencloud.com/analytics/token-plan/individual?region=ap-southeast-1)为准。
 - **隐私**　默认仅本次运行使用密钥。桌面版可选 macOS 系统钥匙串或 Windows 当前用户 DPAPI。会话正文和操作摘要以明文保存在本机。导出前请检查私密内容。
+
+## 在 Antigravity 中使用
+
+v0.4.0 提供原生 Rust **Antigravity 插件 + MCP App**，包含 `light-qwen-mcp` 通用二进制与离线内嵌单文件界面（无外部网络脚本、无浏览器持久存储）。支持在 Antigravity 侧栏（`aux_pane`，隐藏底部悬浮输入框）和全屏页（`global`）中管理对话、文件预览/引用、Git 差异、历史会话、用量与高级设置，并通过 6 个受控工具（`qwen_open`、`qwen_draft`、`qwen_status`、`qwen_models`、`qwen_read`、`qwen_interrupt`）与宿主协作。[查看安装与安全说明](docs/antigravity.md)
 
 ## 在 DeepSeek Harness 中使用
 

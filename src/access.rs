@@ -73,17 +73,54 @@ impl Access {
     }
     pub fn load(dir: &Path) -> Result<Self> {
         let mut access = Self::empty(dir);
-        if let Some(value) = access.saved()? {
-            access.secret = Some(checked(std::str::from_utf8(&value)?)?);
-            access.source = SAVED;
+        access.populate()?;
+        Ok(access)
+    }
+    /// Load credentials using an isolated persistence slot (e.g. a dedicated
+    /// macOS Keychain account or plugin-local DPAPI file) without touching the
+    /// desktop app's credential store.
+    pub fn load_with_store(dir: &Path, keychain_account: Option<&str>) -> Result<Self> {
+        let mut access = Self {
+            secret: None,
+            source: "未设置",
+            #[cfg(not(target_os = "macos"))]
+            file: dir.join("plan.dpapi"),
+            #[cfg(target_os = "macos")]
+            account: keychain_account.map(str::to_owned),
+        };
+        #[cfg(not(target_os = "macos"))]
+        let _ = keychain_account;
+        #[cfg(target_os = "macos")]
+        let _ = dir;
+        access.populate()?;
+        Ok(access)
+    }
+    pub fn can_persist(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.account.is_some()
+        }
+        #[cfg(windows)]
+        {
+            true
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            false
+        }
+    }
+    fn populate(&mut self) -> Result<()> {
+        if let Some(value) = self.saved()? {
+            self.secret = Some(checked(std::str::from_utf8(&value)?)?);
+            self.source = SAVED;
         } else if let Ok(value) = std::env::var(TOKEN_ENV) {
             let value = Zeroizing::new(value);
             if !value.is_empty() {
-                access.secret = Some(checked(&value)?);
-                access.source = "环境变量";
+                self.secret = Some(checked(&value)?);
+                self.source = "环境变量";
             }
         }
-        Ok(access)
+        Ok(())
     }
     pub fn configured(&self) -> bool {
         self.secret.is_some()

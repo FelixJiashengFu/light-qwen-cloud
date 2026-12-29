@@ -14,17 +14,25 @@ pub enum HistoryScope {
     #[default]
     All,
     Recent12,
+    Recent8,
     Recent4,
     Current,
 }
 
 impl HistoryScope {
-    pub const CHOICES: [Self; 4] = [Self::All, Self::Recent12, Self::Recent4, Self::Current];
+    pub const CHOICES: [Self; 5] = [
+        Self::All,
+        Self::Recent12,
+        Self::Recent8,
+        Self::Recent4,
+        Self::Current,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::All => "全部",
             Self::Recent12 => "近 12 轮",
+            Self::Recent8 => "近 8 轮",
             Self::Recent4 => "近 4 轮",
             Self::Current => "仅本条",
         }
@@ -37,6 +45,7 @@ impl HistoryScope {
             Self::All => return 0,
             Self::Current => return history.len(),
             Self::Recent12 => 12,
+            Self::Recent8 => 8,
             Self::Recent4 => 4,
         };
         history
@@ -56,6 +65,8 @@ pub struct ContextInfo {
     pub included: usize,
     pub available: usize,
     pub bytes: usize,
+    #[serde(default)]
+    pub est_tokens: usize,
 }
 
 impl ContextInfo {
@@ -90,6 +101,7 @@ impl Conversation {
                 }
             }
         }
+        info.est_tokens = info.bytes / 3;
         info
     }
 
@@ -115,6 +127,7 @@ impl Conversation {
                 at: m.at,
                 text: redact(&m.text),
                 detail: String::new(),
+                reasoning: String::new(),
             });
         }
         let draft = if include {
@@ -152,6 +165,7 @@ mod tests {
         for (scope, begin, count) in [
             (HistoryScope::All, 0, 32),
             (HistoryScope::Recent12, 16, 24),
+            (HistoryScope::Recent8, 32, 16),
             (HistoryScope::Recent4, 48, 8),
             (HistoryScope::Current, 64, 0),
         ] {
@@ -160,6 +174,7 @@ mod tests {
                 (info.start, info.included, info.available),
                 (begin, count, 32)
             );
+            assert_eq!(info.est_tokens, info.bytes / 3);
             assert_eq!(
                 info.bytes,
                 c.messages[begin..]

@@ -8,6 +8,8 @@ mod command;
 pub mod context;
 pub mod controller;
 pub mod import;
+pub mod instructions;
+pub mod mcp;
 pub mod model;
 pub mod panel;
 mod plan_key;

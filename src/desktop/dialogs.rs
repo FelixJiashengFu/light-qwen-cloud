@@ -85,6 +85,7 @@ impl Desktop {
             Overlay::Context => ("发送上下文", 558.),
             Overlay::Find => ("搜索当前对话", 554.),
             Overlay::File => ("引用项目文件", 592.),
+            Overlay::QuickFile => ("快速打开并引用文件", 540.),
             Overlay::Branch(_, _) => ("从这里开分支", 470.),
             Overlay::Settings => ("设置", 505.),
             Overlay::Usage => ("套餐与本机用量", 510.),
@@ -154,6 +155,7 @@ impl Desktop {
                             Overlay::Context => self.context_dialog(ui, c),
                             Overlay::Find => self.find_dialog(ui, c),
                             Overlay::File => self.file_dialog(ui, c),
+                            Overlay::QuickFile => self.quick_file_dialog(ui, c),
                             Overlay::Branch(id, index) => self.branch_dialog(ui, c, id, index),
                             Overlay::Usage => self.usage_dialog(ui, c),
                             Overlay::Mode => self.permissions(ui, c),
@@ -302,6 +304,53 @@ impl Desktop {
             self.open(Overlay::Guide);
         }
         thin(ui, c);
+        title(ui, c, "项目规则与命令超时");
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("命令超时").color(c.hint).size(13.5));
+            let mut timeout = self.app.prefs.command_timeout_secs;
+            if ui
+                .add(DragValue::new(&mut timeout).range(30..=600).suffix(" 秒"))
+                .changed()
+            {
+                let mut p = self.app.prefs.clone();
+                p.command_timeout_secs = timeout;
+                let _ = self.app.settings(p);
+            }
+            let mut load_inst = self.app.prefs.load_project_instructions;
+            if ui.checkbox(&mut load_inst, "自动加载项目规则").changed() {
+                let mut p = self.app.prefs.clone();
+                p.load_project_instructions = load_inst;
+                let _ = self.app.settings(p);
+            }
+        });
+        if let Some(inst) = self.app.project_instructions() {
+            info(
+                ui,
+                c,
+                format!("已检测到 {}（{} 字节）", inst.source, inst.bytes),
+            );
+        }
+        info(ui, c, "自定义指令（随每轮系统提示附带，最多 8 KiB）");
+        ui.add(
+            TextEdit::multiline(&mut self.prefs.custom_instructions)
+                .desired_rows(3)
+                .desired_width(f32::INFINITY)
+                .frame(field(c))
+                .hint_text("例如：优先使用简洁中文回复，改动后说明验证命令。"),
+        );
+        if btn(
+            ui,
+            c,
+            "保存高级设置",
+            Some(Glyph::Check),
+            Kind::Primary,
+            146.,
+        ) {
+            let mut p = self.app.prefs.clone();
+            p.custom_instructions = self.prefs.custom_instructions.clone();
+            self.settings(ui.ctx(), p);
+        }
+        thin(ui, c);
         let dir = self.app.store.root.clone();
         if btn(
             ui,
@@ -353,9 +402,9 @@ impl Desktop {
             (
                 "快捷键",
                 if cfg!(target_os = "macos") {
-                    "⌘ N  新对话      ⌘ O  选择项目      ⌘ B  侧栏\n⌘ F  对话搜索      ⌘ K  模型      ⌘ L  上下文\n⌘ Shift O  引用文件      ⌘ ,  设置\nShift + Enter  换行      Esc  关闭弹窗"
+                    "⌘ N  新对话      ⌘ O  选择项目      ⌘ B  侧栏\n⌘ F  对话搜索      ⌘ K  模型      ⌘ L  上下文\n⌘ P  快速引用文件      ⌘ Shift O  选文件      ⌘ ,  设置\nShift + Enter  换行      Esc  关闭弹窗"
                 } else {
-                    "Ctrl + N  新对话      Ctrl + O  选择项目      Ctrl + B  侧栏\nCtrl + F  对话搜索      Ctrl + K  模型      Ctrl + L  上下文\nCtrl + Shift + O  引用文件      Ctrl + ,  设置\nShift + Enter  换行      Esc  关闭弹窗"
+                    "Ctrl + N  新对话      Ctrl + O  选择项目      Ctrl + B  侧栏\nCtrl + F  对话搜索      Ctrl + K  模型      Ctrl + L  上下文\nCtrl + P  快速引用文件      Ctrl + Shift + O  选文件      Ctrl + ,  设置\nShift + Enter  换行      Esc  关闭弹窗"
                 },
             ),
         ] {
@@ -382,6 +431,7 @@ impl Desktop {
         for (mode, g) in [
             (Mode::Chat, Glyph::Chat),
             (Mode::Read, Glyph::Eye),
+            (Mode::AutoRead, Glyph::Search),
             (Mode::Review, Glyph::Shield),
             (Mode::Yolo, Glyph::Terminal),
         ] {
@@ -551,20 +601,19 @@ impl Desktop {
         let usage = self.app.chat.usage;
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 82.), Sense::hover());
         paint_box(ui.painter(), r, 12, c.rail, c.edge);
-        for (i, (key, n)) in [
+        let cols: [(&str, u64); 4] = [
             ("输入 tokens", usage.input),
+            ("缓存命中", usage.cached),
             ("输出 tokens", usage.output),
             ("请求次数", usage.requests),
-        ]
-        .iter()
-        .enumerate()
-        {
-            let x = r.left() + 18. + i as f32 * (r.width() - 12.) / 3.;
+        ];
+        for (i, (key, n)) in cols.iter().enumerate() {
+            let x = r.left() + 16. + i as f32 * (r.width() - 12.) / 4.;
             line(
                 ui.painter(),
                 pos2(x, r.top() + 22.),
                 key,
-                12.5,
+                12.,
                 false,
                 c.hint,
             );
@@ -572,7 +621,7 @@ impl Desktop {
                 ui.painter(),
                 pos2(x, r.top() + 52.),
                 &count(*n),
-                21.,
+                19.,
                 true,
                 c.ink,
             );
@@ -901,22 +950,23 @@ fn preview_card(ui: &mut Ui, c: Palette, card: &Approval) {
             .show(ui, |ui| {
                 let mut job = egui::text::LayoutJob::default();
                 for part in card.preview.split_inclusive('\n') {
-                    let col = if matches!(card.tool.as_str(), "replace_text" | "undo_edit")
-                        && part.starts_with("- ")
-                    {
-                        c.danger
-                    } else if matches!(card.tool.as_str(), "replace_text" | "undo_edit")
-                        && part.starts_with("+ ")
-                    {
-                        c.good
+                    let is_diff = matches!(
+                        card.tool.as_str(),
+                        "replace_text" | "multi_replace_text" | "undo_edit"
+                    );
+                    let (col, bg) = if is_diff && part.starts_with("- ") {
+                        (c.danger, c.danger.gamma_multiply(0.11))
+                    } else if is_diff && part.starts_with("+ ") {
+                        (c.good, c.good.gamma_multiply(0.11))
                     } else {
-                        c.ink
+                        (c.ink, Color32::TRANSPARENT)
                     };
                     job.append(
                         part,
                         0.,
                         TextFormat {
                             color: col,
+                            background: bg,
                             font_id: FontId::monospace(13.5),
                             ..Default::default()
                         },
@@ -973,6 +1023,40 @@ impl Desktop {
                 self.close();
                 self.alert("已恢复这次替换前的文件内容。", false);
             }
+        }
+    }
+
+    fn quick_file_dialog(&mut self, ui: &mut Ui, c: Palette) {
+        let Some(root) = self.app.chat.project.clone() else {
+            info(ui, c, "请先选择项目文件夹。");
+            return;
+        };
+        let res = ui.add(
+            TextEdit::singleline(&mut self.quick_file_query)
+                .desired_width(f32::INFINITY)
+                .frame(field(c))
+                .hint_text("输入文件名或 glob（例如 *.rs、src/）"),
+        );
+        if std::mem::take(&mut self.focus_filter) {
+            res.request_focus();
+        }
+        let files =
+            light_qwen_cloud::actions::list_project_files(&root, &self.quick_file_query, 120)
+                .unwrap_or_default();
+        info(ui, c, format!("匹配 {} 个项目文件", files.len()));
+        let mut chosen = None;
+        ScrollArea::vertical()
+            .max_height(320.)
+            .id_salt("quick-file-list")
+            .show(ui, |ui| {
+                for rel in files {
+                    if row(ui, c, Glyph::Book, &rel, "", false) {
+                        chosen = Some(root.join(rel));
+                    }
+                }
+            });
+        if let Some(full) = chosen {
+            self.preview_file(&full);
         }
     }
 }

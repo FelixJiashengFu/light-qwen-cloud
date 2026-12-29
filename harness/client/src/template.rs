@@ -148,6 +148,7 @@ pub fn panel() -> String {
               {}
               <select data-ui="mode" aria-label="项目权限" title="项目权限">
                 <option value="Review">逐项确认</option>
+                <option value="AutoRead">读自动 · 写确认</option>
                 <option value="Yolo">YOLO</option>
                 <option value="Read">只读分析</option>
                 <option value="Chat">仅对话</option>
@@ -221,6 +222,7 @@ pub fn panel() -> String {
           <label class="lqc-row"><strong>历史范围</strong>
             <select data-ui="scope" aria-label="历史范围">
               <option value="All">全部</option><option value="Recent12">近 12 轮</option>
+              <option value="Recent8">近 8 轮</option>
               <option value="Recent4">近 4 轮</option><option value="Current">仅本条</option>
             </select>
           </label>
@@ -560,11 +562,22 @@ pub fn message(m: &Message, index: usize) -> String {
             esc(&m.text),
             actions(true)
         ),
-        "assistant" => format!(
-            r#"<article class="lqc-reply" data-index="{index}"><div class="lqc-row"><strong>QwenCloud</strong>{}</div><div class="lqc-answer">{}</div></article>"#,
-            actions(false),
-            markdown(&m.text)
-        ),
+        "assistant" => {
+            let reasoning = if m.reasoning.trim().is_empty() {
+                String::new()
+            } else {
+                format!(
+                    r#"<details class="lqc-action"><summary>思考过程 · {} 字</summary><pre>{}</pre></details>"#,
+                    m.reasoning.chars().count(),
+                    esc(&m.reasoning)
+                )
+            };
+            format!(
+                r#"<article class="lqc-reply" data-index="{index}"><div class="lqc-row"><strong>QwenCloud</strong>{}</div>{reasoning}<div class="lqc-answer">{}</div></article>"#,
+                actions(false),
+                markdown(&m.text)
+            )
+        }
         "tool" if !m.detail.is_empty() => format!(
             r#"<details class="lqc-action"><summary>{}</summary><pre>{}</pre></details>"#,
             esc(&m.text),

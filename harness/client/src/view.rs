@@ -74,7 +74,7 @@ fn hash(value: impl Hash) -> u64 {
     h.finish()
 }
 fn hash_message(m: &Message) -> u64 {
-    hash((m.index, &m.role, m.at, &m.text, &m.detail))
+    hash((m.index, &m.role, m.at, &m.text, &m.detail, &m.reasoning))
 }
 fn short_time(stamp: i64) -> String {
     let date = js_sys::Date::new(&JsValue::from_f64(stamp as f64));
@@ -428,11 +428,21 @@ impl View {
         self.hide("rename", other || page != Page::Rename);
         self.hide("undo_page", other || page != Page::Undo);
         self.hide_btn("undo", s.undo.is_none() || s.busy || other);
+        if let Some(btn) = self.button("undo") {
+            let text = if s.undo_count > 1 {
+                format!("撤销最近一次文本替换（共 {} 步）", s.undo_count)
+            } else {
+                "撤销最近一次文本替换".to_owned()
+            };
+            if btn.text_content().as_deref() != Some(text.as_str()) {
+                btn.set_text_content(Some(&text));
+            }
+        }
         self.btn("undo", blocked);
         if page == Page::Undo && !other {
             let stale =
                 s.undo.as_ref().map(|item| &item.id) != cache.undo_key.as_ref() || s.undo.is_none();
-            let readonly = !matches!(s.mode.as_str(), "Review" | "Yolo");
+            let readonly = !matches!(s.mode.as_str(), "Review" | "AutoRead" | "Yolo");
             self.btn("confirm_undo", blocked || stale || readonly);
             self.txt(
                 "undo_note",
@@ -530,12 +540,22 @@ impl View {
             attr(&el, "title", &format!("跟随当前项目\n{}", s.project));
         }
         self.txt("tokens", &format!("本机 {} tokens", grouped(s.total())));
-        let mut usage = format!(
-            "输入 {} · 输出 {} · {} 次请求",
-            grouped(s.usage.input),
-            grouped(s.usage.output),
-            s.usage.requests
-        );
+        let mut usage = if s.usage.cached > 0 {
+            format!(
+                "输入 {}（含缓存 {}） · 输出 {} · {} 次请求",
+                grouped(s.usage.input),
+                grouped(s.usage.cached),
+                grouped(s.usage.output),
+                s.usage.requests
+            )
+        } else {
+            format!(
+                "输入 {} · 输出 {} · {} 次请求",
+                grouped(s.usage.input),
+                grouped(s.usage.output),
+                s.usage.requests
+            )
+        };
         if s.usage.unreported > 0 {
             usage.push_str(&format!(" · {} 次未返回用量", s.usage.unreported))
         }
@@ -577,6 +597,8 @@ impl View {
                 "当前仅发送对话内容，不访问项目文件。"
             } else if s.mode == "Yolo" {
                 "YOLO 已开启，自动读写和运行命令。"
+            } else if s.mode == "AutoRead" {
+                "读自动 · 写确认：自动查看文件与 Git，改动前逐项审批。"
             } else if s.mode == "Read" {
                 "只读模式下，读取文件前会请你确认。"
             } else {
@@ -588,6 +610,7 @@ impl View {
             match s.mode.as_str() {
                 "Chat" => "仅对话，不开放任何本地工具。",
                 "Read" => "只读分析，列目录、读取与搜索都需要确认。",
+                "AutoRead" => "读自动 · 写确认，自动读取与查看 Git，修改文件与运行命令需审批。",
                 "Yolo" => "YOLO 会自动读写文件和执行命令，命令可以访问项目外的文件和网络。",
                 _ => "逐项确认，文件读写与命令运行都需先审批。",
             },
@@ -602,6 +625,7 @@ impl View {
             "scope_label",
             match s.scope.as_str() {
                 "Recent4" => "近 4 轮",
+                "Recent8" => "近 8 轮",
                 "Recent12" => "近 12 轮",
                 "Current" => "仅本条",
                 _ => "全部",

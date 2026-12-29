@@ -86,14 +86,64 @@ pub fn schemas(mode: Mode, has_project: bool) -> Vec<Value> {
     ];
     if mode.can_write() {
         tools.extend([
-            tool("create_file","Create a new UTF-8 text file in an existing project folder. Never overwrites.",
+            tool("create_file","Create a new UTF-8 text file in the project (creates missing parent folders inside the project). Never overwrites.",
                 json!({"path":path,"content":arg("Complete file content")}),&["path","content"]),
             tool("replace_text","Replace one exact unique substring of a UTF-8 file. Preserve line endings.",
                 json!({"path":path,"before":arg("Exact unique original content"),"after":arg("Replacement")}),
                 &["path","before","after"]),
+            tool("multi_replace_text","Apply 1 to 20 exact unique substring replacements sequentially inside one UTF-8 file atomically.",
+                json!({
+                    "path":path,
+                    "edits":{
+                        "type":"array",
+                        "minItems":1,
+                        "maxItems":20,
+                        "items":{
+                            "type":"object",
+                            "properties":{"before":arg("Exact unique original content"),"after":arg("Replacement")},
+                            "required":["before","after"],
+                            "additionalProperties":false
+                        }
+                    }
+                }),
+                &["path","edits"]),
             tool("run_command",if cfg!(windows){"Run one PowerShell command in the project under the active permission mode. No interactive input. Do not use for file edits."}else{"Run a /bin/sh command in the project under the active permission mode. No interactive input. Do not use for file edits."},
                 json!({"command":arg("Full command. No hidden or encoded instructions.")}),&["command"]),
         ]);
+    }
+    tools.splice(
+        1..1,
+        [
+            tool(
+                "find_files",
+                "Recursively list project files matching an optional glob (*, ?) or substring pattern.",
+                json!({"pattern":arg("Optional glob or substring"),"path":arg("Directory relative to project, default ."),"max_results":{"type":"integer","minimum":1,"maximum":200}}),
+                &[],
+            ),
+            tool(
+                "git_inspect",
+                "Read-only git status, diff, or recent log for the project (runs git directly without a shell).",
+                json!({"kind":{"type":"string","enum":["status","diff","log"]},"path":path,"staged":{"type":"boolean"},"limit":{"type":"integer","minimum":1,"maximum":30}}),
+                &["kind"],
+            ),
+        ],
+    );
+    // Upgrade search_text schema with optional regex, case-insensitivity, file glob, and context lines.
+    if let Some(search_tool) = tools
+        .iter_mut()
+        .find(|t| t["function"]["name"] == "search_text")
+    {
+        search_tool["function"]["description"] = json!(
+            "Search project text files (literal or regex, optional glob filter and context lines). Bounded search."
+        );
+        search_tool["function"]["parameters"]["properties"] = json!({
+            "query":arg("Nonempty search text or regex pattern"),
+            "path":arg("Directory relative to project, default ."),
+            "regex":{"type":"boolean","description":"Interpret query as a Rust regex (default false)"},
+            "case_insensitive":{"type":"boolean","description":"Match case-insensitively (default false)"},
+            "file_glob":arg("Optional filename or relative path glob filter, e.g. *.rs"),
+            "context_lines":{"type":"integer","minimum":0,"maximum":3,"description":"Lines of context around each match"}
+        });
     }
     tools
 }
@@ -153,6 +203,28 @@ fn resolve_path(base: &Path, relative: &str, create: bool) -> Result<PathBuf> {
                 "目标已存在或无法访问。"
             );
             break;
+        }
+        if create {
+            match fs::symlink_metadata(&out) {
+                Ok(meta) => {
+                    ensure!(!meta.is_symlink(), "不跟随符号链接。");
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::fs::MetadataExt;
+                        ensure!(
+                            meta.file_attributes() & 0x400 == 0,
+                            "不跟随目录联接或重解析点。"
+                        );
+                    }
+                    ensure!(
+                        meta.is_dir() && dunce::canonicalize(&out)?.starts_with(base),
+                        "父路径无效或超出项目。"
+                    );
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e).context("项目路径不存在。"),
+            }
+            continue;
         }
         let meta = fs::symlink_metadata(&out).context("项目路径不存在。")?;
         ensure!(!meta.is_symlink(), "不跟随符号链接。");
@@ -219,9 +291,182 @@ fn files_in(dir: &Path) -> Result<Vec<(String, bool)>> {
     items.sort();
     Ok(items)
 }
-fn search(base: &Path, dir: &Path, query: &str) -> Result<String> {
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let p = pattern.as_bytes();
+    let t = text.as_bytes();
+    let (mut pi, mut ti) = (0, 0);
+    let (mut star, mut match_idx) = (None, 0);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == b'?' || p[pi].eq_ignore_ascii_case(&t[ti])) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star = Some(pi);
+            match_idx = ti;
+            pi += 1;
+        } else if let Some(s) = star {
+            pi = s + 1;
+            match_idx += 1;
+            ti = match_idx;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn matches_pattern(pattern: &str, rel: &str) -> bool {
+    if pattern.is_empty() {
+        return true;
+    }
+    if pattern.contains(['*', '?']) {
+        let name = Path::new(rel)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(rel);
+        glob_match(pattern, rel) || (!pattern.contains('/') && glob_match(pattern, name))
+    } else {
+        rel.to_lowercase().contains(&pattern.to_lowercase())
+    }
+}
+
+pub fn list_project_files(root: &Path, query: &str, limit: usize) -> Result<Vec<String>> {
+    let base = dunce::canonicalize(root).context("找不到项目文件夹。")?;
+    let cap = limit.clamp(1, 500);
+    let mut stack = vec![(base.clone(), 0usize)];
+    let mut scanned = 0usize;
+    let mut out = Vec::new();
+    let q = query.trim();
+    while let Some((folder, depth)) = stack.pop() {
+        if depth > 16 || scanned >= 4000 || out.len() >= cap {
+            break;
+        }
+        let Some(rel_dir) = folder.strip_prefix(&base).ok().and_then(|p| p.to_str()) else {
+            continue;
+        };
+        if !rel_dir.is_empty() && resolve_path(&base, rel_dir, false).is_err() {
+            continue;
+        }
+        for (name, is_dir) in files_in(&folder).unwrap_or_default() {
+            scanned += 1;
+            if scanned >= 4000 || out.len() >= cap {
+                break;
+            }
+            let p = folder.join(&name);
+            if is_dir {
+                stack.push((p, depth + 1));
+                continue;
+            }
+            let Ok(rel) = p.strip_prefix(&base) else {
+                continue;
+            };
+            let rel_s = rel.to_string_lossy().replace('\\', "/");
+            if matches_pattern(q, &rel_s) {
+                out.push(rel_s);
+            }
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GitSummary {
+    pub branch: String,
+    pub dirty: bool,
+    pub staged: usize,
+    pub unstaged: usize,
+    pub untracked: usize,
+    pub changed_files: Vec<String>,
+}
+
+fn parse_git_status(output: &str) -> GitSummary {
+    let mut branch = String::new();
+    let (mut staged, mut unstaged, mut untracked) = (0usize, 0usize, 0usize);
+    let mut changed_files = Vec::new();
+    for line in output.lines() {
+        if let Some(rest) = line.strip_prefix("## ") {
+            branch = rest.split("...").next().unwrap_or(rest).trim().to_owned();
+            continue;
+        }
+        if line.len() < 3 {
+            continue;
+        }
+        let bytes = line.as_bytes();
+        let (x, y) = (bytes[0], bytes[1]);
+        if x == b'?' && y == b'?' {
+            untracked += 1;
+        } else {
+            if x != b' ' {
+                staged += 1;
+            }
+            if y != b' ' {
+                unstaged += 1;
+            }
+        }
+        let path = line[3..].trim();
+        if !path.is_empty() && changed_files.len() < 80 {
+            changed_files.push(path.to_owned());
+        }
+    }
+    let dirty = staged > 0 || unstaged > 0 || untracked > 0;
+    GitSummary {
+        branch,
+        dirty,
+        staged,
+        unstaged,
+        untracked,
+        changed_files,
+    }
+}
+
+pub fn git_summary(root: &Path) -> Option<GitSummary> {
+    use std::process::{Command, Stdio};
+    let mut cmd = Command::new("git");
+    cmd.current_dir(root)
+        .args(["status", "--short", "--branch", "--porcelain=v1"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let output = cmd.output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    Some(parse_git_status(&text))
+}
+
+#[derive(Clone)]
+struct SearchOpts {
+    query: String,
+    regex: bool,
+    case_insensitive: bool,
+    file_glob: String,
+    context_lines: usize,
+}
+
+fn search(base: &Path, dir: &Path, opts: &SearchOpts) -> Result<String> {
+    let pattern = if opts.regex {
+        opts.query.clone()
+    } else {
+        regex::escape(&opts.query)
+    };
+    let matcher = regex::RegexBuilder::new(&pattern)
+        .size_limit(256 * 1024)
+        .case_insensitive(opts.case_insensitive)
+        .build()
+        .context("搜索表达式无效或过于复杂。")?;
     let mut stack = vec![dir.to_owned()];
-    let mut remaining = 1500;
+    let mut remaining = 2000;
     let mut budget = 32 * 1024 * 1024u64;
     let mut hits = Vec::new();
     let mut returned = 0;
@@ -233,7 +478,7 @@ fn search(base: &Path, dir: &Path, query: &str) -> Result<String> {
             continue;
         }
         for (name, is_dir) in files_in(&folder).unwrap_or_default() {
-            if remaining == 0 || budget == 0 || hits.len() >= 80 || returned > MAX_VIEW {
+            if remaining == 0 || budget == 0 || hits.len() >= 100 || returned > MAX_VIEW {
                 hits.push("（达到本机搜索限制，结果可能不完整）".into());
                 return Ok(hits.join("\n"));
             }
@@ -241,6 +486,13 @@ fn search(base: &Path, dir: &Path, query: &str) -> Result<String> {
             let p = folder.join(&name);
             if is_dir {
                 stack.push(p);
+                continue;
+            }
+            let Ok(rel_file) = p.strip_prefix(base) else {
+                continue;
+            };
+            let rel_s = rel_file.to_string_lossy().replace('\\', "/");
+            if !opts.file_glob.is_empty() && !matches_pattern(&opts.file_glob, &rel_s) {
                 continue;
             }
             let Ok(m) = fs::symlink_metadata(&p) else {
@@ -251,17 +503,26 @@ fn search(base: &Path, dir: &Path, query: &str) -> Result<String> {
             }
             budget = budget.saturating_sub(m.len());
             let Ok(body) = read(&p) else { continue };
-            for (i, line) in body.lines().enumerate() {
-                if line.contains(query) {
-                    let hit = format!(
-                        "{}:{}: {}",
-                        p.strip_prefix(base)?.display(),
-                        i + 1,
-                        short(line, 300)
-                    );
+            let lines: Vec<&str> = body.lines().collect();
+            for (i, line) in lines.iter().enumerate() {
+                if matcher.is_match(line) {
+                    let hit = if opts.context_lines == 0 {
+                        format!("{rel_s}:{}: {}", i + 1, short(line, 300))
+                    } else {
+                        let lo = i.saturating_sub(opts.context_lines);
+                        let hi = (i + opts.context_lines + 1).min(lines.len());
+                        let ctx = (lo..hi)
+                            .map(|j| {
+                                let sep = if j == i { ":" } else { "-" };
+                                format!("{rel_s}{sep}{}: {}", j + 1, short(lines[j], 260))
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        format!("{ctx}\n--")
+                    };
                     returned += hit.len();
                     hits.push(hit);
-                    if hits.len() >= 80 {
+                    if hits.len() >= 100 || returned > MAX_VIEW {
                         break;
                     }
                 }
@@ -273,6 +534,28 @@ fn search(base: &Path, dir: &Path, query: &str) -> Result<String> {
     } else {
         Ok(hits.join("\n"))
     }
+}
+
+pub fn git_diff_text(root: &Path, path: Option<&str>, staged: bool) -> Result<String> {
+    let mut args = vec!["diff"];
+    if staged {
+        args.push("--cached");
+    }
+    let checked_path = if let Some(rel) = path.filter(|s| !s.trim().is_empty() && *s != ".") {
+        let _ = resolve_path(root, rel, false)?;
+        Some(rel.to_owned())
+    } else {
+        None
+    };
+    if let Some(ref p) = checked_path {
+        args.push("--");
+        args.push(p.as_str());
+    }
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let out = rt.block_on(crate::command::run_program(root, "git", &args, 15))?;
+    Ok(short(&redact(&out), MAX_TOOL_RESULT))
 }
 // Keep only the latest reversible replacement in the active controller.
 // Full file contents are never serializable and never part of a model reply.
@@ -362,8 +645,18 @@ fn edit_preview(path: &Path, line: usize, column: usize, before: &str, after: &s
 
 enum Operation {
     List,
+    FindFiles {
+        pattern: String,
+        max_results: usize,
+    },
     Read(usize, usize),
-    Search(String),
+    Search(SearchOpts),
+    GitInspect {
+        kind: String,
+        path: Option<String>,
+        staged: bool,
+        limit: u32,
+    },
     Create(String),
     Replace {
         before_file: String,
@@ -379,6 +672,19 @@ pub struct Proposal {
     base: PathBuf,
     path: String,
     action: Operation,
+}
+
+impl Proposal {
+    pub fn is_read_only(&self) -> bool {
+        matches!(
+            self.action,
+            Operation::List
+                | Operation::FindFiles { .. }
+                | Operation::Read(_, _)
+                | Operation::Search(_)
+                | Operation::GitInspect { .. }
+        )
+    }
 }
 
 fn invisible(s: &str) -> bool {
@@ -399,7 +705,7 @@ impl Proposal {
             |key: &str| -> Result<&str> { v[key].as_str().context("缺少工具参数。") };
         let path = if matches!(name, "run_command" | "ask_user") {
             "."
-        } else if name == "search_text" {
+        } else if matches!(name, "search_text" | "find_files" | "git_inspect") {
             v["path"].as_str().unwrap_or(".")
         } else {
             field("path")?
@@ -415,6 +721,59 @@ impl Proposal {
                 format!("列出 {} 的第一层文件和文件夹。", target.display()),
                 Operation::List,
             ),
+            "find_files" => {
+                let pattern = v["pattern"].as_str().unwrap_or("").trim().to_owned();
+                let max_results = v["max_results"].as_u64().unwrap_or(100).clamp(1, 200) as usize;
+                (
+                    format!("查找文件 · {path}"),
+                    if pattern.is_empty() {
+                        format!(
+                            "递归列出 {} 下的项目文件（最多 {max_results} 条）。",
+                            target.display()
+                        )
+                    } else {
+                        format!(
+                            "在 {} 中查找匹配 {pattern} 的文件（最多 {max_results} 条）。",
+                            target.display()
+                        )
+                    },
+                    Operation::FindFiles {
+                        pattern,
+                        max_results,
+                    },
+                )
+            }
+            "git_inspect" => {
+                let kind = field("kind")?.to_owned();
+                ensure!(
+                    matches!(kind.as_str(), "status" | "diff" | "log"),
+                    "git_inspect 仅支持 status、diff 或 log。"
+                );
+                let staged = v["staged"].as_bool().unwrap_or(false);
+                let limit = v["limit"].as_u64().unwrap_or(15).clamp(1, 30) as u32;
+                let rel_path = (path != ".").then(|| path.to_owned());
+                (
+                    format!("Git {kind} · {path}"),
+                    format!(
+                        "只读查看 Git {kind}{}{}",
+                        if staged && kind == "diff" {
+                            "（已暂存）"
+                        } else {
+                            ""
+                        },
+                        rel_path
+                            .as_deref()
+                            .map(|p| format!("\n路径：{p}"))
+                            .unwrap_or_default()
+                    ),
+                    Operation::GitInspect {
+                        kind,
+                        path: rel_path,
+                        staged,
+                        limit,
+                    },
+                )
+            }
             "read_file" => {
                 let start = v["start"].as_u64().unwrap_or(1).clamp(1, 1_000_000) as usize;
                 let n = v["lines"].as_u64().unwrap_or(180).clamp(1, 500) as usize;
@@ -427,10 +786,29 @@ impl Proposal {
             "search_text" => {
                 let q = field("query")?;
                 ensure!(!q.trim().is_empty() && q.len() <= 500, "搜索词无效。");
+                let is_regex = v["regex"].as_bool().unwrap_or(false);
+                let case_insensitive = v["case_insensitive"].as_bool().unwrap_or(false);
+                let file_glob = v["file_glob"].as_str().unwrap_or("").trim().to_owned();
+                let context_lines = v["context_lines"].as_u64().unwrap_or(0).min(3) as usize;
                 (
                     format!("搜索 · {path}"),
-                    format!("在 {} 中查找\n{q}", target.display()),
-                    Operation::Search(q.into()),
+                    format!(
+                        "在 {} 中查找{}{}\n{q}",
+                        target.display(),
+                        if is_regex { "（正则）" } else { "" },
+                        if file_glob.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" · {file_glob}")
+                        }
+                    ),
+                    Operation::Search(SearchOpts {
+                        query: q.into(),
+                        regex: is_regex,
+                        case_insensitive,
+                        file_glob,
+                        context_lines,
+                    }),
                 )
             }
             "ask_user" => (
@@ -489,6 +867,61 @@ impl Proposal {
                     },
                 )
             }
+            "multi_replace_text" if mode.can_write() => {
+                let edits = v["edits"].as_array().context("缺少 edits 数组。")?;
+                ensure!(
+                    !edits.is_empty() && edits.len() <= 20,
+                    "edits 数量应在 1 到 20 之间。"
+                );
+                let original = read(&target)?;
+                let crlf =
+                    original.contains("\r\n") && !original.replace("\r\n", "").contains('\n');
+                let endings = |s: &str| {
+                    if crlf {
+                        s.replace("\r\n", "\n").replace('\n', "\r\n")
+                    } else {
+                        s.to_owned()
+                    }
+                };
+                let mut current = original.clone();
+                let mut forward_parts = Vec::new();
+                let mut reverse_parts = Vec::new();
+                for (idx, item) in edits.iter().enumerate() {
+                    let raw_before = item["before"].as_str().context("edit 缺少 before。")?;
+                    let raw_after = item["after"].as_str().context("edit 缺少 after。")?;
+                    let b = endings(raw_before);
+                    let a = endings(raw_after);
+                    ensure!(
+                        !b.is_empty() && current.matches(&b).count() == 1,
+                        "第 {} 处替换内容必须在当前文本中恰好出现一次。",
+                        idx + 1
+                    );
+                    ensure!(b != a, "第 {} 处替换前后内容相同。", idx + 1);
+                    let offset = current.find(&b).context("找不到替换起点。")?;
+                    let prefix = &current[..offset];
+                    let line = 1 + prefix.bytes().filter(|&x| x == b'\n').count();
+                    let column = 1 + prefix
+                        .rsplit('\n')
+                        .next()
+                        .unwrap_or_default()
+                        .chars()
+                        .count();
+                    forward_parts.push(edit_preview(&target, line, column, &b, &a));
+                    reverse_parts.push(edit_preview(&target, line, column, &a, &b));
+                    current = current.replacen(&b, &a, 1);
+                    ensure!(current.len() <= MAX_FILE as usize, "目标文件过大。");
+                }
+                reverse_parts.reverse();
+                (
+                    format!("批量修改 ({} 处) · {path}", edits.len()),
+                    forward_parts.join("\n"),
+                    Operation::Replace {
+                        before_file: original,
+                        after_file: current,
+                        reverse_preview: reverse_parts.join("\n"),
+                    },
+                )
+            }
             "run_command" if mode.can_write() => {
                 let cmd = field("command")?;
                 ensure!(
@@ -540,6 +973,14 @@ impl Proposal {
     }
 
     pub(crate) async fn execute(self, answer: &str) -> Result<(String, Option<LastEdit>)> {
+        self.execute_with_timeout(answer, 120).await
+    }
+
+    pub(crate) async fn execute_with_timeout(
+        self,
+        answer: &str,
+        command_timeout_secs: u32,
+    ) -> Result<(String, Option<LastEdit>)> {
         let mut undo = None;
         ensure!(
             dunce::canonicalize(&self.base)? == self.base,
@@ -562,6 +1003,41 @@ impl Proposal {
                 }
                 lines.join("\n")
             }
+            Operation::FindFiles {
+                pattern,
+                max_results,
+            } => {
+                let files = list_project_files(&dest, &pattern, max_results)?;
+                if files.is_empty() {
+                    "未找到匹配文件。".into()
+                } else {
+                    files.join("\n")
+                }
+            }
+            Operation::GitInspect {
+                kind,
+                path,
+                staged,
+                limit,
+            } => {
+                let limit_s = format!("-n{limit}");
+                let mut args: Vec<&str> = match kind.as_str() {
+                    "status" => vec!["status", "--short", "--branch"],
+                    "log" => vec!["log", "--oneline", limit_s.as_str()],
+                    _ => {
+                        if staged {
+                            vec!["diff", "--cached"]
+                        } else {
+                            vec!["diff"]
+                        }
+                    }
+                };
+                if let Some(ref p) = path {
+                    args.push("--");
+                    args.push(p.as_str());
+                }
+                crate::command::run_program(&self.base, "git", &args, 15).await?
+            }
             Operation::Read(start, n) => read(&dest)?
                 .lines()
                 .enumerate()
@@ -570,9 +1046,13 @@ impl Proposal {
                 .map(|(i, x)| format!("{}  {}", i + 1, short(x, 4000)))
                 .collect::<Vec<_>>()
                 .join("\n"),
-            Operation::Search(q) => search(&self.base, &dest, &q)?,
+            Operation::Search(opts) => search(&self.base, &dest, &opts)?,
             Operation::Create(text) => {
-                let mut f = tempfile::NamedTempFile::new_in(dest.parent().context("缺少目录")?)?;
+                let parent = dest.parent().context("缺少目录")?;
+                if !parent.exists() {
+                    fs::create_dir_all(parent).context("无法创建父目录。")?;
+                }
+                let mut f = tempfile::NamedTempFile::new_in(parent)?;
                 f.write_all(text.as_bytes())?;
                 f.as_file().sync_all()?;
                 f.persist_noclobber(dest)
@@ -601,7 +1081,9 @@ impl Proposal {
                 });
                 format!("已更新 {}。", self.path)
             }
-            Operation::Command(cmd) => crate::command::run(&self.base, &cmd).await?,
+            Operation::Command(cmd) => {
+                crate::command::run_with_timeout(&self.base, &cmd, command_timeout_secs).await?
+            }
             Operation::Question => {
                 ensure!(
                     !answer.trim().is_empty() && answer.len() <= 8192 && !has_plan_key(answer),
@@ -659,6 +1141,90 @@ mod tests {
             .await?;
         assert!(result.contains("a.rs:1: edited by user"));
         assert!(Proposal::new(Mode::Read, &base, "run_command", r#"{"command":"echo"}"#).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn find_files_regex_search_nested_create_and_multi_replace() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let base = dunce::canonicalize(d.path())?;
+        // Nested directory creation inside project root works and stays guarded.
+        let nested =
+            json!({"path":"src/deep/demo.rs","content":"alpha = 1\nbeta = 2\ngamma = 3\n"});
+        let create = Proposal::new(Mode::AutoRead, &base, "create_file", &nested.to_string())?;
+        assert!(!create.is_read_only());
+        create.run("").await?;
+        assert!(
+            Proposal::new(
+                Mode::AutoRead,
+                &base,
+                "create_file",
+                &json!({"path":"../escape/x.rs","content":"no"}).to_string()
+            )
+            .is_err()
+        );
+
+        let find = Proposal::new(
+            Mode::AutoRead,
+            &base,
+            "find_files",
+            &json!({"pattern":"*.rs"}).to_string(),
+        )?;
+        assert!(find.is_read_only());
+        let found = find.run("").await?;
+        assert!(found.contains("src/deep/demo.rs"));
+
+        let s = Proposal::new(
+            Mode::AutoRead,
+            &base,
+            "search_text",
+            &json!({"query":"BETA\\s*=\\s*\\d","regex":true,"case_insensitive":true,"file_glob":"*.rs","context_lines":1}).to_string(),
+        )?;
+        assert!(s.is_read_only());
+        let search_out = s.run("").await?;
+        assert!(
+            search_out.contains("alpha = 1")
+                && search_out.contains("beta = 2")
+                && search_out.contains("gamma = 3")
+        );
+
+        let multi = Proposal::new(
+            Mode::Review,
+            &base,
+            "multi_replace_text",
+            &json!({"path":"src/deep/demo.rs","edits":[{"before":"alpha = 1","after":"alpha = 10"},{"before":"gamma = 3","after":"gamma = 30"}]}).to_string(),
+        )?;
+        assert!(!multi.is_read_only());
+        let (_, receipt) = multi.execute("").await?;
+        assert_eq!(
+            read(&base.join("src/deep/demo.rs"))?,
+            "alpha = 10\nbeta = 2\ngamma = 30\n"
+        );
+        receipt.unwrap().restore(&base)?;
+        assert_eq!(
+            read(&base.join("src/deep/demo.rs"))?,
+            "alpha = 1\nbeta = 2\ngamma = 3\n"
+        );
+
+        let git = Proposal::new(
+            Mode::AutoRead,
+            &base,
+            "git_inspect",
+            &json!({"kind":"status"}).to_string(),
+        )?;
+        assert!(git.is_read_only());
+        let parsed =
+            parse_git_status("## main...origin/main\nM  src/a.rs\n M src/b.rs\n?? new.txt\n");
+        assert_eq!(parsed.branch, "main");
+        assert_eq!(
+            (
+                parsed.staged,
+                parsed.unstaged,
+                parsed.untracked,
+                parsed.dirty
+            ),
+            (1, 1, 1, true)
+        );
         Ok(())
     }
 }

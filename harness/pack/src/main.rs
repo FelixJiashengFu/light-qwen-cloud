@@ -154,6 +154,155 @@ fn zip_package(dir: &Path, files: &[&str], dest: &Path) -> Result<()> {
     Ok(())
 }
 
+fn antigravity(root: &Path, dist: &Path, version: &str) -> Result<()> {
+    antigravity_with_stage(root, dist, version, None)
+}
+
+fn antigravity_with_stage(
+    root: &Path,
+    dist: &Path,
+    version: &str,
+    prebuilt_stage: Option<&Path>,
+) -> Result<()> {
+    let manifest_raw = fs::read(root.join(".antigravity-plugin/plugin.json"))?;
+    let manifest: serde_json::Value = serde_json::from_slice(&manifest_raw)?;
+    ensure!(
+        manifest["name"] == "light-qwen-cloud",
+        "Unexpected Antigravity plugin id"
+    );
+    ensure!(
+        manifest["version"].as_str() == Some(version),
+        "Antigravity plugin.json version must match Cargo.toml ({version})"
+    );
+    let temp = tempfile::tempdir_in(dist)?;
+    let stage = temp.path().join("light-qwen-cloud-antigravity");
+    fs::create_dir_all(&stage)?;
+
+    let mapping = [
+        (".antigravity-plugin/plugin.json", "plugin.json"),
+        ("mcp_config.json", "mcp_config.json"),
+        ("antigravity/launch.sh", "antigravity/launch.sh"),
+        ("assets/logo.svg", "assets/logo.svg"),
+        (
+            "skills/light-qwen-cloud/SKILL.md",
+            "skills/light-qwen-cloud/SKILL.md",
+        ),
+        ("README.md", "README.md"),
+        ("LICENSE", "LICENSE"),
+        ("THIRD_PARTY_NOTICES.txt", "THIRD_PARTY_NOTICES.txt"),
+    ];
+    let mut files = Vec::new();
+    for (src_rel, dest_rel) in mapping {
+        let dest = stage.join(dest_rel);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::copy(root.join(src_rel), &dest)
+            .with_context(|| format!("Missing Antigravity plugin file {src_rel}"))?;
+        files.push(dest_rel);
+    }
+
+    let bin_rel = if cfg!(windows) {
+        "bin/light-qwen-mcp.exe"
+    } else {
+        "bin/light-qwen-mcp"
+    };
+    let bin_dest = stage.join(bin_rel);
+    if let Some(parent) = bin_dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(prebuilt) = prebuilt_stage {
+        macos::sign_mcp_from(prebuilt, &bin_dest)?;
+    } else {
+        macos::mcp(root, &bin_dest)?;
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = prebuilt_stage;
+        let bin_name = if cfg!(windows) {
+            "light-qwen-mcp.exe"
+        } else {
+            "light-qwen-mcp"
+        };
+        let built = root.join("target/release").join(bin_name);
+        ensure!(
+            built.is_file(),
+            "Build light-qwen-mcp first: cargo build --locked --release --bin light-qwen-mcp"
+        );
+        fs::copy(&built, &bin_dest)?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for rel in ["antigravity/launch.sh", "bin/light-qwen-mcp"] {
+            fs::set_permissions(stage.join(rel), fs::Permissions::from_mode(0o755))?;
+        }
+    }
+    files.push(bin_rel);
+
+    check::mcp_server(&bin_dest)?;
+
+    let os = match env::consts::OS {
+        "windows" => "Windows",
+        "linux" => "Linux",
+        "macos" => "macOS",
+        other => other,
+    };
+    let arch = if cfg!(target_os = "macos") {
+        "universal"
+    } else {
+        match env::consts::ARCH {
+            "x86_64" => "x64",
+            "aarch64" => "arm64",
+            other => other,
+        }
+    };
+    let prefix = "light-qwen-cloud";
+    let archive = dist.join(format!(
+        "antigravity-light-qwen-cloud-v{version}-{os}-{arch}.zip"
+    ));
+    let mut pending = tempfile::NamedTempFile::new_in(dist)?;
+    {
+        let mut zip = ZipWriter::new(pending.as_file_mut());
+        for file in &files {
+            let path = stage.join(file);
+            let meta = fs::symlink_metadata(&path)?;
+            ensure!(meta.is_file() && meta.len() > 0, "Missing or empty {file}");
+            let mode = if file.ends_with("light-qwen-mcp")
+                || file.ends_with("light-qwen-mcp.exe")
+                || file.ends_with("launch.sh")
+            {
+                0o755
+            } else {
+                0o644
+            };
+            zip.start_file(
+                format!("{prefix}/{file}"),
+                SimpleFileOptions::default().unix_permissions(mode),
+            )?;
+            io::copy(&mut File::open(path)?, &mut zip)?;
+        }
+        zip.finish()?;
+    }
+    pending.as_file().sync_all()?;
+    pending.persist(&archive)?;
+    check::antigravity_archive(&stage, prefix, &files, &archive)?;
+
+    let unpacked = dist.join("light-qwen-cloud-antigravity");
+    if unpacked.exists() {
+        fs::remove_dir_all(&unpacked)?;
+    }
+    fs::rename(&stage, &unpacked)?;
+    println!(
+        "Antigravity plugin verified: {} and {} ({} files).",
+        unpacked.display(),
+        archive.display(),
+        files.len()
+    );
+    Ok(())
+}
+
 // Desktop and sidebar releases may move independently. Read the native
 // version from its own manifest so a plugin-only fix never relabels an app.
 fn desktop_version(root: &Path) -> Result<String> {
@@ -176,12 +325,19 @@ fn main() -> Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
     let option = match args.as_slice() {
         [] => "",
+        [a, b]
+            if (a == "--antigravity" && b == "--desktop")
+                || (a == "--desktop" && b == "--antigravity") =>
+        {
+            "--antigravity-desktop"
+        }
         [arg]
             if [
                 "--client-only",
                 "--host-only",
                 "--debug-helper",
                 "--archive-only",
+                "--antigravity",
                 "--desktop",
                 "--macos",
             ]
@@ -190,7 +346,7 @@ fn main() -> Result<()> {
             arg
         }
         _ => bail!(
-            "Usage: cargo run --manifest-path harness/pack/Cargo.toml -- [--client-only | --host-only | --debug-helper | --archive-only | --desktop | --macos]"
+            "Usage: cargo run --manifest-path harness/pack/Cargo.toml -- [--client-only | --host-only | --debug-helper | --archive-only | --antigravity | --desktop | --antigravity --desktop | --macos]"
         ),
     };
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -209,6 +365,24 @@ fn main() -> Result<()> {
     );
     let dist = root.join("dist");
     fs::create_dir_all(&dist)?;
+    if option == "--antigravity-desktop" {
+        let ver = desktop_version(root)?;
+        #[cfg(target_os = "macos")]
+        {
+            let temp = tempfile::tempdir_in(&dist)?;
+            macos::build_both(root, temp.path())?;
+            antigravity_with_stage(root, &dist, &ver, Some(temp.path()))?;
+            return macos::package_desktop_from(root, &dist, &ver, temp.path());
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            antigravity(root, &dist, &ver)?;
+            return desktop(root, &dist, &ver);
+        }
+    }
+    if option == "--antigravity" {
+        return antigravity(root, &dist, &desktop_version(root)?);
+    }
     if option == "--macos" {
         #[cfg(target_os = "macos")]
         macos::desktop(root, &dist, &desktop_version(root)?, true)?;
@@ -277,6 +451,24 @@ fn main() -> Result<()> {
     } else {
         "release"
     };
+    if option == "--antigravity-desktop" {
+        let ver = desktop_version(root)?;
+        #[cfg(target_os = "macos")]
+        {
+            let temp = tempfile::tempdir_in(&dist)?;
+            macos::build_both(root, temp.path())?;
+            antigravity_with_stage(root, &dist, &ver, Some(temp.path()))?;
+            return macos::package_desktop_from(root, &dist, &ver, temp.path());
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            antigravity(root, &dist, &ver)?;
+            return desktop(root, &dist, &ver);
+        }
+    }
+    if option == "--antigravity" {
+        return antigravity(root, &dist, &desktop_version(root)?);
+    }
     if option == "--macos" {
         #[cfg(target_os = "macos")]
         macos::helper(root, &folder.join(helper))?;

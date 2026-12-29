@@ -37,6 +37,7 @@ pub struct Snapshot {
     pub open_session_id: String,
     pub approval: Option<Approval>,
     pub undo: Option<Approval>,
+    pub undo_count: usize,
 }
 #[derive(Deserialize)]
 pub struct ThinkingOption {
@@ -59,6 +60,7 @@ pub struct Message {
     pub role: String,
     pub text: String,
     pub detail: String,
+    pub reasoning: String,
     pub at: i64,
 }
 #[derive(Default, Deserialize)]
@@ -66,6 +68,7 @@ pub struct Message {
 pub struct Usage {
     pub input: u64,
     pub output: u64,
+    pub cached: u64,
     pub requests: u64,
     pub unreported: u64,
 }

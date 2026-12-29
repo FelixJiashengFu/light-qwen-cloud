@@ -26,7 +26,7 @@ pub struct Controller {
     pub approval: Option<Approval>,
     pub revision: u64,
     pub warning: Option<String>,
-    last_edit: Option<Box<crate::actions::LastEdit>>,
+    edit_history: Vec<crate::actions::LastEdit>,
     active_turn: Option<(Instant, TurnReport)>,
     running: Option<Running>,
     streaming: bool,
@@ -35,6 +35,11 @@ pub struct Controller {
 
 impl Controller {
     pub fn open(store: Store, restore: bool) -> Result<Self> {
+        let access = Access::load(&store.root).unwrap_or_else(|_| Access::empty(&store.root));
+        Self::open_with_access(store, access, restore)
+    }
+
+    pub fn open_with_access(store: Store, access: Access, restore: bool) -> Result<Self> {
         let mut warning = None;
         let mut prefs = match store.preferences() {
             Ok(p) => p,
@@ -45,13 +50,6 @@ impl Controller {
         };
         prefs.projects.retain(|p| p.is_absolute());
         prefs.projects.truncate(12);
-        let access = match Access::load(&store.root) {
-            Ok(a) => a,
-            Err(e) => {
-                warning = Some(scrub_error(&e));
-                Access::empty(&store.root)
-            }
-        };
         let project = if restore && !prefs.without_project {
             prefs
                 .projects
@@ -72,7 +70,7 @@ impl Controller {
             approval: None,
             revision: 1,
             warning,
-            last_edit: None,
+            edit_history: Vec::new(),
             active_turn: None,
             running: None,
             streaming: false,
@@ -107,7 +105,7 @@ impl Controller {
         prefs.projects.truncate(12);
         self.store.save_preferences(&prefs)?;
         self.prefs = prefs;
-        self.last_edit = None;
+        self.edit_history.clear();
         self.chat = Conversation::new(Some(path), &self.prefs.model);
         self.history = history;
         self.touch();
@@ -122,7 +120,7 @@ impl Controller {
         self.store.save_preferences(&prefs)?;
         self.prefs = prefs;
         if self.chat.project.is_some() {
-            self.last_edit = None;
+            self.edit_history.clear();
             self.chat = Conversation::new(None, &self.prefs.model);
             self.history = history;
         }
@@ -170,7 +168,7 @@ impl Controller {
     pub fn new_chat(&mut self) -> Result<()> {
         self.idle()?;
         self.prefs.mode.reset_yolo();
-        self.last_edit = None;
+        self.edit_history.clear();
         self.chat = Conversation::new(self.chat.project.clone(), &self.prefs.model);
         self.touch();
         Ok(())
@@ -201,7 +199,7 @@ impl Controller {
             self.history
                 .sort_by_key(|s| std::cmp::Reverse((s.pinned, s.updated, s.id)));
         }
-        self.last_edit = None;
+        self.edit_history.clear();
         self.chat = copy;
         self.prefs.mode.reset_yolo();
         self.touch();
@@ -217,7 +215,7 @@ impl Controller {
             self.prefs.select_model(&c.model);
         }
         self.prefs.mode.reset_yolo();
-        self.last_edit = None;
+        self.edit_history.clear();
         self.chat = c;
         self.touch();
         Ok(())
@@ -230,7 +228,7 @@ impl Controller {
         );
         self.store.save(&c)?;
         self.prefs.mode.reset_yolo();
-        self.last_edit = None;
+        self.edit_history.clear();
         self.chat = c;
         self.refresh()
     }
@@ -348,7 +346,68 @@ impl Controller {
         Ok(())
     }
     pub fn undo_preview(&self) -> Option<&Approval> {
-        self.last_edit.as_ref().map(|edit| &edit.preview)
+        self.edit_history.last().map(|edit| &edit.preview)
+    }
+
+    pub fn undo_count(&self) -> usize {
+        self.edit_history.len()
+    }
+
+    pub fn last_user_prompt(&self) -> Option<&str> {
+        self.chat
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.role == Role::User && !m.text.trim().is_empty())
+            .map(|m| m.text.as_str())
+    }
+
+    pub fn project_instructions(&self) -> Option<crate::instructions::ProjectInstructions> {
+        self.chat
+            .project
+            .as_deref()
+            .and_then(crate::instructions::discover)
+    }
+
+    pub fn git_summary(&self) -> Option<crate::actions::GitSummary> {
+        self.chat
+            .project
+            .as_deref()
+            .and_then(crate::actions::git_summary)
+    }
+
+    pub fn set_template(&mut self, id: Option<&str>, name: &str, text: &str) -> Result<()> {
+        self.idle()?;
+        let mut p = self.prefs.clone();
+        let clean_name = name.trim();
+        let clean_text = text.trim();
+        ensure!(
+            !clean_name.is_empty() && !clean_text.is_empty(),
+            "模板名称和内容不能为空。"
+        );
+        let tpl_id = id
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
+        if let Some(existing) = p.templates.iter_mut().find(|t| t.id == tpl_id) {
+            existing.name = clean_name.to_owned();
+            existing.text = clean_text.to_owned();
+        } else {
+            p.templates.push(crate::model::PromptTemplate {
+                id: tpl_id,
+                name: clean_name.to_owned(),
+                text: clean_text.to_owned(),
+            });
+        }
+        p.validate()?;
+        self.settings(p)
+    }
+
+    pub fn remove_template(&mut self, id: &str) -> Result<()> {
+        self.idle()?;
+        let mut p = self.prefs.clone();
+        p.templates.retain(|t| t.id != id);
+        self.settings(p)
     }
 
     /// Called only from a dedicated local confirmation, never from a model tool.
@@ -359,14 +418,14 @@ impl Controller {
             "当前权限不允许写入，请先切换到逐项确认。"
         );
         let edit = self
-            .last_edit
-            .as_ref()
+            .edit_history
+            .last()
             .context("此对话没有可撤销的替换。")?;
         ensure!(edit.preview.id == id, "撤销预览已过期，请重新确认。");
         let project = self.chat.project.as_deref().context("请先选择项目。")?;
         edit.restore(project)?;
         let label = format!("已{}", edit.preview.label);
-        self.last_edit = None;
+        self.edit_history.pop();
         self.chat.messages.push(Message::new(Role::Tool, label));
         if let Err(err) = self.persist() {
             self.warning = Some(scrub_error(&err));
@@ -391,15 +450,29 @@ impl Controller {
             && let Some(last) = self.chat.messages.last_mut()
         {
             last.text = redact(&last.text);
+            if !last.reasoning.is_empty() {
+                last.reasoning = redact(&last.reasoning);
+            }
         }
         self.streaming = false;
     }
-    fn handle(&mut self, event: Event) {
+    pub(crate) fn handle(&mut self, event: Event) {
         self.touch();
         match event {
             Event::Status(s) => {
                 if !self.stopping {
                     self.status = s
+                }
+            }
+            Event::Reasoning(s) => {
+                if !self.streaming {
+                    self.chat.messages.push(Message::new(Role::Assistant, ""));
+                    self.streaming = true;
+                }
+                if let Some(last) = self.chat.messages.last_mut()
+                    && last.reasoning.len() < 64_000
+                {
+                    last.reasoning.push_str(&s);
                 }
             }
             Event::Text(s) => {
@@ -419,7 +492,12 @@ impl Controller {
                     report.usage.add(u);
                 }
             }
-            Event::Edited(edit) => self.last_edit = Some(edit),
+            Event::Edited(edit) => {
+                if self.edit_history.len() >= 16 {
+                    self.edit_history.remove(0);
+                }
+                self.edit_history.push(*edit);
+            }
             Event::Ask(card) => {
                 if !self.stopping {
                     self.status = if card.question {
@@ -521,6 +599,7 @@ mod tests {
             app.handle(Event::Usage(Usage {
                 input: 10,
                 output: 3,
+                cached: 0,
                 requests: 1,
                 unreported: 0,
             }));

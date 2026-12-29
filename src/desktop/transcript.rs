@@ -25,6 +25,7 @@ pub(super) struct Navigation {
 pub(super) enum Interaction {
     Quote(String),
     Branch(usize),
+    RetryLast,
 }
 
 impl Navigation {
@@ -137,7 +138,15 @@ pub(super) fn draw(
                             Role::User => user(ui, c, m, i, &mut action),
                             Role::Assistant => assistant(ui, c, logo, m, i, &mut action),
                             Role::Tool => tool(ui, c, m),
-                            Role::Notice => notice(ui, c, &m.text),
+                            Role::Notice => notice(
+                                ui,
+                                c,
+                                &m.text,
+                                !busy
+                                    && i + 1 == chat.messages.len()
+                                    && chat.messages.iter().any(|x| x.role == Role::User),
+                                &mut action,
+                            ),
                         });
                         let area = row.response.rect;
                         if let Some((_, align)) = target {
@@ -459,7 +468,7 @@ fn tool(ui: &mut Ui, c: Palette, m: &Message) {
     }
 }
 
-fn notice(ui: &mut Ui, c: Palette, text: &str) {
+fn notice(ui: &mut Ui, c: Palette, text: &str, can_retry: bool, out: &mut Option<Interaction>) {
     let tone = if text.contains("已停止") || text.contains("中止") {
         c.hint
     } else {
@@ -478,6 +487,20 @@ fn notice(ui: &mut Ui, c: Palette, text: &str) {
                     .wrap()
                     .selectable(true),
             );
+            if can_retry {
+                ui.add_space(4.);
+                let (r, _) = ui.allocate_exact_size(vec2(96., 28.), Sense::hover());
+                if paint::button(
+                    ui,
+                    c,
+                    r,
+                    "重试上条",
+                    Some(Glyph::Refresh),
+                    paint::Kind::Border,
+                ) {
+                    *out = Some(Interaction::RetryLast);
+                }
+            }
         });
 }
 
@@ -605,6 +628,59 @@ fn assistant(
     quote: &mut Option<Interaction>,
 ) {
     toolbar(ui, c, m, index, quote, Some(logo));
+    if !m.reasoning.trim().is_empty() {
+        let open_id = ui.scope_id().with("reasoning-open");
+        let mut open = ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
+        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.), Sense::hover());
+        let resp = paint::hit(ui, r, "reasoning-toggle").on_hover_text("展开或收起思考过程");
+        if resp.clicked() {
+            open = !open;
+            ui.data_mut(|d| d.insert_temp(open_id, open));
+        }
+        paint::paint_box(
+            ui.painter(),
+            r,
+            7,
+            if resp.hovered() { c.hover } else { c.rail },
+            Color32::TRANSPARENT,
+        );
+        paint::symbol(
+            ui.painter(),
+            if open { Glyph::Chevron } else { Glyph::Right },
+            r.left_center() + vec2(15., 0.),
+            13.,
+            c.soft,
+        );
+        paint::clipped(
+            ui.painter(),
+            Rect::from_min_size(
+                pos2(r.left() + 28., r.top()),
+                vec2((r.width() - 36.).max(0.), r.height()),
+            ),
+            &format!("思考过程  ·  {} 字", m.reasoning.chars().count()),
+            12.5,
+            false,
+            c.hint,
+        );
+        if open {
+            Frame::new()
+                .fill(c.rail)
+                .inner_margin(Margin::symmetric(12, 8))
+                .corner_radius(8)
+                .stroke(Stroke::new(1., c.edge))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let mut fmt = TextFormat::simple(font(13., false), c.hint);
+                    fmt.line_height = Some(20.);
+                    ui.add(
+                        Label::new(LayoutJob::simple_format(m.reasoning.clone(), fmt))
+                            .wrap()
+                            .selectable(true),
+                    );
+                });
+        }
+        ui.add_space(4.);
+    }
     type Cache = FrameCache<Arc<Vec<Block>>, Parse>;
     let parsed = ui.memory_mut(|mem| {
         mem.caches

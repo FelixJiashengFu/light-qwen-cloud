@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="96" height="96" viewBox="0 0 1000 1000">
+  <defs>
+    <linearGradient id="lqc-glint" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="693" y2="1180">
+      <stop stop-color="#9458ff"/>
+      <stop offset="1" stop-color="#4131d3"/>
+    </linearGradient>
+  </defs>
+  <rect x="6" y="6" width="988" height="988" rx="244" fill="url(#lqc-glint)"/>
+  <path fill="#fff" d="M557.6 181.8A317 317 0 1 0 776.9 400.1A170 170 0 0 1 616.7 378.2A181 181 0 1 1 580.2 341.9A170 170 0 0 1 557.6 181.8Z"/>
+  <path stroke="#fff" stroke-linecap="round" stroke-width="126" d="M541 570 746 760"/>
+  <path fill="#fff" d="M718 72Q718 243 880 243Q718 243 718 414Q718 243 556 243Q718 243 718 72Z"/>
+</svg>

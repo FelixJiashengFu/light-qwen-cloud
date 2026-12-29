@@ -132,10 +132,19 @@ impl Desktop {
                 true,
                 c.ink,
             );
+            let sub_meta = if let Some(git) =
+                path.and_then(|p| light_qwen_cloud::actions::git_summary(p))
+                && !git.branch.is_empty()
+            {
+                let dirty_mark = if git.dirty { " *" } else { "" };
+                format!("{}{dirty_mark} · {}", git.branch, display)
+            } else {
+                display.clone()
+            };
             clipped(
                 ui.painter(),
                 rect(x + 39., y + 40., wide - 62., 20.),
-                &display,
+                &sub_meta,
                 11.5,
                 false,
                 c.soft,
