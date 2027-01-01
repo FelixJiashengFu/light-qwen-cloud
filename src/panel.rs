@@ -6,6 +6,7 @@ use crate::{
     cloud::scrub_error,
     controller::Controller,
     model::{HistoryScope, MODELS, Mode, Role, Thinking, now, short},
+    storage::workspace,
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
@@ -60,6 +61,10 @@ impl Panel {
     pub fn bind_session_workspace(&mut self, session: &str, path: &Path) -> Result<()> {
         ensure!(session.len() <= 512, "会话编号无效。");
         let previous = self.controller.chat.project.clone();
+        // Naming the project that is already open must work during a turn too.
+        if self.session == session && previous.is_some() && previous == Some(workspace(path)?) {
+            return Ok(());
+        }
         self.controller.project(path)?;
         if self.session != session && previous == self.controller.chat.project {
             self.controller.new_chat()?;
@@ -102,6 +107,7 @@ impl Panel {
                 "at": m.at,
                 "detail": detail,
                 "reasoning": reasoning,
+                "reply": m.reply,
             }));
         }
         if messages.len() < chat.messages.len() {
@@ -388,18 +394,22 @@ impl Panel {
                     .as_deref()
                     .context("请先选择项目文件夹。")?;
                 let git = crate::git::summary(project);
-                let diff_path = v["path"].as_str();
                 let staged = v["staged"].as_bool().unwrap_or(false);
-                let diff = if git.is_some() {
-                    crate::git::diff_text(project, diff_path, staged)
-                        .unwrap_or_else(|e| format!("（{}）", scrub_error(&e)))
-                } else {
-                    String::new()
-                };
-                return Ok(json!({"ok": true, "git": git, "diff": diff}));
+                let (diff, error) =
+                    if git.is_some() || project.ancestors().any(|dir| dir.join(".git").exists()) {
+                        match crate::git::diff_text(project, v["path"].as_str(), staged) {
+                            // A note for the model, in brackets, instead of a diff.
+                            Ok(text) if text.starts_with('（') => (String::new(), None),
+                            Ok(text) => (text, None),
+                            Err(e) => (String::new(), Some(scrub_error(&e))),
+                        }
+                    } else {
+                        (String::new(), None)
+                    };
+                return Ok(json!({"ok": true, "git": git, "diff": diff, "diffError": error}));
             }
             "browse_dirs" => {
-                return Ok(browse_dirs(v["path"].as_str()));
+                return Ok(browse_dirs(v["path"].as_str(), v["typed"] == true));
             }
             "save_draft" => {
                 let text = v["text"].as_str().unwrap_or("");
@@ -633,26 +643,101 @@ impl Panel {
     }
 }
 
-fn browse_dirs(start: Option<&str>) -> Value {
-    let fallback = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    let candidate = start
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| fallback.clone());
-    let current = match dunce::canonicalize(&candidate) {
-        Ok(p) if p.is_dir() => p,
-        _ => match dunce::canonicalize(&fallback) {
-            Ok(p) => p,
-            Err(_) => return json!({"ok": false, "error": "无法读取目录。"}),
+/// Stands for the list of drives, one level above `C:\`.
+#[cfg(windows)]
+const DRIVES: &str = "::drives";
+const MAX_FOLDERS: usize = 400;
+
+/// Only asks which letters are in use. Opening a disconnected network drive
+/// could take many seconds.
+#[cfg(windows)]
+fn drives() -> Vec<Value> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        safe fn GetLogicalDrives() -> u32;
+    }
+    let used = GetLogicalDrives();
+    ('A'..='Z')
+        .enumerate()
+        .filter(|(bit, _)| used & (1 << bit) != 0)
+        .map(|(_, letter)| format!("{letter}:\\"))
+        .map(|path| json!({"name": path, "path": path}))
+        .collect()
+}
+
+/// Folders of the system itself, such as the recycle bin.
+fn system_folder(entry: &std::fs::DirEntry, name: &str) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const HIDDEN_AND_SYSTEM: u32 = 0x2 | 0x4;
+        name.starts_with('$')
+            || entry
+                .metadata()
+                .is_ok_and(|m| m.file_attributes() & HIDDEN_AND_SYSTEM == HIDDEN_AND_SYSTEM)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (entry, name);
+        false
+    }
+}
+
+/// A `typed` path that does not exist is an error. Otherwise, for example when
+/// the last project was moved, browsing starts in the home folder.
+fn browse_dirs(start: Option<&str>, typed: bool) -> Value {
+    // Explorer copies paths in quotes.
+    let start = start
+        .map(|s| s.trim().trim_matches('"'))
+        .filter(|s| !s.is_empty());
+    #[cfg(windows)]
+    if start == Some(DRIVES) {
+        return json!({
+            "ok": true,
+            "current": "",
+            "parent": null,
+            "selectable": false,
+            "entries": drives(),
+            "more": false,
+        });
+    }
+    let home = std::env::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    let wanted = match start {
+        None => home.clone(),
+        Some(s) => match s.strip_prefix('~') {
+            Some(rest) if rest.is_empty() || rest.starts_with(['/', '\\']) => {
+                home.join(rest.trim_start_matches(['/', '\\']))
+            }
+            // `D:` alone would mean the working directory on that drive.
+            _ if cfg!(windows) && s.len() == 2 && s.ends_with(':') => {
+                PathBuf::from(format!("{s}\\"))
+            }
+            _ => PathBuf::from(s),
+        },
+    };
+    let open = |path: &Path| {
+        dunce::canonicalize(path)
+            .ok()
+            .filter(|p| path.is_absolute() && p.is_dir())
+    };
+    let current = match open(&wanted) {
+        Some(path) => path,
+        None if typed => {
+            return json!({"ok": false, "error": "找不到这个文件夹，请检查路径。"});
+        }
+        None => match open(&home) {
+            Some(path) => path,
+            None => return json!({"ok": false, "error": "无法读取目录。"}),
         },
     };
     let parent = current.parent().and_then(Path::to_str).map(str::to_owned);
+    // A whole drive cannot be a project, so its root is only a way through.
+    let selectable = parent.is_some();
+    #[cfg(windows)]
+    let parent = parent.or_else(|| Some(DRIVES.to_owned()));
     let mut entries = Vec::new();
     if let Ok(read_dir) = std::fs::read_dir(&current) {
-        for entry in read_dir.take(500).flatten() {
+        for entry in read_dir.take(20_000).flatten() {
             let Ok(ft) = entry.file_type() else { continue };
             if !ft.is_dir() || ft.is_symlink() {
                 continue;
@@ -660,7 +745,10 @@ fn browse_dirs(start: Option<&str>) -> Value {
             let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
                 continue;
             };
-            if name.starts_with('.') || name.chars().any(char::is_control) {
+            if name.starts_with('.')
+                || name.chars().any(char::is_control)
+                || system_folder(&entry, &name)
+            {
                 continue;
             }
             if let Some(full) = entry.path().to_str() {
@@ -669,16 +757,19 @@ fn browse_dirs(start: Option<&str>) -> Value {
         }
     }
     entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let more = entries.len() > MAX_FOLDERS;
     let out: Vec<Value> = entries
         .into_iter()
-        .take(200)
+        .take(MAX_FOLDERS)
         .map(|(_, name, path)| json!({"name": name, "path": path}))
         .collect();
     json!({
         "ok": true,
         "current": current.to_str().unwrap_or(""),
         "parent": parent,
+        "selectable": selectable,
         "entries": out,
+        "more": more,
     })
 }
 
@@ -988,6 +1079,139 @@ mod tests {
         let dirs = panel.handle(&bind(json!({"action":"browse_dirs","path":root})))?;
         assert_eq!(dirs["ok"], true);
         let _ = Event::EndText;
+        Ok(())
+    }
+
+    #[test]
+    fn folders_can_be_typed_and_browsed_across_drives() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = dunce::canonicalize(tmp.path())?;
+        for name in ["beta", "Alpha", "$RECYCLE.BIN", ".hidden"] {
+            std::fs::create_dir(root.join(name))?;
+        }
+        std::fs::write(root.join("file.txt"), "")?;
+        let text = root.to_str().unwrap();
+        let names = |v: &Value| -> Vec<String> {
+            v["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| e["name"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        for typed in [text.to_owned(), format!("  \"{text}\" ")] {
+            let v = browse_dirs(Some(&typed), true);
+            assert_eq!((&v["ok"], &v["current"]), (&json!(true), &json!(text)));
+            assert_eq!(
+                (&v["selectable"], &v["more"]),
+                (&json!(true), &json!(false))
+            );
+            let mut expected = vec!["Alpha", "beta"];
+            if !cfg!(windows) {
+                expected.insert(0, "$RECYCLE.BIN");
+            }
+            assert_eq!(names(&v), expected);
+        }
+        let missing = root.join("missing");
+        for bad in [missing.to_str().unwrap(), "beta", "./beta"] {
+            let typed = browse_dirs(Some(bad), true);
+            assert!(typed["error"].as_str().unwrap().contains("找不到"));
+            // A project that was moved away still leaves a place to start from.
+            assert_eq!(browse_dirs(Some(bad), false)["ok"], true);
+        }
+        assert_eq!(browse_dirs(Some("~"), true), browse_dirs(None, false));
+
+        // Going up from any folder reaches a root that cannot be a project.
+        let mut at = browse_dirs(Some(text), false);
+        for _ in 0..40 {
+            if at["selectable"] == false {
+                break;
+            }
+            at = browse_dirs(at["parent"].as_str(), false);
+        }
+        assert_eq!(at["selectable"], false);
+        if cfg!(windows) {
+            assert!(names(&at).iter().all(|n| !n.starts_with('$')));
+            let drive = at["current"].clone();
+            let list = browse_dirs(at["parent"].as_str(), false);
+            assert_eq!(
+                (&list["selectable"], &list["parent"]),
+                (&json!(false), &Value::Null)
+            );
+            let entries = list["entries"].as_array().unwrap();
+            assert!(entries.iter().any(|e| e["path"] == drive), "{list} {drive}");
+            let short = drive.as_str().unwrap().trim_end_matches('\\');
+            assert_eq!(browse_dirs(Some(short), true)["current"], drive);
+        } else {
+            assert_eq!(at["parent"], Value::Null);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn git_problems_are_reported_apart_from_the_diff() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = dunce::canonicalize(tmp.path())?;
+        let project = root.join("项目");
+        std::fs::create_dir(&project)?;
+        let mut panel = Panel::new(Controller::open(Store::at(root.join("db"))?, false)?);
+        panel.handle(&json!({"action":"workspace","path":project,"sessionId":"g"}))?;
+        let id = panel.controller.chat.id;
+        let mut status = |staged: bool, path: &str| {
+            panel.handle(&json!({
+                "action":"git_status","staged":staged,"path":path,
+                "expectedSessionId":"g","expectedConversationId":id
+            }))
+        };
+        // Most chat folders are not repositories. That is not an error.
+        let plain = status(false, "")?;
+        assert_eq!(
+            plain,
+            json!({"ok":true,"git":null,"diff":"","diffError":null})
+        );
+
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(&project)
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                ])
+                .args(["-c", "commit.gpgsign=false", "-c", "core.autocrlf=false"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::write(project.join("a.txt"), "one\n")?;
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "first"]);
+        // Nothing to show must not look like a diff line.
+        let clean = status(false, "")?;
+        assert_eq!(
+            (&clean["diff"], &clean["diffError"]),
+            (&json!(""), &Value::Null)
+        );
+        assert_eq!(clean["git"]["branch"], "main");
+        std::fs::write(project.join("a.txt"), "two\n")?;
+        let changed = status(false, "")?;
+        assert!(changed["diff"].as_str().unwrap().contains("+two"));
+        assert_eq!(status(true, "")?["diff"], "");
+        // One refused file leaves the summary in place.
+        let refused = status(false, ".env")?;
+        assert_eq!(
+            (&refused["diff"], &refused["git"]["branch"]),
+            (&json!(""), &json!("main"))
+        );
+        assert!(!refused["diffError"].as_str().unwrap().is_empty());
+        // A folder Git cannot read is not reported as "no repository".
+        std::fs::write(project.join(".git/config"), "[broken\n")?;
+        let broken = status(false, "")?;
+        assert_eq!(broken["git"], Value::Null);
+        assert!(!broken["diffError"].as_str().unwrap().is_empty());
         Ok(())
     }
 }
