@@ -40,6 +40,8 @@ pub(super) struct Drafts {
     /// The most recently edited draft comes last.
     items: Vec<Draft>,
     changed: Option<Instant>,
+    /// The last write failed. The next edit or the exit tries again.
+    unsaved: bool,
 }
 
 impl Drafts {
@@ -48,7 +50,7 @@ impl Drafts {
         Self {
             items: read(&file).unwrap_or_default(),
             file: Some(file),
-            changed: None,
+            ..Self::default()
         }
     }
     pub fn get(&self, place: &Place) -> String {
@@ -88,7 +90,7 @@ impl Drafts {
         self.changed.map(|at| PAUSE.saturating_sub(at.elapsed()))
     }
     pub fn save(&mut self) -> anyhow::Result<()> {
-        if self.changed.take().is_none() {
+        if self.changed.take().is_none() && !self.unsaved {
             return Ok(());
         }
         let Some(file) = &self.file else {
@@ -97,14 +99,17 @@ impl Drafts {
         let mut room = MAX_BYTES;
         let mut kept = Vec::new();
         for d in self.items.iter().rev().filter(|d| storable(d)) {
+            // One very long text must not push out all the others.
             let Some(left) = room.checked_sub(d.text.len()) else {
-                break;
+                continue;
             };
             room = left;
             kept.push(d);
         }
         kept.reverse();
-        atomic_write(file, &serde_json::to_vec(&kept)?)
+        let result = atomic_write(file, &serde_json::to_vec(&kept)?);
+        self.unsaved = result.is_err();
+        result
     }
 }
 
@@ -193,6 +198,39 @@ mod tests {
         assert_eq!(d.get(&places[0]), "");
         assert_eq!(d.get(&places[5]), "草稿 5");
         assert_eq!(d.get(&places[MAX_DRAFTS + 4]), "草稿 54");
+    }
+
+    #[test]
+    fn a_very_long_text_does_not_push_out_the_others() {
+        let temp = tempfile::tempdir().unwrap();
+        let (old, new) = (Place::Chat(Uuid::new_v4()), Place::Chat(Uuid::new_v4()));
+        let mut d = Drafts::load(temp.path());
+        d.put(&old, "较早的草稿");
+        d.put(&Place::New(None), &"x".repeat(MAX_BYTES + 1));
+        d.put(&new, "较新的草稿");
+        d.save().unwrap();
+        let back = Drafts::load(temp.path());
+        assert_eq!(back.get(&old), "较早的草稿");
+        assert_eq!(back.get(&new), "较新的草稿");
+    }
+
+    #[test]
+    fn a_failed_write_is_repeated_later() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("drafts.json");
+        // A folder with this name stands for a file that cannot be replaced.
+        std::fs::create_dir(&file).unwrap();
+        std::fs::write(file.join("占用"), "").unwrap();
+        let place = Place::New(None);
+        let mut d = Drafts::load(temp.path());
+        d.put(&place, "还没发送");
+        assert!(d.save().is_err());
+        // Not on a timer, which would bring back an error that was closed.
+        assert!(d.due().is_none());
+        assert!(d.save().is_err());
+        std::fs::remove_dir_all(&file).unwrap();
+        d.save().unwrap();
+        assert_eq!(Drafts::load(temp.path()).get(&place), "还没发送");
     }
 
     #[test]
