@@ -21,11 +21,12 @@ js-sys = "=0.3.107"
 wasm-bindgen = "=0.2.130"
 wasm-bindgen-futures = "=0.4.80"
 web-sys = { version = "=0.3.107", features = [
-    "AbortController", "AbortSignal", "Clipboard", "Document", "DocumentFragment", "Element",
-    "Event", "EventTarget", "Headers", "HtmlElement", "HtmlHeadElement", "HtmlInputElement",
+    "AbortController", "AbortSignal", "Blob", "BlobPropertyBag", "CharacterData", "Clipboard",
+    "Document", "DocumentFragment", "Element", "Event", "EventTarget", "FocusOptions", "Headers",
+    "HtmlAnchorElement", "HtmlElement", "HtmlHeadElement", "HtmlInputElement",
     "HtmlSelectElement", "HtmlTextAreaElement", "KeyboardEvent", "Location", "Navigator", "Node",
-    "RequestCache", "RequestCredentials", "RequestInit", "RequestMode", "RequestRedirect",
-    "Response", "Window", "console"
+    "NodeList", "RequestCache", "RequestCredentials", "RequestInit", "RequestMode",
+    "RequestRedirect", "Response", "Url", "Window", "console"
 ] }
 
 [profile.release]

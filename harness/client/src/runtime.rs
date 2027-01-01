@@ -1,5 +1,7 @@
 //! Single-flight polling with a mutation barrier. GETs are deliberately
 //! avoided so browser caches and speculative prefetch cannot obtain sessions.
+//! Lookups, such as a file preview, run beside both: they change nothing, and
+//! only the latest one is shown.
 use crate::{
     binding,
     model::{Reply, Snapshot},
@@ -25,7 +27,12 @@ pub struct Runtime {
     pub snapshot: RefCell<Option<Rc<Snapshot>>>,
     pub waiting: Cell<bool>,
     pub error: RefCell<String>,
+    /// Editor text by conversation. An empty entry is known to be empty.
     pub drafts: RefCell<std::collections::HashMap<String, String>>,
+    /// The error came from a poll, so the next good poll removes it.
+    poll_failed: Cell<bool>,
+    looking: RefCell<Option<AbortController>>,
+    look_seq: Cell<u64>,
     views: RefCell<Vec<Weak<View>>>,
     timer: RefCell<Option<Timer>>,
     inflight: RefCell<Option<AbortController>>,
@@ -42,6 +49,9 @@ impl Runtime {
             waiting: Cell::new(false),
             error: RefCell::default(),
             drafts: RefCell::default(),
+            poll_failed: Cell::new(false),
+            looking: RefCell::default(),
+            look_seq: Cell::new(0),
             views: RefCell::default(),
             timer: RefCell::default(),
             inflight: RefCell::default(),
@@ -76,8 +86,10 @@ impl Runtime {
         {
             win.clear_interval_with_handle(id)
         }
-        if let Some(abort) = self.inflight.borrow_mut().take() {
-            abort.abort()
+        for slot in [&self.inflight, &self.looking] {
+            if let Some(abort) = slot.borrow_mut().take() {
+                abort.abort()
+            }
         }
         self.views.borrow_mut().clear();
         self.drafts.borrow_mut().clear();
@@ -112,13 +124,20 @@ impl Runtime {
     }
     pub fn fail(&self, error: &str) {
         *self.error.borrow_mut() = error.into();
+        self.poll_failed.set(false);
         self.paint();
     }
     fn tick(self: &Rc<Self>) {
-        if self.closed.get() || self.inflight.borrow().is_some() {
+        if self.closed.get() {
             return;
         }
         let views = self.live();
+        for v in &views {
+            v.pulse(self)
+        }
+        if self.inflight.borrow().is_some() {
+            return;
+        }
         if views.is_empty() {
             return;
         }
@@ -153,24 +172,95 @@ impl Runtime {
             if let Some(s) = snap.as_deref()
                 && !s.version.is_empty()
                 && s.open_seq <= self.opened.get()
-                && !self.error.borrow().starts_with("无法连接")
+                && !self.poll_failed.get()
             {
                 request["ifVersion"] = json!(s.version);
             }
-            self.request(None, request);
+            self.request(None, request, None);
         }
     }
     pub fn act(self: &Rc<Self>, view: &Rc<View>, mut payload: Value) {
         let Some(current) = self.snapshot.borrow().clone() else {
             return;
         };
-        if payload["action"] != "workspace" && current.foreign(&view.session) {
+        if self.waiting.get() || payload["action"] != "workspace" && current.foreign(&view.session)
+        {
             return;
         }
         current.bind(&mut payload);
-        self.request(Some(Rc::downgrade(view)), payload)
+        // The helper files a draft under its current conversation, so text
+        // that is not stored yet has to arrive before the switch.
+        let leaving = matches!(
+            payload["action"].as_str(),
+            Some("workspace" | "detach_project" | "new" | "resume" | "fork" | "import_run")
+        );
+        let draft = leaving.then(|| view.unsaved_draft(&current)).flatten();
+        self.request(Some(Rc::downgrade(view)), payload, draft)
     }
-    fn request(self: &Rc<Self>, source: Option<Weak<View>>, body: Value) {
+    /// Read data that only this view shows.
+    pub fn lookup(self: &Rc<Self>, view: &Rc<View>, mut payload: Value) {
+        let Some(current) = self.snapshot.borrow().clone() else {
+            return;
+        };
+        if self.closed.get() || current.foreign(&view.session) {
+            return;
+        }
+        let Ok(controller) = AbortController::new() else {
+            self.fail("浏览器不支持请求取消。");
+            return;
+        };
+        current.bind(&mut payload);
+        if let Some(prev) = self.looking.replace(Some(controller.clone())) {
+            prev.abort();
+        }
+        let seq = self.look_seq.get().wrapping_add(1);
+        self.look_seq.set(seq);
+        self.fail("");
+        let app = Rc::clone(self);
+        let source = Rc::downgrade(view);
+        let key = view.current();
+        spawn_local(async move {
+            let outcome = rpc(&payload, &controller).await;
+            if app.closed.get() || seq != app.look_seq.get() {
+                return;
+            }
+            app.looking.borrow_mut().take();
+            // An answer for a conversation that has left the screen is moot.
+            let Some(view) = source.upgrade().filter(|v| v.current() == key) else {
+                return;
+            };
+            match outcome {
+                Ok(reply) if reply.ok => {
+                    view.found(&app, &payload, reply);
+                    app.paint();
+                }
+                Ok(reply) => app.fail(&explain(&reply.error)),
+                Err(_) => app.fail("未能读取，请重试。"),
+            }
+        });
+    }
+    pub fn looking(&self) -> bool {
+        self.looking.borrow().is_some()
+    }
+    pub fn stop_looking(&self) {
+        self.look_seq.set(self.look_seq.get().wrapping_add(1));
+        if let Some(prev) = self.looking.borrow_mut().take() {
+            prev.abort();
+        }
+    }
+    /// Store a draft in passing. The text also stays in the editor, so a
+    /// failure needs no message.
+    pub fn store_draft(&self, draft: Value) {
+        if self.closed.get() {
+            return;
+        }
+        spawn_local(async move {
+            if let Ok(controller) = AbortController::new() {
+                let _ = rpc(&draft, &controller).await;
+            }
+        });
+    }
+    fn request(self: &Rc<Self>, source: Option<Weak<View>>, body: Value, draft: Option<Value>) {
         if self.closed.get() || self.waiting.get() {
             return;
         }
@@ -183,6 +273,7 @@ impl Runtime {
         if mutation {
             self.waiting.set(true);
             self.error.borrow_mut().clear();
+            self.stop_looking();
         }
         // A user action preempts a stale poll, never another user action.
         if let Some(prev) = self.inflight.replace(Some(controller.clone())) {
@@ -199,13 +290,18 @@ impl Runtime {
             .as_ref()
             .and_then(Weak::upgrade)
             .map(|view| view.current());
-        let sent = if action == "send" {
-            body["text"].as_str().unwrap_or("").to_owned()
+        // Only the request itself may hold the secret.
+        let sent = if action == "key" {
+            json!({"action":action})
         } else {
-            String::new()
+            body.clone()
         };
         spawn_local(async move {
-            let outcome = rpc(body, &controller).await;
+            if let Some(draft) = draft {
+                let _ = rpc(&draft, &controller).await;
+            }
+            let outcome = rpc(&body, &controller).await;
+            drop(body);
             if app.closed.get() || seq != app.seq.get() {
                 return;
             }
@@ -234,7 +330,7 @@ impl Runtime {
                             p.revision > s.revision && p.conversation_id == s.conversation_id
                         });
                     if !stale {
-                        if app.error.borrow().starts_with("无法连接") || mutation {
+                        if app.poll_failed.replace(false) || mutation {
                             app.error.borrow_mut().clear()
                         }
                         let destination = if s.open_session_id.is_empty() {
@@ -254,6 +350,7 @@ impl Runtime {
                         }
                         let first = old.as_ref().is_none_or(|p| {
                             p.conversation_id != s.conversation_id
+                                || p.version != s.version
                                 || p.revision != s.revision
                                 || p.session_id != s.session_id
                         });
@@ -269,14 +366,16 @@ impl Runtime {
                         if let Some(target) = source.and_then(|v| v.upgrade())
                             && (action != "send" || sent_key.as_ref() == Some(&target.current()))
                         {
-                            target.accepted(&action, &sent, editor_text);
+                            target.accepted(&sent, editor_text);
                         }
                         if action == "send"
                             && let Some(k) = sent_key
                         {
                             let mut drafts = app.drafts.borrow_mut();
-                            if drafts.get(&k) == Some(&sent) {
-                                drafts.remove(&k);
+                            if let Some(text) = drafts.get_mut(&k)
+                                && sent["text"] == text.as_str()
+                            {
+                                text.clear();
                             }
                         }
                         if open && binding::open(&app.ctx).is_err() {
@@ -287,14 +386,11 @@ impl Runtime {
                 Ok(reply) => {
                     let error = if action == "key" {
                         "未能应用密钥，请检查当前项目和插件版本，稍后重试。".into()
-                    } else if reply.error.is_empty()
-                        || crate::plan_key::contains_plan_key(&reply.error)
-                    {
-                        "操作未完成，请重试。".into()
                     } else {
-                        reply.error.chars().take(500).collect()
+                        explain(&reply.error)
                     };
                     app.error.replace(error);
+                    app.poll_failed.set(!mutation);
                 }
                 Err(_) => {
                     app.error.replace(if mutation {
@@ -302,6 +398,7 @@ impl Runtime {
                     } else {
                         "无法连接本机插件，正在重试。".into()
                     });
+                    app.poll_failed.set(!mutation);
                 }
             }
             app.paint();
@@ -312,9 +409,17 @@ impl Runtime {
     }
 }
 
+fn explain(error: &str) -> String {
+    if error.is_empty() || crate::plan_key::contains_plan_key(error) {
+        "操作未完成，请重试。".into()
+    } else {
+        error.chars().take(500).collect()
+    }
+}
+
 /// Authorization is enforced by the owner-only Harness route. The secret is
 /// sent once to the local helper and never appears in a URL or state response.
-async fn rpc(body: Value, controller: &AbortController) -> Result<Reply, JsValue> {
+async fn rpc(body: &Value, controller: &AbortController) -> Result<Reply, JsValue> {
     let win = web_sys::window().ok_or(JsValue::UNDEFINED)?;
     let headers = Headers::new()?;
     headers.set("content-type", "application/json")?;
@@ -332,7 +437,6 @@ async fn rpc(body: Value, controller: &AbortController) -> Result<Reply, JsValue
     request.set_redirect(RequestRedirect::Error);
     request.set_signal(Some(&controller.signal()));
     request.set_body_opt_str(Some(&body.to_string()));
-    drop(body);
     let stop = controller.clone();
     let on_timeout = Closure::<dyn FnMut()>::new(move || stop.abort());
     let id = win.set_timeout_with_callback_and_timeout_and_arguments_0(
