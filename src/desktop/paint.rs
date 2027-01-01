@@ -637,14 +637,56 @@ pub fn symbol(p: &Painter, g: Glyph, at: Pos2, size: f32, col: Color32) {
     }
 }
 
-pub fn hit(ui: &mut Ui, r: Rect, id: impl std::hash::Hash + std::fmt::Debug) -> Response {
-    ui.interact(r, ui.scope_id().with(id), Sense::click())
-        .on_hover_cursor(CursorIcon::PointingHand)
+/// A clickable area. `name` is what a screen reader announces, because
+/// painted text is not part of the accessibility tree.
+pub fn hit(
+    ui: &mut Ui,
+    r: Rect,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    name: &str,
+) -> Response {
+    let res = ui
+        .interact(r, ui.scope_id().with(id), Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
+    named(&res, name);
+    res
+}
+pub fn named(res: &Response, name: &str) {
+    res.widget_info(|| WidgetInfo::labeled(Role::Button, true, name));
+}
+/// Whether this is the current one of several choices.
+pub fn chosen(res: &Response, on: bool) {
+    res.ctx
+        .accesskit_node_builder(res.id, |n| n.set_toggled(on.into()));
+}
+pub fn expanded(res: &Response, open: bool) {
+    res.ctx
+        .accesskit_node_builder(res.id, |n| n.set_expanded(open));
+}
+pub fn hot(res: &Response) -> bool {
+    res.hovered() || res.has_focus()
+}
+/// The text painted in `r`, for a screen reader.
+pub fn said(ui: &Ui, r: Rect, role: Role, text: &str) {
+    let res = ui.interact(r, ui.scope_id().with(("said", text)), Sense::hover());
+    res.widget_info(|| WidgetInfo::labeled(role, true, text));
+}
+/// Painted text that is read out when it changes.
+pub fn announced(ui: &Ui, r: Rect, id: &str, role: Role, text: &str) {
+    let res = ui.interact(r, ui.scope_id().with(id), Sense::hover());
+    res.widget_info(|| WidgetInfo::labeled(role, true, text));
+    ui.ctx().accesskit_node_builder(res.id, |n| {
+        n.set_live(if role == Role::Alert {
+            accesskit::Live::Assertive
+        } else {
+            accesskit::Live::Polite
+        });
+    });
 }
 pub fn icon(ui: &mut Ui, c: Palette, at: Pos2, g: Glyph, name: &str) -> bool {
     let r = Rect::from_center_size(at, vec2(32., 32.));
-    let response = hit(ui, r, name).on_hover_text(name);
-    if response.hovered() || response.has_focus() {
+    let response = hit(ui, r, name, name).on_hover_text(name);
+    if hot(&response) {
         ui.painter().rect_filled(r, 8, c.hover);
     }
     symbol(
@@ -652,7 +694,7 @@ pub fn icon(ui: &mut Ui, c: Palette, at: Pos2, g: Glyph, name: &str) -> bool {
         g,
         at,
         18.,
-        if response.hovered() { c.accent } else { c.hint },
+        if hot(&response) { c.accent } else { c.hint },
     );
     response.clicked()
 }
@@ -677,11 +719,13 @@ pub fn button_if(
     on: bool,
 ) -> bool {
     let res = if on {
-        hit(ui, r, label)
+        hit(ui, r, label, label)
     } else {
-        ui.interact(r, ui.scope_id().with(label), Sense::hover())
+        let res = ui.interact(r, ui.scope_id().with(label), Sense::hover());
+        res.widget_info(|| WidgetInfo::labeled(Role::Button, false, label));
+        res
     };
-    let hot = res.hovered() || res.has_focus();
+    let hot = hot(&res);
     let clear = Color32::TRANSPARENT;
     let (bg, stroke, fg) = match kind {
         _ if !on => (c.hover, clear, c.soft),
@@ -742,8 +786,9 @@ pub fn link(ui: &mut Ui, c: Palette, x: f32, y: f32, label: &str, url: &'static 
         ui,
         r.expand2(vec2(10., 5.)).translate(vec2(8., 0.)),
         (url, label),
+        label,
     );
-    if response.hovered() {
+    if hot(&response) {
         ui.painter().line_segment(
             [r.left_bottom(), r.right_bottom()],
             Stroke::new(1., c.accent),

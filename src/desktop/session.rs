@@ -82,6 +82,7 @@ fn filter_box(ui: &mut Ui, c: Palette, value: &mut String, focus: &mut bool, hin
             .font(font(14., false))
             .desired_width(field.width()),
     );
+    let response = response.accessible_name(hint);
     if std::mem::take(focus) {
         response.request_focus();
     }
@@ -100,11 +101,18 @@ fn filter_box(ui: &mut Ui, c: Palette, value: &mut String, focus: &mut bool, hin
     response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))
 }
 
-fn list_surface(ui: &mut Ui, c: Palette, selected: bool, height: f32) -> (Rect, Response) {
+pub(super) fn list_surface(
+    ui: &mut Ui,
+    c: Palette,
+    selected: bool,
+    height: f32,
+    name: &str,
+) -> (Rect, Response) {
     let (r, res) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
+    named(&res, name);
     let bg = if selected {
         c.tint
-    } else if res.hovered() || res.has_focus() {
+    } else if hot(&res) {
         c.hover
     } else {
         c.card
@@ -157,7 +165,13 @@ impl Desktop {
                     for n in range {
                         let (index, start, end) = hits[n];
                         let m = &self.app.chat.messages[index];
-                        let (r, response) = list_surface(ui, c, false, 57.);
+                        let name = format!(
+                            "{} #{}  {}",
+                            display_role(m.role),
+                            index + 1,
+                            excerpt(&m.text, start)
+                        );
+                        let (r, response) = list_surface(ui, c, false, 57., &name);
                         let p = ui.painter();
                         line(
                             p,
@@ -337,6 +351,9 @@ impl Desktop {
             ) {
                 self.scope_edit = scope;
             }
+            let id = ui.scope_id().with(scope.label());
+            ui.ctx()
+                .accesskit_node_builder(id, |n| n.set_toggled((self.scope_edit == scope).into()));
         }
         let info = self.app.chat.context_info(self.scope_edit);
         let bytes = info.bytes + self.draft.trim().len();
@@ -344,10 +361,12 @@ impl Desktop {
         let tone = if exceeded { c.danger } else { c.accent };
         ui.add_space(4.);
         let (summary, _) = ui.allocate_exact_size(vec2(width, 24.), Sense::hover());
+        let carried = format!("携带 {} / {} 条历史问答", info.included, info.available);
+        said(ui, summary, accesskit::Role::Label, &carried);
         line(
             ui.painter(),
             summary.left_center(),
-            &format!("携带 {} / {} 条历史问答", info.included, info.available),
+            &carried,
             14.,
             true,
             c.ink,
@@ -525,8 +544,9 @@ impl Desktop {
                     if model != "auto" {
                         pick.max.x -= 38.;
                     }
-                    let response = hit(ui, pick, ("model", model));
-                    if current || response.hovered() || response.has_focus() {
+                    let response = hit(ui, pick, ("model", model), model);
+                    chosen(&response, current);
+                    if current || hot(&response) {
                         ui.painter()
                             .rect_filled(pick, 9, if current { c.tint } else { c.hover });
                     }
@@ -579,13 +599,15 @@ impl Desktop {
                             ui,
                             Rect::from_center_size(at, vec2(31., 31.)),
                             ("pin-model", model),
-                        )
-                        .on_hover_text(if pinned {
+                            &format!("收藏 {model}"),
+                        );
+                        chosen(&pin, pinned);
+                        let pin = pin.on_hover_text(if pinned {
                             "取消收藏"
                         } else {
                             "收藏模型"
                         });
-                        if pin.hovered() {
+                        if hot(&pin) {
                             ui.painter().circle_filled(at, 15., c.tint);
                         }
                         symbol(
@@ -593,7 +615,7 @@ impl Desktop {
                             Glyph::Star,
                             at,
                             17.,
-                            if pinned || pin.hovered() {
+                            if pinned || hot(&pin) {
                                 c.accent
                             } else {
                                 c.soft

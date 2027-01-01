@@ -126,10 +126,11 @@ impl Desktop {
                 c.hint,
             );
         }
-        let label = ui.interact(body, ui.scope_id().with("problem"), Sense::hover());
         let text = problem.text.clone();
+        announced(ui, body, "problem", accesskit::Role::Alert, &text);
         if cut {
-            label.on_hover_text(&text);
+            ui.interact(body, ui.scope_id().with("problem-text"), Sense::hover())
+                .on_hover_text(&text);
         }
         let x = r.right() - 22.;
         let close = icon(ui, c, pos2(x, r.center().y), Glyph::X, "关闭提示");
@@ -172,7 +173,8 @@ impl Desktop {
             false,
             color,
         );
-        if hit(ui, near, "hide-hint")
+        announced(ui, near, "notice", accesskit::Role::Status, &notice.text);
+        if hit(ui, near, "hide-hint", "关闭提示")
             .on_hover_text(&notice.text)
             .clicked()
         {

@@ -22,16 +22,12 @@ impl Desktop {
         );
 
         let start = rect(x, t + 76., wide, 40.);
-        let res = hit(ui, start, "new-conversation");
+        let res = hit(ui, start, "new-conversation", "新对话");
         paint_box(
             ui.painter(),
             start,
             10,
-            if res.hovered() {
-                hex(0x5731d3)
-            } else {
-                c.action
-            },
+            if hot(&res) { hex(0x5731d3) } else { c.action },
             Color32::TRANSPARENT,
         );
         symbol(
@@ -66,9 +62,9 @@ impl Desktop {
             self.change(Controller::new_chat);
         }
         let import = rect(x, t + 123., wide, 36.);
-        let res =
-            hit(ui, import, "import-cli").on_hover_text("从本机 Qwen Code 导入当前项目的对话正文");
-        if res.hovered() {
+        let res = hit(ui, import, "import-cli", "导入 Qwen Code")
+            .on_hover_text("从本机 Qwen Code 导入当前项目的对话正文");
+        if hot(&res) {
             ui.painter().rect_filled(import, 8, c.hover);
         }
         symbol(
@@ -108,12 +104,12 @@ impl Desktop {
         let display = path
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "在可信任的文件夹中开始".into());
-        let res = hit(ui, folder, "folder").on_hover_text(&display);
+        let res = hit(ui, folder, "folder", &format!("当前项目 {project}")).on_hover_text(&display);
         paint_box(
             ui.painter(),
             folder,
             10,
-            if res.hovered() { c.hover } else { c.card },
+            if hot(&res) { c.hover } else { c.card },
             c.edge,
         );
         symbol(
@@ -213,13 +209,15 @@ impl Desktop {
             );
             let area = rect(x + 30., top + 5., wide - 38., 25.);
             let mut child = sub(ui, area, "history-search");
-            child.add(
-                TextEdit::singleline(&mut self.filter)
-                    .desired_width(area.width())
-                    .font(font(13., false))
-                    .frame(Frame::NONE)
-                    .hint_text("搜索标题或摘要"),
-            );
+            child
+                .add(
+                    TextEdit::singleline(&mut self.filter)
+                        .desired_width(area.width())
+                        .font(font(13., false))
+                        .frame(Frame::NONE)
+                        .hint_text("搜索标题或摘要"),
+                )
+                .accessible_name("搜索会话记录");
             top += 40.;
         }
 
@@ -269,7 +267,10 @@ impl Desktop {
                             row.width() - if show_more { 36. } else { 0. },
                             row.height(),
                         );
-                        let res = hit(ui, active, ("chat", item.id)).on_hover_text(format!(
+                        let res = hit(ui, active, ("chat", item.id), &item.title);
+                        chosen(&res, current);
+                        let hot = hot || res.has_focus();
+                        let res = res.on_hover_text(format!(
                             "{}\n{} · {}",
                             item.title,
                             item.model,
@@ -334,13 +335,23 @@ impl Desktop {
             }
         }
 
+        let used = self.app.prefs.credit_used;
+        let meter = if let Some(val) = used {
+            format!("已记 {} Credits", crate_count(val))
+        } else {
+            format!(
+                "本会话  {} tokens",
+                crate_count(self.app.chat.usage.total())
+            )
+        };
         let plan = rect(x, b - 144., wide, 79.);
-        let res = hit(ui, plan, "plan").on_hover_text("管理本机用量与 Token Plan 额度");
+        let res = hit(ui, plan, "plan", &format!("Token Plan，{meter}"))
+            .on_hover_text("管理本机用量与 Token Plan 额度");
         paint_box(
             ui.painter(),
             plan,
             12,
-            if res.hovered() { c.tint } else { c.card },
+            if hot(&res) { c.tint } else { c.card },
             c.edge,
         );
         let y = plan.top() + 21.;
@@ -371,15 +382,6 @@ impl Desktop {
             14.,
             c.soft,
         );
-        let used = self.app.prefs.credit_used;
-        let meter = if let Some(val) = used {
-            format!("已记 {} Credits", crate_count(val))
-        } else {
-            format!(
-                "本会话  {} tokens",
-                crate_count(self.app.chat.usage.total())
-            )
-        };
         clipped(
             ui.painter(),
             rect(x + 13., y + 11., wide - 26., 26.),
@@ -404,21 +406,22 @@ impl Desktop {
             self.open(Overlay::Usage);
         }
         let footer = rect(x, b - 53., wide, 40.);
-        let res = hit(ui, footer, "footer");
-        if res.hovered() {
+        let yes = self.app.access.configured();
+        let state = if yes {
+            "已配置专属密钥"
+        } else {
+            "未设置密钥"
+        };
+        let res = hit(ui, footer, "footer", state);
+        if hot(&res) {
             ui.painter().rect_filled(footer, 9, c.hover);
         }
-        let yes = self.app.access.configured();
         let col = if yes { c.good } else { c.soft };
         ui.painter().circle_filled(pos2(x + 12., b - 33.), 4., col);
         line(
             ui.painter(),
             pos2(x + 26., b - 33.),
-            if yes {
-                "已配置专属密钥"
-            } else {
-                "未设置密钥"
-            },
+            state,
             12.8,
             false,
             c.hint,

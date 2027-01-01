@@ -3,6 +3,7 @@ mod composer;
 mod dialogs;
 mod drafts;
 mod excerpt;
+mod links;
 mod messages;
 mod paint;
 #[cfg(debug_assertions)]
@@ -53,6 +54,7 @@ enum Overlay {
     QuickFile,
     Branch(Uuid, usize),
     Guide,
+    Link,
 }
 pub struct Desktop {
     app: Controller,
@@ -69,6 +71,7 @@ pub struct Desktop {
     navigation: transcript::Navigation,
     search: session::Search,
     selection: Option<excerpt::Selection>,
+    link: Option<links::Address>,
     model_filter: String,
     scope_edit: HistoryScope,
     focus_filter: bool,
@@ -107,6 +110,9 @@ pub struct Desktop {
     /// Nothing is sent.
     #[cfg(any(test, debug_assertions))]
     staged: Option<Vec<(bool, String)>>,
+    /// Addresses a test would have opened.
+    #[cfg(test)]
+    opened: Vec<String>,
     #[cfg(debug_assertions)]
     capture: Option<preview::Capture>,
 }
@@ -148,6 +154,7 @@ impl Desktop {
             navigation: Default::default(),
             search: Default::default(),
             selection: None,
+            link: None,
             model_filter: String::new(),
             scope_edit: HistoryScope::All,
             focus_filter: false,
@@ -177,6 +184,8 @@ impl Desktop {
             smoke: if smoke { 1 } else { 0 },
             #[cfg(any(test, debug_assertions))]
             staged: None,
+            #[cfg(test)]
+            opened: Vec::new(),
             #[cfg(debug_assertions)]
             capture: None,
         };
@@ -377,8 +386,10 @@ impl Desktop {
             self.success("已导出 Markdown。");
         }
     }
-    fn go(&mut self, url: &'static str) {
-        if open::that_detached(url).is_err() {
+    fn go(&mut self, url: &str) {
+        #[cfg(test)]
+        self.opened.push(url.to_owned());
+        if !cfg!(test) && open::that_detached(url).is_err() {
             self.alert(Topic::Other, "无法打开系统浏览器。");
         }
     }
@@ -404,7 +415,7 @@ impl Desktop {
             self.draft.clear();
             self.drafts.forget(&place);
             self.save_drafts();
-            self.navigation.latest(&self.app.chat);
+            self.navigation.latest();
             self.set_focus = true;
         }
     }
@@ -419,7 +430,7 @@ impl Desktop {
         }
         let result = self.app.retry_last();
         if self.done_for(Topic::Send, result).is_some() {
-            self.navigation.latest(&self.app.chat);
+            self.navigation.latest();
         }
     }
     fn import_list(&mut self) {
@@ -456,7 +467,8 @@ impl Desktop {
             .unwrap_or("工作区");
         let project = short(pr, 14);
         let b = line(ui.painter(), pos2(start, h), &project, 14., false, c.hint);
-        if hit(ui, b.expand(5.), "project-link")
+        let name = format!("当前项目 {project}");
+        if hit(ui, b.expand(5.), "project-link", &name)
             .on_hover_text("选择其他项目")
             .clicked()
         {
@@ -524,9 +536,14 @@ impl Desktop {
         let title = rect(b.right() + 32., h - 14., end - b.right() - 35., 28.);
         clipped(ui.painter(), title, &self.app.chat.title, 14., true, c.ink);
         if !self.app.chat.messages.is_empty()
-            && hit(ui, title, "title")
-                .on_hover_text("管理本次会话")
-                .clicked()
+            && hit(
+                ui,
+                title,
+                "title",
+                &format!("当前会话 {}", self.app.chat.title),
+            )
+            .on_hover_text("管理本次会话")
+            .clicked()
         {
             self.open(Overlay::Manage(self.app.chat.id))
         }
@@ -563,6 +580,7 @@ impl Desktop {
                     }
                 }
                 transcript::Interaction::RetryLast => self.retry(),
+                transcript::Interaction::Link(url) => self.show_link(&url),
             }
         }
         self.composer(ui, c, rect(x, y, w, bottom - y));
