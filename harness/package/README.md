@@ -2,6 +2,21 @@
 
 适用于新加坡区域的 [QwenCloud Individual Token Plan](https://docs.qwencloud.com/token-plan/personal/token-plan-personal-overview)。仅供订阅者本人在编程工具中交互使用。此社区插件独立于桌面应用，可单独安装。
 
+## 0.5.0 更新
+
+- **重试**　请求失败后，在提示下方点「重试上条」。服务繁忙、限流或无法连接时，可以自动重发，最多 3 次，可在设置中关闭。
+- **引用项目文件**　点输入框下方的文件图标，按文件名或通配符查找，选择行范围后加入草稿。只有发送任务时，内容才会交给模型。
+- **提示模板**　把常用说明存为模板，使用时加入输入框，可以继续编辑。
+- **Git 改动**　项目名旁显示分支和改动数，点开可查看未暂存和已暂存的差异。只读取，不修改仓库。
+- **会话记录**　可以导出 Markdown、删除记录，或导入当前项目的 Qwen Code 会话。删除前需要确认，删除后无法恢复。
+- **说明拒绝原因**　拒绝操作时可以附上原因，模型会据此调整。
+- **更多设置**　在「连接与设置」中展开，可调整请求次数、输出上限、会话暂停阈值、命令超时、项目规则和自定义指令，也可手动记录 Credits 或解除项目绑定。
+- **保存密钥**　Windows 上可以勾选「在本机加密保存」，默认不保存。
+- **草稿**　关闭侧栏后，未发送的文字仍会保留，直到插件停止。疑似密钥的内容不会保存。
+- **稳定性**　刷新状态时保留焦点、正在输入的设置、展开的内容和阅读位置。插件使用系统环境变量中的代理设置。另一个 Harness 占用记录时，对方关闭后自动恢复，无需重启。
+
+升级时请先退出 Harness，再完整替换插件目录。
+
 ## 0.3.0 更新
 
 - **对话内搜索**　焦点在侧栏内时，按 ⌘ F 或 Ctrl + F 查找当前侧栏可见的问答和代码。再加 Shift 打开会话记录，按项目置顶、改名或继续。代码块可以切换折行，复制时保留原文。
@@ -41,7 +56,7 @@ dsh plugin --profile web add (Get-Location).Path
 dsh plugin --profile web add "$PWD"
 ```
 
-侧栏输入的密钥只用于本次插件进程。插件停用、重启或助手进程退出后需重新输入。选择「仅对话」可关闭项目工具。用量按本机会话统计 token，Credits 以 [官方用量页](https://home.qwencloud.com/analytics/token-plan/individual?region=ap-southeast-1) 为准。套餐接口固定为 `https://token-plan.maas.qwencloudapi.com/compatible-mode/v1`，不切换到按量付费地址。
+侧栏输入的密钥默认只用于本次插件进程，插件停用、重启或助手进程退出后需重新输入。Windows 上勾选「在本机加密保存」后，密钥由系统按当前用户加密，保存在插件自己的数据目录，与桌面版分开，下次启动自动使用。之后若不勾选而填入新密钥，已保存的密钥会一并清除。点「清除密钥」也会删除已保存的密钥。选择「仅对话」可关闭项目工具。用量按本机会话统计 token，Credits 以 [官方用量页](https://home.qwencloud.com/analytics/token-plan/individual?region=ap-southeast-1) 为准。套餐接口固定为 `https://token-plan.maas.qwencloudapi.com/compatible-mode/v1`，不切换到按量付费地址。
 
 ## 推理强度和 YOLO
 
