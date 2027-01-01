@@ -1,0 +1,227 @@
+name: Release
+
+# A tag such as v0.5.0 ends in a draft release that a person reviews and
+# publishes. A manual run on a branch builds the same files and stops there.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  # The packer accepts exactly this version.
+  WASM_BINDGEN_VERSION: 0.2.130
+
+# The package jobs use no caches, so nothing from an earlier run can end up in
+# a published file. RUSTFLAGS must stay unset: it replaces .cargo/config.toml.
+jobs:
+  version:
+    name: Version
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.read.outputs.version }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: The tag must equal the version in Cargo.toml
+        id: read
+        run: |
+          version=$(grep -m 1 '^version = ' Cargo.toml | cut -d '"' -f 2)
+          if [[ ! $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Cargo.toml has no usable version."
+            exit 1
+          fi
+          if [[ $GITHUB_REF_TYPE == tag && $GITHUB_REF_NAME != "v$version" ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match version $version in Cargo.toml."
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  check:
+    name: Checks
+    needs: version
+    uses: ./.github/workflows/ci.yml
+
+  windows:
+    name: Windows packages
+    needs: check
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the build tools
+        run: |
+          rustup toolchain install --no-self-update
+          cargo install wasm-bindgen-cli --version "$WASM_BINDGEN_VERSION" --locked
+
+      - name: Antigravity plugin
+        run: cargo run --locked --manifest-path harness/pack/Cargo.toml -- --antigravity
+
+      - name: Harness plugin
+        run: cargo run --locked --manifest-path harness/pack/Cargo.toml -- --archive-only
+
+      - name: Desktop app
+        id: desktop
+        continue-on-error: true
+        run: cargo run --locked --manifest-path harness/pack/Cargo.toml -- --desktop
+
+      # A machine without a graphics driver may offer OpenGL 1.1 only, and the
+      # window test needs 2.0. Mesa's software renderer then stands in. The
+      # packer uses it for that one reason, in a temporary folder, and never
+      # packs it. Any other failure fails again here.
+      - name: Fetch Mesa for the window test
+        if: steps.desktop.outcome == 'failure'
+        env:
+          MESA_VERSION: 26.3.3
+          MESA_SHA256: 13e1eac06eae95235d9fc539479e76249aae620073db2a9f3724c25a4d92f48c
+        run: |
+          cd "$RUNNER_TEMP"
+          curl --fail --silent --show-error --location --retry 3 --output mesa.7z \
+            "https://github.com/pal1000/mesa-dist-win/releases/download/$MESA_VERSION/mesa3d-$MESA_VERSION-release-msvc.7z"
+          echo "$MESA_SHA256  mesa.7z" | sha256sum --check
+          7z x mesa.7z -omesa > /dev/null
+          test -s mesa/x64/opengl32.dll
+
+      - name: Desktop app with a software renderer for the window test
+        if: steps.desktop.outcome == 'failure'
+        env:
+          LIGHT_QWEN_TEST_GL: ${{ runner.temp }}\mesa\x64
+        run: cargo run --locked --manifest-path harness/pack/Cargo.toml -- --desktop
+
+      - name: Keep the packages
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: packages-windows
+          path: dist/*.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+          overwrite: true
+
+  macos:
+    name: macOS packages
+    needs: check
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the build tools
+        run: |
+          rustup toolchain install --no-self-update
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          cargo install wasm-bindgen-cli --version "$WASM_BINDGEN_VERSION" --locked
+
+      - name: Desktop app and Harness plugin
+        run: cargo run --locked --manifest-path harness/pack/Cargo.toml -- --macos
+
+      - name: Antigravity plugin
+        run: cargo run --locked --manifest-path harness/pack/Cargo.toml -- --antigravity
+
+      - name: Keep the packages
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: packages-macos
+          path: |
+            dist/*.dmg
+            dist/*.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+          overwrite: true
+
+  files:
+    name: Checksums
+    needs: [version, windows, macos]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Get the packages
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: packages-*
+          path: dist
+          merge-multiple: true
+
+      - name: Expect exactly these files and write SHA256SUMS.txt
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          cd dist
+          files=(
+            "Light-QwenCloud-v$VERSION-Windows-x64.zip"
+            "Light-QwenCloud-v$VERSION-macOS-universal.dmg"
+            "antigravity-light-qwen-cloud-v$VERSION-Windows-x64.zip"
+            "antigravity-light-qwen-cloud-v$VERSION-macOS-universal.zip"
+            "dsh-light-qwen-cloud-v$VERSION-Windows-x64.zip"
+            "dsh-light-qwen-cloud-v$VERSION-macOS-universal.zip"
+          )
+          if ! diff <(printf '%s\n' "${files[@]}" | sort) <(ls | sort); then
+            echo "::error::The package jobs did not produce the expected files."
+            exit 1
+          fi
+          sha256sum "${files[@]}" > ../SHA256SUMS.txt
+          mv ../SHA256SUMS.txt .
+          cat SHA256SUMS.txt
+
+      - name: Keep the release files
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-files
+          path: dist/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+          overwrite: true
+
+  # The only job that may write, and it runs no code from the repository.
+  draft:
+    name: Draft release
+    if: github.ref_type == 'tag'
+    needs: files
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Get the release files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-files
+          path: dist
+
+      - name: Create a draft for a person to review and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          (cd dist && sha256sum --check --strict SHA256SUMS.txt)
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            echo "::error::A release for $GITHUB_REF_NAME exists already. Delete its draft to build it again."
+            exit 1
+          fi
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --generate-notes \
+            --title "Light QwenCloud $GITHUB_REF_NAME" dist/*

@@ -1,6 +1,6 @@
 //! Universal app and helper, built with the installed macOS command-line tools.
 //! Ad-hoc signing checks integrity locally. It is not Developer ID notarization.
-use crate::run;
+use crate::{cargo, run, version};
 use anyhow::{Context, Result, ensure};
 use std::{
     env,
@@ -9,6 +9,7 @@ use std::{
     os::unix::fs::symlink,
     path::Path,
     process::Command,
+    time::Duration,
 };
 #[path = "../../../src/mark.rs"]
 mod mark;
@@ -41,8 +42,16 @@ fn universal_paths(paths: &[&Path], output: &Path) -> Result<()> {
 }
 
 fn universal(root: &Path, bin: &str, output: &Path) -> Result<()> {
-    let a = root.join("target").join(ARCHES[0]).join("release").join(bin);
-    let b = root.join("target").join(ARCHES[1]).join("release").join(bin);
+    let a = root
+        .join("target")
+        .join(ARCHES[0])
+        .join("release")
+        .join(bin);
+    let b = root
+        .join("target")
+        .join(ARCHES[1])
+        .join("release")
+        .join(bin);
     universal_paths(&[&a, &b], output)
 }
 
@@ -53,15 +62,20 @@ fn universal_from(stage_dir: &Path, bin: &str, output: &Path) -> Result<()> {
 }
 
 fn build_arches(root: &Path, bins: &[&str], stage_dir: &Path) -> Result<()> {
-    let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let low_disk = env::var_os("LIGHT_QWEN_LOW_DISK").is_some();
     if low_disk {
         for target in ARCHES {
-            let mut build = Command::new(&cargo);
+            let mut build = cargo::command(root);
             build
-                .current_dir(root)
                 .env("MACOSX_DEPLOYMENT_TARGET", MIN_OS)
-                .args(["build", "--release", "--locked", "--target", target, "--target-dir"])
+                .args([
+                    "build",
+                    "--release",
+                    "--locked",
+                    "--target",
+                    target,
+                    "--target-dir",
+                ])
                 .arg(root.join("target"));
             for bin in bins {
                 build.args(["--bin", bin]);
@@ -79,9 +93,8 @@ fn build_arches(root: &Path, bins: &[&str], stage_dir: &Path) -> Result<()> {
         }
         return Ok(());
     }
-    let mut build = Command::new(&cargo);
+    let mut build = cargo::command(root);
     build
-        .current_dir(root)
         .env("MACOSX_DEPLOYMENT_TARGET", MIN_OS)
         .args(["build", "--release", "--locked", "--target-dir"])
         .arg(root.join("target"));
@@ -177,10 +190,8 @@ fn icon(dir: &Path, resources: &Path) -> Result<()> {
 pub fn desktop(root: &Path, dist: &Path, version: &str, with_panel: bool) -> Result<()> {
     let staged = tempfile::tempdir_in(dist)?;
     if with_panel {
-        let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-        let mut build = Command::new(cargo);
+        let mut build = cargo::command(root);
         build
-            .current_dir(root)
             .env("MACOSX_DEPLOYMENT_TARGET", MIN_OS)
             .args(["build", "--release", "--locked", "--bins", "--target-dir"])
             .arg(root.join("target"));
@@ -245,26 +256,35 @@ pub fn package_desktop_from(
         String::from_utf8_lossy(&smoke.stderr)
     );
     symlink("/Applications", stage.join("Applications"))?;
-    fs::copy(
-        root.join("docs/quickstart-macos.txt"),
+    fs::write(
         stage.join("安装与使用.txt"),
+        version::quickstart(root, "docs/quickstart-macos.txt", version)?,
     )?;
     let name = format!("Light-QwenCloud-v{version}-macOS-universal.dmg");
     let dmg = temp.path().join(&name);
-    run(Command::new("/usr/bin/hdiutil")
-        .args([
-            "create",
-            "-quiet",
-            "-fs",
-            "HFS+",
-            "-format",
-            "UDZO",
-            "-volname",
-            "Light QwenCloud",
-            "-srcfolder",
-        ])
-        .arg(&stage)
-        .arg(&dmg))?;
+    let create = || {
+        run(Command::new("/usr/bin/hdiutil")
+            .args([
+                "create",
+                "-ov",
+                "-quiet",
+                "-fs",
+                "HFS+",
+                "-format",
+                "UDZO",
+                "-volname",
+                "Light QwenCloud",
+                "-srcfolder",
+            ])
+            .arg(&stage)
+            .arg(&dmg))
+    };
+    // hdiutil can report "Resource busy" on shared build machines. Once more
+    // after a short pause is enough.
+    if create().is_err() {
+        std::thread::sleep(Duration::from_secs(10));
+        create()?;
+    }
     run(Command::new("/usr/bin/hdiutil")
         .args(["verify", "-quiet"])
         .arg(&dmg))?;

@@ -1,6 +1,8 @@
-Light QwenCloud  v0.3.0  ·  Windows x64
+Light QwenCloud  v{{VERSION}}  ·  Windows x64
 
 完整解压后运行 Light QwenCloud.exe，无需安装其他软件。
+v0.4.0 只有 Mac 包，从 v0.5.0 起重新提供 Windows 包。从 v0.3.0 升级时先退出旧程序，
+再用新文件夹替换。设置、会话和已加密保存的密钥继续可用。
 
 1. 进入 https://home.qwencloud.com/api-keys?region=ap-southeast-1
    从 Token Plan 区域复制个人专属密钥（本客户端支持 sk-sp- 和 sk-spd-，请保留原前缀）。
@@ -9,20 +11,30 @@ Light QwenCloud  v0.3.0  ·  Windows x64
 3. 选择可信任的文件夹，或者使用「仅对话」。点快捷任务只会填入草稿。
 4. 点击 Auto 选择具体模型，再点「推理强度」选择档位，各模型分别记忆。
 5. 按 Enter 发送，Shift + Enter 换行。默认逐项确认读写操作。
+   「读自动 · 写确认」自动读取和搜索项目，修改文件与运行命令前仍会询问。
    YOLO 会在本次对话中自动读写文件和执行命令。命令可访问项目外的文件和网络。
    只在可信项目开启，停止不会撤销已经完成的修改。
 
 长对话与项目文件
 · Ctrl + F 搜索消息和代码，Ctrl + K 查找或收藏模型，Ctrl + L 预览下次发送的历史范围。
-· 拖入项目内的文本文件，选好行号再点「加入草稿」。检查内容后自行发送。
+· Ctrl + P 按文件名查找并引用项目文件，也可以拖入文本文件。选好行号再点「加入草稿」，
+  检查内容后自行发送。
 · 点击旧问题的「编辑」或回复的「分支」可另开对话，保留原记录。新分支不会继承 YOLO。
-· 内置文本替换完成后，可通过窗口顶部的撤销按钮查看差异并恢复最近一次替换。
+· 内置文本替换完成后，可通过窗口顶部的撤销按钮查看差异并逐步恢复，最多 16 步。
   仅当前对话有效。切换对话或关闭程序会清空撤销记录。命令和新建文件请使用版本控制恢复。
+· 项目根目录的 AGENTS.md、GEMINI.md、CLAUDE.md 或 .qwen/rules.md 会作为项目规则附带，
+  只取按此顺序找到的第一个。可在设置中关闭，也可另写自定义指令。
+
+网络与重试
+· 服务繁忙、限流或无法连接时，最多自动重发 3 次并显示倒计时。可在设置中关闭。
+· 回复中途断开不会自动重发。核对已完成的操作后，可点提示旁的「重试上条」。
 
 套餐使用全球推理部署。提问和已批准的工具结果会发往 QwenCloud。
 应用的 token 统计和手动快照只供参考，请在官方控制台核对 Credits。
 https://home.qwencloud.com/analytics/token-plan/individual?region=ap-southeast-1
 
 完整说明在 docs/user-guide.md。会话以明文保存在本机，请谨慎分享。
-这是社区开发的客户端，Windows 版尚未做发布者签名。
+这是社区开发的客户端，Windows 版尚未做发布者签名，首次运行时系统可能提示未知发布者。
+请先用同一发布页的 SHA256SUMS.txt 核对下载文件，再决定是否运行。
+PowerShell 命令：Get-FileHash .\Light-QwenCloud-v{{VERSION}}-Windows-x64.zip
 https://github.com/FelixJiashengFu/light-qwen-cloud

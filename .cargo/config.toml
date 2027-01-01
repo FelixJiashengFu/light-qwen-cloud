@@ -1,0 +1,5 @@
+# Link the C runtime into the Windows programs. Without this they need
+# VCRUNTIME140.dll, which a PC without the Visual C++ Redistributable lacks.
+# A RUSTFLAGS variable replaces this setting, so the packer checks the result.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]

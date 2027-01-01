@@ -156,7 +156,7 @@ export class HostBridge {
   }) {
     this.onToolPayload = opts.onToolPayload;
     this.onThemeChanged = opts.onThemeChanged;
-    this.app = new App({ name: 'light-qwen-cloud', version: '0.4.0' }, {});
+    this.app = new App({ name: 'light-qwen-cloud', version: '0.5.0' }, {});
 
     // Always register handlers before connect().
     this.app.onhostcontextchanged = (ctx) => {

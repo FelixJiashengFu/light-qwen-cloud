@@ -5,15 +5,20 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use std::{
     env,
     fs::{self, File},
-    io::{self, Write},
+    io::Write,
     path::{Path, PathBuf},
     process::Command,
 };
-use zip::{ZipWriter, write::SimpleFileOptions};
 
+mod archive;
+mod cargo;
 mod check;
 #[cfg(target_os = "macos")]
 mod macos;
+mod pe;
+mod version;
+#[cfg(not(target_os = "macos"))]
+mod windows;
 
 const ID: &str = "dsh-light-qwen-cloud";
 const ASSETS: &[&str] = &[
@@ -65,10 +70,8 @@ fn compile(root: &Path, side: &str, bindgen: &Path, out: &Path) -> Result<()> {
     let module = target.join(format!(
         "wasm32-unknown-unknown/release/light_qwen_cloud_{side}.wasm"
     ));
-    let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let mut build = Command::new(cargo);
+    let mut build = cargo::command(&manifest);
     build
-        .current_dir(&manifest)
         .args([
             "build",
             "--locked",
@@ -128,32 +131,6 @@ fn compile(root: &Path, side: &str, bindgen: &Path, out: &Path) -> Result<()> {
     Ok(())
 }
 
-fn zip_package(dir: &Path, files: &[&str], dest: &Path) -> Result<()> {
-    let mut pending = tempfile::NamedTempFile::new_in(dest.parent().context("archive directory")?)?;
-    {
-        let mut zip = ZipWriter::new(pending.as_file_mut());
-        for file in files {
-            let path = dir.join(file);
-            let meta = fs::symlink_metadata(&path)?;
-            ensure!(meta.is_file() && meta.len() > 0, "Missing or empty {file}");
-            let mode = if file.ends_with("qwen-panel") || file.ends_with("qwen-panel.exe") {
-                0o755
-            } else {
-                0o644
-            };
-            zip.start_file(
-                format!("{ID}/{file}"),
-                SimpleFileOptions::default().unix_permissions(mode),
-            )?;
-            io::copy(&mut File::open(path)?, &mut zip)?;
-        }
-        zip.finish()?;
-    }
-    pending.as_file().sync_all()?;
-    pending.persist(dest)?;
-    Ok(())
-}
-
 fn antigravity(root: &Path, dist: &Path, version: &str) -> Result<()> {
     antigravity_with_stage(root, dist, version, None)
 }
@@ -164,53 +141,56 @@ fn antigravity_with_stage(
     version: &str,
     prebuilt_stage: Option<&Path>,
 ) -> Result<()> {
-    let manifest_raw = fs::read(root.join(".antigravity-plugin/plugin.json"))?;
-    let manifest: serde_json::Value = serde_json::from_slice(&manifest_raw)?;
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.join(".antigravity-plugin/plugin.json"))?)?;
     ensure!(
         manifest["name"] == "light-qwen-cloud",
         "Unexpected Antigravity plugin id"
-    );
-    ensure!(
-        manifest["version"].as_str() == Some(version),
-        "Antigravity plugin.json version must match Cargo.toml ({version})"
     );
     let temp = tempfile::tempdir_in(dist)?;
     let stage = temp.path().join("light-qwen-cloud-antigravity");
     fs::create_dir_all(&stage)?;
 
-    let mapping = [
-        (".antigravity-plugin/plugin.json", "plugin.json"),
-        ("mcp_config.json", "mcp_config.json"),
-        ("antigravity/launch.sh", "antigravity/launch.sh"),
-        ("assets/logo.svg", "assets/logo.svg"),
+    // Windows has no /bin/sh, so its config starts the program directly.
+    let (config, script, bin) = if cfg!(windows) {
         (
-            "skills/light-qwen-cloud/SKILL.md",
-            "skills/light-qwen-cloud/SKILL.md",
-        ),
-        ("README.md", "README.md"),
-        ("LICENSE", "LICENSE"),
-        ("THIRD_PARTY_NOTICES.txt", "THIRD_PARTY_NOTICES.txt"),
+            "antigravity/mcp_config.windows.json",
+            None,
+            "bin/light-qwen-mcp.exe",
+        )
+    } else {
+        (
+            "mcp_config.json",
+            Some("antigravity/launch.sh"),
+            "bin/light-qwen-mcp",
+        )
+    };
+    let mut mapping = vec![
+        (".antigravity-plugin/plugin.json", "plugin.json"),
+        (config, "mcp_config.json"),
     ];
+    mapping.extend(script.map(|file| (file, file)));
+    mapping.extend(
+        [
+            "assets/logo.svg",
+            "skills/light-qwen-cloud/SKILL.md",
+            "README.md",
+            "LICENSE",
+            "THIRD_PARTY_NOTICES.txt",
+        ]
+        .map(|file| (file, file)),
+    );
     let mut files = Vec::new();
     for (src_rel, dest_rel) in mapping {
         let dest = stage.join(dest_rel);
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)?;
-        }
+        fs::create_dir_all(dest.parent().context("plugin folder")?)?;
         fs::copy(root.join(src_rel), &dest)
             .with_context(|| format!("Missing Antigravity plugin file {src_rel}"))?;
         files.push(dest_rel);
     }
 
-    let bin_rel = if cfg!(windows) {
-        "bin/light-qwen-mcp.exe"
-    } else {
-        "bin/light-qwen-mcp"
-    };
-    let bin_dest = stage.join(bin_rel);
-    if let Some(parent) = bin_dest.parent() {
-        fs::create_dir_all(parent)?;
-    }
+    let bin_dest = stage.join(bin);
+    fs::create_dir_all(bin_dest.parent().context("program folder")?)?;
     #[cfg(target_os = "macos")]
     if let Some(prebuilt) = prebuilt_stage {
         macos::sign_mcp_from(prebuilt, &bin_dest)?;
@@ -220,74 +200,24 @@ fn antigravity_with_stage(
     #[cfg(not(target_os = "macos"))]
     {
         let _ = prebuilt_stage;
-        let bin_name = if cfg!(windows) {
-            "light-qwen-mcp.exe"
-        } else {
-            "light-qwen-mcp"
-        };
-        let built = root.join("target/release").join(bin_name);
-        ensure!(
-            built.is_file(),
-            "Build light-qwen-mcp first: cargo build --locked --release --bin light-qwen-mcp"
-        );
-        fs::copy(&built, &bin_dest)?;
+        fs::copy(cargo::build(root, "light-qwen-mcp", true)?, &bin_dest)?;
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        for rel in ["antigravity/launch.sh", "bin/light-qwen-mcp"] {
+        for rel in script.into_iter().chain([bin]) {
             fs::set_permissions(stage.join(rel), fs::Permissions::from_mode(0o755))?;
         }
     }
-    files.push(bin_rel);
+    files.push(bin);
 
-    check::mcp_server(&bin_dest)?;
+    check::mcp_server(&stage, version)?;
 
-    let os = match env::consts::OS {
-        "windows" => "Windows",
-        "linux" => "Linux",
-        "macos" => "macOS",
-        other => other,
-    };
-    let arch = if cfg!(target_os = "macos") {
-        "universal"
-    } else {
-        match env::consts::ARCH {
-            "x86_64" => "x64",
-            "aarch64" => "arm64",
-            other => other,
-        }
-    };
-    let prefix = "light-qwen-cloud";
     let archive = dist.join(format!(
-        "antigravity-light-qwen-cloud-v{version}-{os}-{arch}.zip"
+        "antigravity-light-qwen-cloud-v{version}-{}.zip",
+        platform(cfg!(target_os = "macos"))
     ));
-    let mut pending = tempfile::NamedTempFile::new_in(dist)?;
-    {
-        let mut zip = ZipWriter::new(pending.as_file_mut());
-        for file in &files {
-            let path = stage.join(file);
-            let meta = fs::symlink_metadata(&path)?;
-            ensure!(meta.is_file() && meta.len() > 0, "Missing or empty {file}");
-            let mode = if file.ends_with("light-qwen-mcp")
-                || file.ends_with("light-qwen-mcp.exe")
-                || file.ends_with("launch.sh")
-            {
-                0o755
-            } else {
-                0o644
-            };
-            zip.start_file(
-                format!("{prefix}/{file}"),
-                SimpleFileOptions::default().unix_permissions(mode),
-            )?;
-            io::copy(&mut File::open(path)?, &mut zip)?;
-        }
-        zip.finish()?;
-    }
-    pending.as_file().sync_all()?;
-    pending.persist(&archive)?;
-    check::antigravity_archive(&stage, prefix, &files, &archive)?;
+    archive::write(&stage, "light-qwen-cloud", &files, &archive)?;
 
     let unpacked = dist.join("light-qwen-cloud-antigravity");
     if unpacked.exists() {
@@ -303,22 +233,21 @@ fn antigravity_with_stage(
     Ok(())
 }
 
-// Desktop and sidebar releases may move independently. Read the native
-// version from its own manifest so a plugin-only fix never relabels an app.
-fn desktop_version(root: &Path) -> Result<String> {
-    let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let result = Command::new(cargo)
-        .current_dir(root)
-        .args(["metadata", "--locked", "--no-deps", "--format-version", "1"])
-        .output()?;
-    ensure!(result.status.success(), "Cannot read the desktop manifest");
-    let metadata: serde_json::Value = serde_json::from_slice(&result.stdout)?;
-    metadata["packages"]
-        .as_array()
-        .and_then(|packages| packages.iter().find(|p| p["name"] == "light-qwen-cloud"))
-        .and_then(|p| p["version"].as_str())
-        .map(str::to_owned)
-        .context("Desktop version missing")
+/// The system and processor part of an archive name.
+fn platform(universal: bool) -> String {
+    let os = match env::consts::OS {
+        "windows" => "Windows",
+        "linux" => "Linux",
+        "macos" => "macOS",
+        other => other,
+    };
+    let arch = match env::consts::ARCH {
+        _ if universal => "universal",
+        "x86_64" => "x64",
+        "aarch64" => "arm64",
+        other => other,
+    };
+    format!("{os}-{arch}")
 }
 
 fn main() -> Result<()> {
@@ -333,6 +262,7 @@ fn main() -> Result<()> {
         }
         [arg]
             if [
+                "--check-version",
                 "--client-only",
                 "--host-only",
                 "--debug-helper",
@@ -346,7 +276,7 @@ fn main() -> Result<()> {
             arg
         }
         _ => bail!(
-            "Usage: cargo run --manifest-path harness/pack/Cargo.toml -- [--client-only | --host-only | --debug-helper | --archive-only | --antigravity | --desktop | --antigravity --desktop | --macos]"
+            "Usage: cargo run --manifest-path harness/pack/Cargo.toml -- [--check-version | --client-only | --host-only | --debug-helper | --archive-only | --antigravity | --desktop | --antigravity --desktop | --macos]"
         ),
     };
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -354,47 +284,47 @@ fn main() -> Result<()> {
         .unwrap()
         .parent()
         .unwrap();
-    let package = root.join("harness/package");
-    let manifest: serde_json::Value =
-        serde_json::from_slice(&fs::read(package.join("package.json"))?)?;
-    ensure!(manifest["name"] == ID, "Unexpected package id");
-    let version = manifest["version"].as_str().context("No version")?;
-    ensure!(
-        version == env!("CARGO_PKG_VERSION"),
-        "Build and package versions differ"
-    );
+    // A package never mixes versions, so this runs before every build too.
+    let version = &version::check(root)?;
+    if option == "--check-version" {
+        println!("Version {version} is the same everywhere.");
+        return Ok(());
+    }
     let dist = root.join("dist");
     fs::create_dir_all(&dist)?;
     if option == "--antigravity-desktop" {
-        let ver = desktop_version(root)?;
         #[cfg(target_os = "macos")]
         {
             let temp = tempfile::tempdir_in(&dist)?;
             macos::build_both(root, temp.path())?;
-            antigravity_with_stage(root, &dist, &ver, Some(temp.path()))?;
-            return macos::package_desktop_from(root, &dist, &ver, temp.path());
+            antigravity_with_stage(root, &dist, version, Some(temp.path()))?;
+            return macos::package_desktop_from(root, &dist, version, temp.path());
         }
         #[cfg(not(target_os = "macos"))]
         {
-            antigravity(root, &dist, &ver)?;
-            return desktop(root, &dist, &ver);
+            antigravity(root, &dist, version)?;
+            return windows::desktop(root, &dist, version);
         }
     }
     if option == "--antigravity" {
-        return antigravity(root, &dist, &desktop_version(root)?);
+        return antigravity(root, &dist, version);
     }
     if option == "--macos" {
         #[cfg(target_os = "macos")]
-        macos::desktop(root, &dist, &desktop_version(root)?, true)?;
+        macos::desktop(root, &dist, version, true)?;
         #[cfg(not(target_os = "macos"))]
         bail!("Build universal archives on macOS.");
     }
     if option == "--desktop" {
         #[cfg(target_os = "macos")]
-        return macos::desktop(root, &dist, &desktop_version(root)?, false);
+        return macos::desktop(root, &dist, version, false);
         #[cfg(not(target_os = "macos"))]
-        return desktop(root, &dist, &desktop_version(root)?);
+        return windows::desktop(root, &dist, version);
     }
+    let package = root.join("harness/package");
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(package.join("package.json"))?)?;
+    ensure!(manifest["name"] == ID, "Unexpected package id");
     let temp = tempfile::tempdir_in(&dist)?;
     // A developer can have a live DSH profile linked to the unpacked
     // folder. The archive-only path never mutates that profile's binaries.
@@ -446,167 +376,34 @@ fn main() -> Result<()> {
     } else {
         "lib/qwen-panel"
     };
-    let profile = if option == "--debug-helper" {
-        "debug"
-    } else {
-        "release"
-    };
-    if option == "--antigravity-desktop" {
-        let ver = desktop_version(root)?;
-        #[cfg(target_os = "macos")]
-        {
-            let temp = tempfile::tempdir_in(&dist)?;
-            macos::build_both(root, temp.path())?;
-            antigravity_with_stage(root, &dist, &ver, Some(temp.path()))?;
-            return macos::package_desktop_from(root, &dist, &ver, temp.path());
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            antigravity(root, &dist, &ver)?;
-            return desktop(root, &dist, &ver);
-        }
-    }
-    if option == "--antigravity" {
-        return antigravity(root, &dist, &desktop_version(root)?);
-    }
     if option == "--macos" {
         #[cfg(target_os = "macos")]
         macos::helper(root, &folder.join(helper))?;
     } else {
-        let path = root.join("target").join(profile).join(&helper[4..]);
-        ensure!(
-            path.is_file(),
-            "Build the Rust helper first: cargo build --bin qwen-panel {}",
-            if profile == "release" {
-                "--release"
-            } else {
-                ""
-            }
-        );
-        fs::copy(&path, folder.join(helper)).context(
+        let built = cargo::build(root, "qwen-panel", option != "--debug-helper")?;
+        fs::copy(built, folder.join(helper)).context(
             "Close any running Harness windows using this build before replacing the helper.",
         )?;
     }
     check::helper(&folder.join(helper))?;
     files.push(helper);
-    let os = match env::consts::OS {
-        "windows" => "Windows",
-        "linux" => "Linux",
-        "macos" => "macOS",
-        other => other,
-    };
-    let arch = if option == "--macos" {
-        "universal"
-    } else {
-        match env::consts::ARCH {
-            "x86_64" => "x64",
-            "aarch64" => "arm64",
-            other => other,
-        }
-    };
     let tag = if option == "--debug-helper" {
         "-debug"
     } else {
         ""
     };
-    let archive = dist.join(format!("{ID}-v{version}-{os}-{arch}{tag}.zip"));
-    zip_package(&folder, &files, &archive)?;
-    check::archive(&folder, &files, &archive)?;
+    let archive = dist.join(format!(
+        "{ID}-v{version}-{}{tag}.zip",
+        platform(option == "--macos")
+    ));
+    archive::write(&folder, ID, &files, &archive)?;
     println!("Wrote {} ({} files).", archive.display(), files.len());
-    Ok(())
-}
-
-#[cfg(not(target_os = "macos"))]
-fn desktop(root: &Path, dist: &Path, version: &str) -> Result<()> {
-    ensure!(
-        cfg!(all(windows, target_arch = "x86_64")),
-        "This desktop archive is for Windows x64."
-    );
-    let exe = root.join("target/release/light-qwen-cloud.exe");
-    ensure!(exe.is_file(), "Build the desktop executable first.");
-    let mut smoke = Command::new(&exe);
-    smoke
-        .arg("--smoke-test")
-        .env_remove("QWENCLOUD_TOKEN_PLAN_API_KEY");
-    run(&mut smoke)?;
-    let name = "Light QwenCloud";
-    let files = [
-        ("Light QwenCloud.exe", "target/release/light-qwen-cloud.exe"),
-        ("ReadMe.txt", "docs/quickstart.txt"),
-        ("LICENSE", "LICENSE"),
-        ("THIRD_PARTY_NOTICES.txt", "THIRD_PARTY_NOTICES.txt"),
-        ("docs/user-guide.md", "docs/user-guide.md"),
-        ("docs/images/welcome.png", "docs/images/welcome.png"),
-        ("docs/images/usage.png", "docs/images/usage.png"),
-        ("docs/images/mac-welcome.png", "docs/images/mac-welcome.png"),
-        ("docs/images/effort.png", "docs/images/effort.png"),
-        ("docs/images/yolo.png", "docs/images/yolo.png"),
-        ("docs/images/approval.png", "docs/images/approval.png"),
-        ("harness/package/README.md", "harness/package/README.md"),
-    ];
-    let dest = dist.join(format!("Light-QwenCloud-v{version}-Windows-x64.zip"));
-    let mut pending = tempfile::NamedTempFile::new_in(dist)?;
-    {
-        let mut writer = ZipWriter::new(pending.as_file_mut());
-        for (path, src) in &files {
-            writer.start_file(format!("{name}/{path}"), SimpleFileOptions::default())?;
-            io::copy(&mut File::open(root.join(src))?, &mut writer)?;
-        }
-        writer.finish()?;
-    }
-    pending.as_file().sync_all()?;
-    {
-        use std::io::Read;
-        let mut read = zip::ZipArchive::new(File::open(pending.path())?)?;
-        ensure!(read.len() == files.len(), "Unexpected files in desktop ZIP");
-        for (path, src) in &files {
-            let mut bytes = vec![];
-            read.by_name(&format!("{name}/{path}"))?
-                .read_to_end(&mut bytes)?;
-            ensure!(
-                bytes == fs::read(root.join(src))?,
-                "Re-read failed for {path}"
-            );
-        }
-    }
-    pending.persist(&dest)?;
-    println!(
-        "Desktop smoke and ZIP verification passed: {}",
-        dest.display()
-    );
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn desktop_version_follows_the_root_manifest() -> Result<()> {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let version = desktop_version(&root)?;
-        assert!(
-            fs::read_to_string(root.join("Cargo.toml"))?
-                .lines()
-                .any(|line| line == format!("version = \"{version}\""))
-        );
-        Ok(())
-    }
-    #[test]
-    fn archive_has_only_explicit_files() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let file = temp.path().join("out.zip");
-        fs::write(temp.path().join("package.json"), "{}")?;
-        fs::write(temp.path().join("ignore.local"), "local")?;
-        zip_package(temp.path(), &["package.json"], &file)?;
-        check::archive(temp.path(), &["package.json"], &file)?;
-        let mut input = zip::ZipArchive::new(File::open(file)?)?;
-        assert_eq!(input.len(), 1);
-        assert_eq!(
-            input.by_index(0)?.name(),
-            "dsh-light-qwen-cloud/package.json"
-        );
-        Ok(())
-    }
 
     #[test]
     #[ignore = "Build the debug qwen-panel first"]

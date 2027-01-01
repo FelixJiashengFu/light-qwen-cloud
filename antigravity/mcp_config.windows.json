@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "qwen": {
+      "command": "${PLUGIN_ROOT}/bin/light-qwen-mcp.exe",
+      "args": [
+        "--data-dir=${PLUGIN_DATA}"
+      ]
+    }
+  }
+}
