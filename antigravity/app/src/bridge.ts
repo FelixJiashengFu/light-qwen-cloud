@@ -5,6 +5,11 @@ import {
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
 
+declare const __LQC_VERSION__: string;
+
+/** Issued by the local server with this page. It rejects panel calls without it. */
+const PANEL_TOKEN = document.documentElement.dataset.panelToken ?? '';
+
 export type RpcReply = {
   ok: boolean;
   unchanged?: boolean;
@@ -26,6 +31,8 @@ export type MessageItem = {
   text: string;
   detail?: string;
   reasoning?: string;
+  /** The user's answer to a question asked during a turn. */
+  reply?: boolean;
   at: number;
 };
 
@@ -115,13 +122,17 @@ export type Snapshot = {
   undo: ApprovalItem | null;
   undoCount?: number;
   commandTimeoutSecs?: number;
+  autoRetry?: boolean;
   maxRounds?: number;
   maxOutput?: number;
+  maxOutputLimit?: number;
   tokenStop?: number;
   loadProjectInstructions?: boolean;
   customInstructions?: string;
   creditUsed?: number | null;
   creditLimit?: number;
+  /** Name and monthly Credits of each plan. */
+  plans?: [string, number][];
   creditUpdated?: number;
   templates?: PromptTemplate[];
   projectInstructions?: { source: string; bytes: number } | null;
@@ -156,7 +167,7 @@ export class HostBridge {
   }) {
     this.onToolPayload = opts.onToolPayload;
     this.onThemeChanged = opts.onThemeChanged;
-    this.app = new App({ name: 'light-qwen-cloud', version: '0.5.0' }, {});
+    this.app = new App({ name: 'light-qwen-cloud', version: __LQC_VERSION__ }, {});
 
     // Always register handlers before connect().
     this.app.onhostcontextchanged = (ctx) => {
@@ -205,7 +216,7 @@ export class HostBridge {
   async poll(payload: Record<string, unknown>): Promise<RpcReply> {
     const res = await this.app.callServerTool({
       name: 'qwen_panel_rpc',
-      arguments: payload,
+      arguments: { ...payload, panelToken: PANEL_TOKEN },
     });
     const sc = res.structuredContent as RpcReply | undefined;
     if (sc && typeof sc === 'object') return sc;

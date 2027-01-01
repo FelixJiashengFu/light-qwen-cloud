@@ -6,7 +6,8 @@
   "description": "Self-contained MCP App UI for Light QwenCloud inside Antigravity.",
   "scripts": {
     "build": "node scripts/build.mjs",
-    "verify": "node scripts/verify.mjs"
+    "verify": "node scripts/verify.mjs",
+    "test:app": "node --test test/app.test.mjs"
   },
   "devDependencies": {
     "@modelcontextprotocol/ext-apps": "^2.2.0",
