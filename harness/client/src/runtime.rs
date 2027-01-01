@@ -154,15 +154,8 @@ impl Runtime {
             self.act(v, json!({"action":"workspace","sessionId":v.session}));
             return;
         }
-        let interval = if !self.notice.borrow().text().is_empty() {
-            3_000.
-        } else if panel.is_some() && snap.as_ref().is_some_and(|s| s.busy) {
-            280.
-        } else if panel.is_some() {
-            950.
-        } else {
-            2450.
-        };
+        let busy = snap.as_ref().is_some_and(|s| s.busy);
+        let interval = self.notice.borrow().pause(panel.is_some(), busy);
         if js_sys::Date::now() - self.last_poll.get() >= interval {
             let mut request = json!({"action":"state"});
             if let Some(s) = snap.as_deref()

@@ -260,6 +260,16 @@ impl Notice {
     pub fn recover(&mut self) {
         self.poll.clear();
     }
+    /// Milliseconds between polls. Only trouble with polling itself slows it
+    /// down: a message about a failed copy must not hold back an approval.
+    pub fn pause(&self, visible: bool, busy: bool) -> f64 {
+        match (self.offline(), visible, busy) {
+            (true, ..) => 3_000.,
+            (_, true, true) => 280.,
+            (_, true, false) => 950.,
+            _ => 2_450.,
+        }
+    }
 }
 
 /// Longest task the sidebar sends, in bytes.
@@ -465,6 +475,19 @@ mod tests {
         assert_eq!(notice.text(), "操作未确认");
         notice.act("");
         assert!(notice.text().is_empty());
+    }
+    #[test]
+    fn only_failed_polls_slow_polling_down() {
+        let mut notice = Notice::default();
+        assert_eq!(notice.pause(true, true), 280.);
+        notice.act("复制失败");
+        assert_eq!(notice.pause(true, true), 280.);
+        assert_eq!(notice.pause(true, false), 950.);
+        assert_eq!(notice.pause(false, true), 2_450.);
+        notice.lose("正在重试");
+        assert_eq!(notice.pause(true, true), 3_000.);
+        notice.recover();
+        assert_eq!(notice.pause(true, true), 280.);
     }
     #[test]
     fn stored_drafts_never_hold_a_key() {
