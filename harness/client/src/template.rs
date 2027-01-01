@@ -1,6 +1,6 @@
 //! Only local markup and fixed URLs enter the DOM unescaped. Remote content
 //! is text, never interpreted as HTML, Markdown links, images or attributes.
-use crate::model::{Approval, Message, Summary, ThinkingOption};
+use crate::model::{Approval, Import, Message, Summary, Template, ThinkingOption};
 use std::fmt::Write;
 
 pub const PLAN: &str =
@@ -32,6 +32,8 @@ fn icon(name: &str) -> String {
         "code" => "m8 7-5 5 5 5m8-10 5 5-5 5m-2-13-4 16",
         "document" => "M5 3h10l4 4v14H5z M9 12h6m-6 4h4M14 3v5h5",
         "review" => "M18 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0m-2 5 5 6M8 10l2 2 4-4",
+        "lines" => "M4 6h16M4 12h16M4 18h9",
+        "refresh" => "M20 11a8 8 0 1 0-2 6M20 5v6h-6",
         "dot" => "M5 12h.1m6.9 0h.1m6.9 0h.1",
         _ => "M12 3a9 9 0 1 1-9 9c0-5 4-9 9-9z M13 14l7 7",
     };
@@ -76,6 +78,12 @@ fn icon_btn(action: &str, glyph: &str, label: &str) -> String {
         icon(glyph)
     )
 }
+fn subhead(title: &str, label: &str) -> String {
+    format!(
+        r#"<div class="lqc-subhead">{}<h2>{title}</h2></div>"#,
+        icon_btn("back", "back", label)
+    )
+}
 fn external(url: &str, label: &str) -> String {
     format!(
         r#"<a class="lqc-ext" href="{url}" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">{label}{}</a>"#,
@@ -118,6 +126,7 @@ pub fn panel() -> String {
       <div class="lqc-project">
         <button type="button" data-act="bind" title="跟随当前项目">{}<span data-ui="project">跟随当前项目</span></button>
         <span data-ui="branch_badge" class="lqc-branch" hidden>分支</span>
+        <button type="button" class="lqc-git" data-act="git" title="查看 Git 改动" hidden>{}<span data-ui="git_branch"></span><em data-ui="git_count"></em></button>
         <span class="lqc-meter" data-ui="tokens">本机 0 tokens</span>
       </div>
       <div class="lqc-flow" data-ui="flow" role="region" aria-label="QwenCloud 对话" tabindex="0">
@@ -132,6 +141,7 @@ pub fn panel() -> String {
           </div>
         </div>
         <div data-ui="messages"></div>
+        <div class="lqc-retry" data-ui="retry_row" hidden><button type="button" class="lqc-scope" data-act="retry">{}重试上条</button></div>
         <div data-ui="progress" hidden class="lqc-progress"><span></span><span data-ui="progress_text"></span></div>
       </div>
       <div class="lqc-pending" data-ui="pending" hidden></div>
@@ -160,6 +170,8 @@ pub fn panel() -> String {
         <div class="lqc-foot">
           <label class="lqc-effort">推理强度<select data-ui="effort" aria-label="推理强度"></select></label>
           <button type="button" class="lqc-scope" data-act="context" title="调整下条消息携带的历史">上下文 · <span data-ui="scope_label">全部</span></button>
+          <button type="button" class="lqc-scope lqc-tool" data-act="files" title="引用项目文件" aria-label="引用项目文件">{}<span>引用</span></button>
+          <button type="button" class="lqc-scope lqc-tool" data-act="templates" title="提示模板" aria-label="提示模板">{}<span>模板</span></button>
           <span class="lqc-shortcut">Shift + Enter 换行</span>
           <span data-ui="yolo_badge" class="lqc-risk" hidden>YOLO · 自动执行</span>
           {}
@@ -167,6 +179,7 @@ pub fn panel() -> String {
       </div>
     </div>"#,
         icon("folder"),
+        icon("branch"),
         hero(),
         icon("key"),
         icon("folder"),
@@ -175,9 +188,12 @@ pub fn panel() -> String {
         icon("right"),
         icon("code"),
         icon("right"),
+        icon("refresh"),
         icon_btn("favorite", "star", "收藏当前模型"),
         icon("stop"),
         icon("send"),
+        icon("document"),
+        icon("lines"),
         external(PLAN, "官方 Credits")
     );
 
@@ -193,7 +209,8 @@ pub fn panel() -> String {
          <label><span>专属 API Key</span>
            <input type="password" aria-label="Token Plan 专属密钥" data-ui="secret" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="sk-sp-… 或 sk-spd-…"/>
          </label>
-         <p>仅本次运行有效。请勿在主聊天发送密钥。</p>
+         <label class="lqc-check" data-ui="save_key_row" hidden><input type="checkbox" data-ui="save_key"/><span>在本机加密保存</span></label>
+         <p data-ui="key_note">仅本次运行有效。请勿在主聊天发送密钥。</p>
          <div class="lqc-row lqc-actions"><button type="button" data-act="forget">清除密钥</button><button type="button" data-act="save" class="lqc-primary">本次使用</button></div>
         </section>
         <section class="lqc-block">
@@ -212,6 +229,34 @@ pub fn panel() -> String {
          <p data-ui="usage"></p>
          <p class="lqc-turn-report" data-ui="turn_report"></p>
          <p>本机记录的是模型报告的 token 数。实际 Credits 以官方控制台为准。</p>
+        </section>
+        <section class="lqc-block">
+         <details class="lqc-more"><summary>请求限制</summary><div>
+          {}{}{}{}
+          <p>阈值按每个会话分别累计，0 为不限。达到阈值或用量缺失后，暂停下一次请求。正在进行的请求可能超过设定值。</p>
+          <div class="lqc-row lqc-actions"><button type="button" data-act="save_limits" class="lqc-soft">保存限制</button></div>
+         </div></details>
+         <details class="lqc-more"><summary>运行方式与指令</summary><div>
+          <label class="lqc-check"><input type="checkbox" data-ui="auto_retry"/><span>繁忙时自动重试</span></label>
+          <p>仅在服务拒绝开始处理时重发（限流、繁忙或无法连接），最多 3 次。回复中断后不会重发。</p>
+          <label class="lqc-check"><input type="checkbox" data-ui="load_rules"/><span>自动加载项目规则</span></label>
+          <p data-ui="rules_note"></p>
+          <label><span>自定义指令（随每轮系统提示附带，最多 8 KiB）</span>
+           <textarea data-ui="custom" rows="4" maxlength="8192" spellcheck="false" placeholder="例如：优先使用简洁中文回复，改动后说明验证命令。"></textarea>
+          </label>
+          <div class="lqc-row lqc-actions"><button type="button" data-act="save_custom" class="lqc-soft">保存指令</button></div>
+         </div></details>
+         <details class="lqc-more"><summary>Credits 手动记录</summary><div>
+          {}{}
+          <p data-ui="credit_note"></p>
+          <p>Credits 以官网为准，不会从 tokens 推算余额。</p>
+          <div class="lqc-row lqc-actions"><button type="button" data-act="save_credits" class="lqc-soft">保存记录</button></div>
+         </div></details>
+         <details class="lqc-more"><summary>当前项目</summary><div>
+          <div data-ui="project_path" class="lqc-code"></div>
+          <p>解除后开始新对话，权限改为仅对话，不再访问项目文件。已保存的会话不受影响，可随时重新跟随当前项目。</p>
+          <div class="lqc-row lqc-actions"><button type="button" data-act="detach">解除项目绑定</button></div>
+         </div></details>
         </section>
       </div>
     </div>
@@ -266,7 +311,7 @@ pub fn panel() -> String {
       </div>
     </div>
     <div class="lqc-screen lqc-inner" data-ui="rename" hidden>
-      <div class="lqc-subhead">{}<h2>修改会话名称</h2></div>
+      {}
       <div class="lqc-scroll">
         <section class="lqc-block">
           <input type="text" data-ui="rename_text" maxlength="80" autocomplete="off" aria-label="会话名称"/>
@@ -288,21 +333,130 @@ pub fn panel() -> String {
       </div>
     </div>
     <div class="lqc-screen lqc-inner" data-ui="records" hidden>
-      <div class="lqc-subhead">{}<h2>项目会话记录</h2></div>
+      <div class="lqc-subhead">{}<h2>项目会话记录</h2><button type="button" class="lqc-scope lqc-aside" data-act="imports" title="导入当前项目的 Qwen Code 会话">导入</button></div>
       <div class="lqc-search"><input type="search" autocomplete="off" data-ui="search" aria-label="搜索会话" placeholder="搜索标题或最近消息"/></div>
       <div class="lqc-scroll lqc-history" data-ui="list"></div>
     </div>"#,
         icon_btn("back", "back", "返回对话"),
         external(KEYS, "获取密钥"),
         external(PLAN, "查看 Credits"),
+        number("每轮最多请求", "max_rounds", "1 到 32"),
+        number("单次输出上限", "max_output", "256 到 65,536 tokens"),
+        number("会话暂停阈值", "token_stop", "累计 tokens，0 为不限"),
+        number("命令超时", "timeout", "30 到 600 秒"),
+        number("已用", "credit_used", "留空为未记录"),
+        number("总额度", "credit_limit", "1 到 100,000,000"),
         icon_btn("back", "back", "返回对话"),
         icon_btn("back", "back", "返回对话"),
         icon_btn("back", "back", "返回对话"),
         icon_btn("back", "back", "返回对话"),
-        icon_btn("back", "back", "返回对话"),
+        subhead("修改会话名称", "返回记录"),
         icon_btn("back", "back", "返回对话")
     );
+    html.push_str(&project_pages());
+    html.push_str(&library_pages());
     html
+}
+fn number(label: &str, key: &str, hint: &str) -> String {
+    format!(
+        r#"<label class="lqc-row"><span>{label}<small>{hint}</small></span><input type="text" inputmode="numeric" autocomplete="off" maxlength="12" data-ui="{key}"/></label>"#
+    )
+}
+/// Project files and Git. Both only read, and nothing reaches the model
+/// before the user sends the draft.
+fn project_pages() -> String {
+    format!(
+        r#"<div class="lqc-screen lqc-inner" data-ui="files_page" hidden>
+      {}
+      <div class="lqc-search"><input type="search" data-ui="file_query" maxlength="80" autocomplete="off" spellcheck="false" aria-label="按文件名筛选" placeholder="文件名或通配符，如 *.rs"/></div>
+      <div data-ui="files_note" class="lqc-find-count" role="status"></div>
+      <div class="lqc-scroll lqc-files" data-ui="files"></div>
+    </div>
+    <div class="lqc-screen lqc-inner" data-ui="file_page" hidden>
+      <div class="lqc-subhead">{}<h2 data-ui="file_name"></h2></div>
+      <div class="lqc-search lqc-range">
+        <label>第 <input type="text" inputmode="numeric" maxlength="9" autocomplete="off" data-ui="file_first" aria-label="起始行"/></label>
+        <label>到 <input type="text" inputmode="numeric" maxlength="9" autocomplete="off" data-ui="file_last" aria-label="结束行"/> 行</label>
+        <span data-ui="file_note" role="status"></span>
+      </div>
+      <pre class="lqc-source" data-ui="file_source" tabindex="0" aria-label="所选原文"></pre>
+      <div class="lqc-bottom">
+        <p>所选原文会加入输入框，最多 500 行。请检查隐私内容，只有发送任务时才会交给模型。</p>
+        <button type="button" data-act="add_file" class="lqc-primary">加入草稿</button>
+      </div>
+    </div>
+    <div class="lqc-screen lqc-inner" data-ui="git_page" hidden>
+      <div class="lqc-subhead">{}<h2>Git 改动</h2>{}</div>
+      <div class="lqc-scroll" data-ui="git_scroll" tabindex="-1">
+        <section class="lqc-block">
+          <div class="lqc-row"><strong data-ui="git_name"></strong><span data-ui="git_note" class="lqc-code" role="status"></span></div>
+          <div data-ui="git_body" class="lqc-stack">
+            <div class="lqc-segment" role="group" aria-label="差异范围">
+              <button type="button" data-act="git_unstaged" aria-pressed="true">未暂存</button>
+              <button type="button" data-act="git_staged" aria-pressed="false">已暂存</button>
+            </div>
+            <details class="lqc-more" data-ui="git_changed"><summary data-ui="git_files_note"></summary><div data-ui="git_files" class="lqc-files"></div></details>
+            <div class="lqc-row" data-ui="git_filter" hidden><span data-ui="git_path" class="lqc-code"></span><button type="button" class="lqc-scope" data-act="git_all">显示全部</button></div>
+            <p data-ui="git_empty"></p>
+            <pre class="lqc-diff" data-ui="git_diff" tabindex="0" aria-label="差异"></pre>
+          </div>
+        </section>
+      </div>
+    </div>"#,
+        subhead("引用项目文件", "返回对话"),
+        icon_btn("back", "back", "返回文件列表"),
+        icon_btn("back", "back", "返回对话"),
+        icon_btn("git_refresh", "refresh", "刷新"),
+    )
+}
+/// Saved conversations and templates.
+fn library_pages() -> String {
+    format!(
+        r#"<div class="lqc-screen lqc-inner" data-ui="confirm" hidden>
+      <div class="lqc-subhead"><h2 data-ui="confirm_title"></h2></div>
+      <div class="lqc-scroll">
+        <section class="lqc-block">
+          <strong data-ui="confirm_name"></strong>
+          <p data-ui="confirm_text"></p>
+          <button type="button" data-act="confirm_delete" class="lqc-destructive">确认删除</button>
+          <button type="button" data-ui="confirm_cancel" data-act="back">取消</button>
+        </section>
+      </div>
+    </div>
+    <div class="lqc-screen lqc-inner" data-ui="export" hidden>
+      {}
+      <div class="lqc-find-count" data-ui="export_note" role="status"></div>
+      <pre class="lqc-source" data-ui="export_text" tabindex="0" aria-label="导出预览"></pre>
+      <div class="lqc-bottom">
+        <p>包含问答正文，不含思考过程和工具输出。请检查隐私内容后再分享。</p>
+        <div class="lqc-row lqc-actions"><button type="button" data-act="copy_export">复制</button><button type="button" data-act="save_export" class="lqc-primary">保存为文件</button></div>
+      </div>
+    </div>
+    <div class="lqc-screen lqc-inner" data-ui="import" hidden>
+      {}
+      <div class="lqc-find-count" data-ui="import_note" role="status"></div>
+      <div class="lqc-scroll lqc-history" data-ui="import_list" tabindex="-1"></div>
+      <div class="lqc-bottom"><p>只读取当前项目的本机记录。导入会创建新的会话副本，保留可见的问答正文，不会运行旧工具或自动发送消息。</p></div>
+    </div>
+    <div class="lqc-screen lqc-inner" data-ui="templates" hidden>
+      <div class="lqc-subhead">{}<h2>提示模板</h2><button type="button" class="lqc-scope lqc-aside" data-act="new_template">新建</button></div>
+      <div class="lqc-scroll lqc-history" data-ui="template_list" tabindex="-1"></div>
+    </div>
+    <div class="lqc-screen lqc-inner" data-ui="template" hidden>
+      <div class="lqc-subhead">{}<h2 data-ui="template_title"></h2></div>
+      <div class="lqc-scroll">
+        <section class="lqc-block">
+          <label><span>名称</span><input type="text" data-ui="template_name" maxlength="40" autocomplete="off" placeholder="例如：安全审查"/></label>
+          <label><span>正文</span><textarea data-ui="template_text" rows="8" maxlength="8192" spellcheck="false" placeholder="使用时会加入输入框，可以继续编辑。"></textarea></label>
+          <button type="button" data-act="save_template" class="lqc-primary">保存模板</button>
+        </section>
+      </div>
+    </div>"#,
+        subhead("导出 Markdown", "返回记录"),
+        subhead("导入 Qwen Code 会话", "返回记录"),
+        icon_btn("back", "back", "返回对话"),
+        icon_btn("back", "back", "返回模板"),
+    )
 }
 
 pub fn esc(s: &str) -> String {
@@ -362,7 +516,10 @@ pub fn thinking_options(items: &[ThinkingOption]) -> String {
 }
 
 pub fn diff_preview(a: &Approval) -> String {
-    if !matches!(a.tool.as_str(), "replace_text" | "undo_edit") {
+    if !matches!(
+        a.tool.as_str(),
+        "replace_text" | "multi_replace_text" | "undo_edit"
+    ) {
         return esc(&a.preview);
     }
     let mut html = String::new();
@@ -394,7 +551,7 @@ pub fn approval(a: &Approval) -> String {
     let field = if a.question {
         r#"<textarea rows="2" aria-label="回答问题" data-ui="answer" maxlength="8192" placeholder="输入你的回答…"></textarea>"#
     } else {
-        ""
+        r#"<details class="lqc-more"><summary>说明拒绝原因（可选）</summary><textarea rows="2" aria-label="拒绝原因" data-ui="reason" maxlength="2000" placeholder="例如：请先补充测试，再修改这个文件。"></textarea></details>"#
     };
     let yes = if a.question {
         "提交回答"
@@ -407,6 +564,85 @@ pub fn approval(a: &Approval) -> String {
         esc(&a.id),
         esc(&a.label),
         diff_preview(a)
+    )
+}
+
+/// Colour a unified diff. Signs count only inside a hunk, so the summary and
+/// file headers keep a neutral tone.
+pub fn git_diff(diff: &str) -> String {
+    let mut html = String::new();
+    let mut hunk = false;
+    for line in diff.split_inclusive('\n') {
+        if line.starts_with("diff --git ") {
+            hunk = false;
+        } else if line.starts_with("@@") {
+            hunk = true;
+        }
+        let kind = match line.as_bytes().first() {
+            Some(b'+') if hunk => "added",
+            Some(b'-') if hunk => "removed",
+            Some(b' ') if hunk => {
+                html.push_str(&esc(line));
+                continue;
+            }
+            _ => "meta",
+        };
+        let _ = write!(
+            html,
+            r#"<span class="lqc-diff-{kind}">{}</span>"#,
+            esc(line)
+        );
+    }
+    html
+}
+
+/// Line numbers live in an attribute, so copying the text leaves them out.
+pub fn source(content: &str, first: usize) -> String {
+    let mut html = String::new();
+    for (i, line) in content.split_inclusive('\n').enumerate() {
+        let _ = write!(
+            html,
+            r#"<span class="lqc-line" data-line="{}">{}</span>"#,
+            first + i,
+            esc(line)
+        );
+    }
+    html
+}
+
+pub fn file_row(action: &str, path: &str) -> String {
+    let (dir, name) = path
+        .trim_end_matches('/')
+        .rsplit_once(['/', '\\'])
+        .unwrap_or(("", path));
+    let path = esc(path);
+    format!(
+        r#"<button type="button" class="lqc-file" data-act="{action}" data-path="{path}" title="{path}"><span>{}</span><small>{}</small></button>"#,
+        esc(name),
+        esc(dir)
+    )
+}
+
+pub fn template_row(t: &Template) -> String {
+    let id = esc(&t.id);
+    let text = t.text.chars().take(160).collect::<String>();
+    format!(
+        r#"<div class="lqc-record-group"><button type="button" class="lqc-record" data-act="use_template" data-id="{id}"><span class="lqc-row"><strong>{}</strong><em>使用</em></span><span class="lqc-snippet">{}</span></button><div class="lqc-record-tools"><button type="button" data-act="edit_template" data-id="{id}">编辑</button><button type="button" data-act="drop_template" data-id="{id}">删除</button></div></div>"#,
+        esc(&t.name),
+        esc(&text)
+    )
+}
+
+pub fn import_row(item: &Import, date: &str) -> String {
+    let preview = item.preview.chars().take(160).collect::<String>();
+    format!(
+        r#"<button type="button" class="lqc-record" data-act="import_run" data-index="{}"><span class="lqc-row"><strong>{}</strong><em>导入并继续</em></span><span class="lqc-snippet">{}</span><small>{} · {} · {} 条</small></button>"#,
+        item.index,
+        esc(&item.title),
+        esc(&preview),
+        esc(date),
+        esc(&item.source),
+        item.count
     )
 }
 
@@ -540,6 +776,10 @@ fn markdown(s: &str) -> String {
     out
 }
 pub fn message(m: &Message, index: usize) -> String {
+    // The helper's index survives when older messages leave the list.
+    let key = m
+        .index
+        .map_or_else(|| format!("n{index}"), |i| i.to_string());
     let actions = |user: bool| {
         format!(
             r#"<span class="lqc-message-actions">{}{}{}</span>"#,
@@ -558,7 +798,7 @@ pub fn message(m: &Message, index: usize) -> String {
     };
     match m.role.as_str() {
         "user" => format!(
-            r#"<article class="lqc-question" data-index="{index}"><div class="lqc-user">{}</div>{}</article>"#,
+            r#"<article class="lqc-question" data-message="{key}" data-index="{index}"><div class="lqc-user">{}</div>{}</article>"#,
             esc(&m.text),
             actions(true)
         ),
@@ -573,18 +813,24 @@ pub fn message(m: &Message, index: usize) -> String {
                 )
             };
             format!(
-                r#"<article class="lqc-reply" data-index="{index}"><div class="lqc-row"><strong>QwenCloud</strong>{}</div>{reasoning}<div class="lqc-answer">{}</div></article>"#,
+                r#"<article class="lqc-reply" data-message="{key}" data-index="{index}"><div class="lqc-row"><strong>QwenCloud</strong>{}</div>{reasoning}<div class="lqc-answer">{}</div></article>"#,
                 actions(false),
                 markdown(&m.text)
             )
         }
         "tool" if !m.detail.is_empty() => format!(
-            r#"<details class="lqc-action"><summary>{}</summary><pre>{}</pre></details>"#,
+            r#"<details class="lqc-action" data-message="{key}"><summary>{}</summary><pre>{}</pre></details>"#,
             esc(&m.text),
             esc(&m.detail)
         ),
-        "tool" => format!(r#"<div class="lqc-action">{}</div>"#, esc(&m.text)),
-        _ => format!(r#"<div class="lqc-note">{}</div>"#, esc(&m.text)),
+        "tool" => format!(
+            r#"<div class="lqc-action" data-message="{key}">{}</div>"#,
+            esc(&m.text)
+        ),
+        _ => format!(
+            r#"<div class="lqc-note" data-message="{key}">{}</div>"#,
+            esc(&m.text)
+        ),
     }
 }
 
@@ -599,7 +845,7 @@ pub fn record(item: &Summary, date: &str, current: bool) -> String {
         "置顶"
     };
     format!(
-        r#"<div class="lqc-record-group"><button type="button" class="lqc-record" data-act="resume" data-id="{id}" {}><span class="lqc-row"><strong>{prefix}{title}</strong><em>{suffix}</em></span><span class="lqc-snippet">{}</span><small>{} · {} · {} 条</small></button><div class="lqc-record-tools"><button type="button" data-act="pin" data-id="{id}">{pin}</button><button type="button" data-act="rename" data-id="{id}">改名</button></div></div>"#,
+        r#"<div class="lqc-record-group"><button type="button" class="lqc-record" data-act="resume" data-id="{id}" {}><span class="lqc-row"><strong>{prefix}{title}</strong><em>{suffix}</em></span><span class="lqc-snippet">{}</span><small>{} · {} · {} 条</small></button><div class="lqc-record-tools"><button type="button" data-act="pin" data-id="{id}">{pin}</button><button type="button" data-act="rename" data-id="{id}">改名</button><button type="button" data-act="export" data-id="{id}">导出</button><button type="button" data-act="delete" data-id="{id}">删除</button></div></div>"#,
         if current { "disabled" } else { "" },
         esc(&item.snippet),
         esc(date),
@@ -696,6 +942,91 @@ mod tests {
         );
     }
     #[test]
+    fn every_text_replacement_is_coloured() {
+        for (tool, toned) in [
+            ("replace_text", true),
+            ("multi_replace_text", true),
+            ("undo_edit", true),
+            ("run_command", false),
+        ] {
+            let html = diff_preview(&Approval {
+                tool: tool.into(),
+                preview: "a.rs\n- <old>\n+ new\n\na.rs\n- x\n+ y".into(),
+                ..Default::default()
+            });
+            assert_eq!(
+                html.matches("lqc-diff-removed").count(),
+                if toned { 2 } else { 0 }
+            );
+            assert!(html.contains("&lt;old&gt;") && !html.contains("<old>"));
+        }
+    }
+    #[test]
+    fn git_signs_count_only_inside_hunks() {
+        let html = git_diff(
+            " a.sql | 2 +-\n\ndiff --git a/a.sql b/a.sql\n--- a/a.sql\n+++ b/a.sql\n@@ -1,2 +1,2 @@\n same <b>\n--- old comment\n+++ counter\ndiff --git a/b b/b\n--- a/b\n",
+        );
+        assert_eq!(html.matches("lqc-diff-removed").count(), 1);
+        assert_eq!(html.matches("lqc-diff-added").count(), 1);
+        assert!(html.contains(r#"<span class="lqc-diff-removed">--- old comment"#));
+        assert!(html.contains(" same &lt;b&gt;"));
+        assert!(!html.contains("<b>"));
+    }
+    #[test]
+    fn project_and_library_rows_are_text() {
+        let rows = [
+            source("fn <a>() {\n}\n", 41),
+            file_row("open_file", "src/<img>\".rs"),
+            template_row(&Template {
+                id: "\"><img>".into(),
+                name: "<img>".into(),
+                text: "<img>".into(),
+            }),
+            import_row(
+                &Import {
+                    title: "<img>".into(),
+                    source: "<img>".into(),
+                    preview: "<img>".into(),
+                    ..Default::default()
+                },
+                "<img>",
+            ),
+        ];
+        for html in &rows {
+            assert!(!html.contains("<img>") && !html.contains("<a>"), "{html}");
+        }
+        assert!(rows[0].contains(r#"data-line="41""#) && rows[0].contains(r#"data-line="42""#));
+        assert_eq!(rows[0].matches("lqc-line").count(), 2);
+        assert!(rows[1].contains("<small>src</small>"));
+        assert!(file_row("git_file", "docs/").contains("<span>docs/</span>"));
+    }
+    #[test]
+    fn only_operations_offer_a_reason() {
+        let mut a = Approval::default();
+        assert!(approval(&a).contains("data-ui=\"reason\""));
+        a.question = true;
+        let html = approval(&a);
+        assert!(html.contains("data-ui=\"answer\"") && !html.contains("data-ui=\"reason\""));
+    }
+    #[test]
+    fn messages_keep_their_key_when_the_list_moves() {
+        let m = Message {
+            role: "assistant".into(),
+            index: Some(40),
+            ..Default::default()
+        };
+        for local in [3, 4] {
+            let html = message(&m, local);
+            assert!(html.contains(r#"data-message="40""#));
+            assert!(html.contains(&format!(r#"data-index="{local}""#)));
+        }
+        let note = Message {
+            role: "notice".into(),
+            ..Default::default()
+        };
+        assert!(message(&note, 0).contains(r#"data-message="n0""#));
+    }
+    #[test]
     fn highlighted_fences_keep_markup_escaped_while_streaming() {
         let body = markdown("~~~python\nprint('<tag>') # comment\n~~~\nnext");
         assert!(body.contains("lqc-ink-string") && body.contains("lqc-ink-comment"));
@@ -720,6 +1051,17 @@ mod tests {
         ] {
             assert!(p.contains(&format!("data-ui=\"{attr}\"")))
         }
+        // Each part is found by its name, so a repeated one would be dead.
+        let names = p
+            .split("data-ui=\"")
+            .skip(1)
+            .filter_map(|s| s.split('"').next())
+            .collect::<Vec<_>>();
+        let mut unique = names.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), names.len());
+        assert!(!p.contains("{}"));
         assert!(p.contains(PLAN) && p.contains(KEYS) && p.contains("type=\"password\""));
         assert!(toggle().contains("data-act=\"toggle\""));
         assert_eq!(grouped(1250000), "1,250,000");
