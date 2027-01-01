@@ -169,7 +169,7 @@
 @container lqc (width < 560px) {
     .lqc .lqc-shortcut {display:none}
 }
-@container lqc (width < 400px) {
+@container lqc (width < 420px) {
     .lqc .lqc-foot .lqc-ext {display:none}
 }
 .lqc .lqc-effort {display:flex;gap:6px;align-items:center;font-size:12px;color:var(--muted)}
@@ -369,7 +369,7 @@
 .lqc .lqc-segment button {flex:1;min-height:27px;padding:3px 8px;font-size:12px;color:var(--muted)}
 .lqc .lqc-segment button[aria-pressed=true] {background:var(--paper);color:var(--accent);box-shadow:0 1px 3px #16103314}
 .lqc pre.lqc-diff {border:1px solid var(--line);border-radius:10px;padding:9px 10px;background:var(--soft);white-space:pre-wrap;overflow-wrap:anywhere}
-@container lqc (width < 455px) {
+@container lqc (width < 480px) {
     .lqc .lqc-tool {padding:4px 6px}
     .lqc .lqc-tool span {display:none}
 }
