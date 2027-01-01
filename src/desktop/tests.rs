@@ -368,10 +368,7 @@ fn model_picker_filters_by_name_and_favorites_survive_reload() {
     prefs.toggle_favorite("glm-5.4").unwrap();
     assert!(prefs.toggle_favorite("not-a-model").is_err());
     screen.app.app.settings(prefs).unwrap();
-    assert_eq!(
-        screen.app.app.store.preferences().unwrap().favorites,
-        ["glm-5.4"]
-    );
+    assert_eq!(screen.app.app.store.preferences().0.favorites, ["glm-5.4"]);
     screen.shortcut(Key::K);
     assert!(screen.shown("已收藏"));
     screen.frame(vec![GuiEvent::Text("1214".into())]);

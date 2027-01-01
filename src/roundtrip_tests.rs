@@ -286,9 +286,8 @@ async fn restored_history_and_reviewed_interleaved_calls() -> Result<()> {
         Usage {
             input: 38,
             output: 8,
-            cached: 0,
             requests: 2,
-            unreported: 0
+            ..Default::default()
         }
     );
     assert_eq!(text, "准备操作。写入一项，拒绝一项。");
@@ -582,6 +581,79 @@ async fn last_request_asks_for_a_summary() -> Result<()> {
     Ok(())
 }
 
+/// Output that hits the limit is continued once. Its cut tool call never runs.
+#[tokio::test]
+async fn output_cut_at_the_limit_continues_in_smaller_steps() -> Result<()> {
+    let (api, listener) = fixture().await?;
+    let tmp = tempfile::tempdir()?;
+    let root = dunce::canonicalize(tmp.path())?;
+    let mut chat = Conversation::new(Some(root.clone()), "auto");
+    chat.messages.push(Message::new(Role::User, "创建文件"));
+    let prefs = Preferences {
+        mode: Mode::Yolo,
+        ..Default::default()
+    };
+    let (tx, events) = mpsc::channel();
+    let (_decide, replies) = unbounded_channel();
+    let call = |args: &str| {
+        json!({"tool_calls":[{"index":0,"id":"c","type":"function","function":{
+            "name":"create_file","arguments":args}}]})
+    };
+    let server = async {
+        let (stream, _) = request(&listener).await?;
+        // Complete JSON, yet the reply ended early.
+        let cut = call(r#"{"path":"a.txt","content":"half"}"#);
+        let said = json!({"content":"先写文件。"});
+        sse(stream, vec![said, cut], "length", true, true).await?;
+        let (stream, body) = request(&listener).await?;
+        let messages = body["messages"].as_array().unwrap();
+        let last = &messages[messages.len() - 2..];
+        assert_eq!(last[0]["content"], "先写文件。");
+        assert!(last[0].get("tool_calls").is_none());
+        assert!(last[1]["content"].as_str().unwrap().contains("cut off"));
+        assert!(!root.join("a.txt").exists());
+        // Some models send nothing when no argument is required.
+        let list = json!({"tool_calls":[{"index":0,"id":"f","type":"function","function":{
+            "name":"find_files","arguments":""}}]});
+        sse(stream, vec![list], "tool_calls", true, true).await?;
+        let (stream, body) = request(&listener).await?;
+        let messages = body["messages"].as_array().unwrap();
+        let last = &messages[messages.len() - 2..];
+        assert_eq!(last[0]["tool_calls"][0]["function"]["arguments"], "{}");
+        assert!(last[1]["content"].as_str().unwrap().contains("未找到"));
+        sse(
+            stream,
+            vec![json!({"reasoning_content":"…"})],
+            "length",
+            true,
+            true,
+        )
+        .await?;
+        let (stream, _) = request(&listener).await?;
+        sse(
+            stream,
+            vec![json!({"reasoning_content":"…"})],
+            "length",
+            true,
+            true,
+        )
+        .await
+    };
+    let (result, served) = timeout(DEADLINE, async {
+        tokio::join!(turn(&api, &prefs, &chat, &tx, replies), server)
+    })
+    .await?;
+    served?;
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("思考用完了"), "{error}");
+    let notes = events
+        .try_iter()
+        .filter(|e| matches!(e, Event::Tool { label, .. } if label.contains("分步继续")));
+    assert_eq!(notes.count(), 2);
+    assert_eq!(std::fs::read_dir(tmp.path())?.count(), 0);
+    Ok(())
+}
+
 #[tokio::test]
 async fn yolo_runs_tools_without_cards_but_asks_questions_and_keeps_guards() -> Result<()> {
     let (api, listener) = fixture().await?;
@@ -652,7 +724,7 @@ async fn yolo_runs_tools_without_cards_but_asks_questions_and_keeps_guards() -> 
             seen.iter()
                 .filter(|event| matches!(event, Event::Edited(_)))
                 .count(),
-            1
+            2
         );
         assert_eq!(std::fs::read_to_string(project.join("note.txt"))?, "two");
         assert!(!root.join("outside.txt").exists() && !project.join(".env").exists());
@@ -678,8 +750,12 @@ async fn yolo_runs_tools_without_cards_but_asks_questions_and_keeps_guards() -> 
             .collect();
         assert_eq!(results.len(), 7);
         assert!(results[2].contains("two") && results[3].contains("YOLO-CHECK"));
+        assert!(seen.iter().any(|event| matches!(
+            event, Event::Answered { question, answer } if question == "下一步？" && answer == "结束"
+        )) || events.try_iter().any(|event| matches!(event, Event::Answered { .. })));
         let receipt = seen
             .iter()
+            .rev()
             .find_map(|event| match event {
                 Event::Edited(edit) => Some(edit),
                 _ => None,

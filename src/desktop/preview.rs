@@ -60,9 +60,8 @@ pub(super) fn configure(app: &mut Desktop, ctx: &Context) {
             c.usage = Usage {
                 input: 1850,
                 output: 352,
-                cached: 0,
                 requests: 2,
-                unreported: 0,
+                ..Default::default()
             };
             app.app.history.insert(0, c.summary());
         }

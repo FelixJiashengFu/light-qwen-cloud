@@ -524,6 +524,7 @@ impl Panel {
                 self.controller
                     .undo_edit(Uuid::parse_str(get("editId")?)?)?;
             }
+            "acknowledge_usage" => self.controller.acknowledge_usage()?,
             "interrupt" => self.controller.stop()?,
             "decide" => self.controller.decide(
                 Uuid::parse_str(get("approvalId")?)?,

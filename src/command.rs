@@ -249,6 +249,17 @@ fn mac_path(path: &std::ffi::OsStr, home: Option<&Path>) -> Result<std::ffi::OsS
     Ok(std::env::join_paths(paths)?)
 }
 
+/// The command travels in an environment variable. Written after this text
+/// on the command line, a syntax error would stop PowerShell before it
+/// switches to UTF-8, and files written with `>` would be UTF-16.
+#[cfg(windows)]
+const PS_COMMAND: &str = "LIGHT_COMMAND";
+#[cfg(windows)]
+const PS_START: &str = "[Console]::OutputEncoding=$OutputEncoding=[Text.UTF8Encoding]::new($false);\
+$ProgressPreference='SilentlyContinue';\
+foreach($c in 'Out-File','Set-Content','Add-Content'){$PSDefaultParameterValues[\"${c}:Encoding\"]='utf8'};\
+try{$c=[ScriptBlock]::Create($env:LIGHT_COMMAND)}catch{[Console]::Error.WriteLine($_.Exception.InnerException.Message);exit 1};\
+$env:LIGHT_COMMAND=$null;";
 /// Windows PowerShell reports 1 for every failed native program. Return the
 /// program's own code. Redirected stderr text alone is not a failure.
 #[cfg(windows)]
@@ -256,7 +267,7 @@ const PS_EXIT: &str = "if($?){exit 0};if($LASTEXITCODE){exit $LASTEXITCODE};if($
 
 pub(crate) async fn run_shell(root: &Path, command: &str, timeout_secs: u32) -> Result<Report> {
     let timeout_secs = timeout_secs.clamp(30, 600);
-    let run = collect(
+    let run = spawn(
         root,
         shell(command)?,
         Duration::from_secs(timeout_secs as u64),
@@ -265,12 +276,56 @@ pub(crate) async fn run_shell(root: &Path, command: &str, timeout_secs: u32) -> 
     Ok(report(run, timeout_secs))
 }
 
+/// npm, pnpm and similar tools install both `name.ps1` and `name.cmd`.
+/// PowerShell picks the script, which the default execution policy blocks.
+/// Point such names at the .cmd file instead of changing the policy.
+#[cfg(windows)]
+fn shim_aliases(path: &std::ffi::OsStr) -> String {
+    let system = std::env::var_os("SystemRoot").map(std::path::PathBuf::from);
+    let mut seen = std::collections::HashSet::new();
+    let mut out = String::new();
+    for dir in std::env::split_paths(path)
+        .filter(|d| d.is_absolute() && !system.as_ref().is_some_and(|s| d.starts_with(s)))
+    {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for name in entries
+            .take(4000)
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+        {
+            let Some(stem) = name.strip_suffix(".ps1") else {
+                continue;
+            };
+            let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
+            if out.len() < 4000
+                && stem.chars().all(plain)
+                && dir.join(format!("{stem}.cmd")).is_file()
+                && seen.insert(stem.to_lowercase())
+            {
+                out.push_str(if out.is_empty() { "'" } else { ",'" });
+                out.push_str(stem);
+                out.push('\'');
+            }
+        }
+    }
+    if out.is_empty() {
+        return out;
+    }
+    // Names that PowerShell already uses for something else stay as they are.
+    format!("foreach($n in {out}){{if(!(Test-Path Alias:$n)){{Set-Alias $n \"$n.cmd\"}}}};")
+}
+
 fn shell(command: &str) -> Result<Command> {
     #[cfg(windows)]
     {
         let sys = std::env::var_os("SystemRoot").context("Windows 系统路径不可用。")?;
         let mut p =
             Command::new(Path::new(&sys).join(r"System32\WindowsPowerShell\v1.0\powershell.exe"));
+        let shims = shim_aliases(&std::env::var_os("PATH").unwrap_or_default());
+        inherit_env(&mut p)?;
+        p.env(PS_COMMAND, format!("{command}\n{PS_EXIT}"));
         p.args([
             "-NoLogo",
             "-NoProfile",
@@ -278,15 +333,14 @@ fn shell(command: &str) -> Result<Command> {
             "-OutputFormat",
             "Text",
             "-Command",
-            &format!(
-                "[Console]::OutputEncoding=$OutputEncoding=[System.Text.UTF8Encoding]::new($false);$ProgressPreference='SilentlyContinue';\n{command}\n{PS_EXIT}"
-            ),
+            &format!("{PS_START}{shims}. $c"),
         ]);
         Ok(p)
     }
     #[cfg(unix)]
     {
         let mut p = Command::new("/bin/sh");
+        inherit_env(&mut p)?;
         p.args(["-c", command]);
         Ok(p)
     }
@@ -364,6 +418,19 @@ const ENV_NAMES: &[&str] = &[
     "VCPKG_ROOT",
 ];
 
+/// Needed behind a proxy by git, npm, pip and cargo. An address that
+/// contains a login is not passed on.
+const PROXY_NAMES: &[&str] = &[
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+];
+
 fn inherit_env(process: &mut Command) -> Result<()> {
     process.env_clear();
     for name in ENV_NAMES {
@@ -371,6 +438,17 @@ fn inherit_env(process: &mut Command) -> Result<()> {
             process.env(name, v);
         }
     }
+    for name in PROXY_NAMES {
+        if let Ok(v) = std::env::var(name)
+            && !v.contains('@')
+        {
+            process.env(name, v);
+        }
+    }
+    // Python otherwise writes in the system code page, which is not UTF-8 on
+    // Chinese Windows, and fails on characters outside it.
+    process.env("PYTHONUTF8", "1");
+    process.env("PYTHONIOENCODING", "utf-8");
     #[cfg(target_os = "macos")]
     process.env(
         "PATH",
@@ -380,11 +458,6 @@ fn inherit_env(process: &mut Command) -> Result<()> {
         )?,
     );
     Ok(())
-}
-
-async fn collect(root: &Path, mut process: Command, limit: Duration) -> Result<Finished> {
-    inherit_env(&mut process)?;
-    spawn(root, process, limit).await
 }
 
 async fn spawn(root: &Path, mut process: Command, limit: Duration) -> Result<Finished> {
@@ -533,7 +606,8 @@ mod tests {
         let mut cmd = Command::new(Path::new(&root).join(r"System32\cmd.exe"));
         cmd.args(["/D", "/C"])
             .raw_arg("echo test-stdout & echo test-stderr 1>&2");
-        let out = collect(dir.path(), cmd, Duration::from_secs(30)).await?;
+        inherit_env(&mut cmd)?;
+        let out = spawn(dir.path(), cmd, Duration::from_secs(30)).await?;
         assert!(out.success());
         assert!(out.stdout.contains("test-stdout") && out.stderr.contains("test-stderr"));
         Ok(())
@@ -564,6 +638,8 @@ mod tests {
                 ("Get-Item .\\missing-file", 1),
                 ("cmd /c 'echo notice 1>&2' 2>&1", 0),
                 ("exit 5", 5),
+                ("throw 'broken'", 1),
+                ("cmd /c exit 7 | Select-Object -First 1", 7),
             ]
         } else {
             &[
@@ -585,6 +661,79 @@ mod tests {
         Ok(())
     }
 
+    /// Text must survive in both directions, also in syntax errors.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_text_is_utf8_everywhere() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let v = run_shell(d.path(), "Write-Output 一 && Write-Output 二", 60).await?;
+        assert!(v.text.starts_with("退出码 1\n"), "{}", v.text);
+        assert!(
+            v.text.contains("&&") && !v.text.contains('\u{fffd}'),
+            "{}",
+            v.text
+        );
+        let v = run_shell(
+            d.path(),
+            "'中文' | findstr .; '内容' > a.txt; Set-Content b.txt '内容'; \"[$env:LIGHT_COMMAND]\"",
+            60,
+        )
+        .await?;
+        assert!(
+            v.text.contains("中文") && v.text.contains("[]"),
+            "{}",
+            v.text
+        );
+        for name in ["a.txt", "b.txt"] {
+            let text = std::fs::read_to_string(d.path().join(name))?;
+            assert_eq!(text.trim_start_matches('\u{feff}').trim(), "内容");
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn blocked_script_shims_use_their_cmd_twin() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        for name in [
+            "demo-tool.ps1",
+            "demo-tool.cmd",
+            "only.ps1",
+            "bad'name.ps1",
+            "bad'name.cmd",
+        ] {
+            std::fs::write(d.path().join(name), "@echo from-cmd %*")?;
+        }
+        let aliases = shim_aliases(d.path().as_os_str());
+        assert!(
+            aliases.starts_with("foreach($n in 'demo-tool'){"),
+            "{aliases}"
+        );
+        let mut p = shell("demo-tool 参数")?;
+        p.env("PATH", d.path());
+        let args: Vec<_> = p
+            .as_std()
+            .get_args()
+            .map(|a| {
+                a.to_string_lossy()
+                    .replacen(". $c", &format!("{aliases}. $c"), 1)
+            })
+            .collect();
+        let mut q = Command::new(p.as_std().get_program());
+        q.args(args);
+        for (k, v) in p.as_std().get_envs() {
+            q.env(k, v.unwrap_or_default());
+        }
+        let out = spawn(d.path(), q, Duration::from_secs(40)).await?;
+        assert!(
+            out.stdout.contains("from-cmd") && out.stderr.is_empty(),
+            "{} {}",
+            out.stdout,
+            out.stderr
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn a_timeout_keeps_partial_output_and_ends_the_process_tree() -> Result<()> {
         let d = tempfile::tempdir()?;
@@ -594,7 +743,7 @@ mod tests {
             "echo BEFORE_TIMEOUT; (sleep 30; echo late > late.txt)"
         };
         let start = std::time::Instant::now();
-        let run = collect(d.path(), shell(cmd)?, Duration::from_secs(6)).await?;
+        let run = spawn(d.path(), shell(cmd)?, Duration::from_secs(6)).await?;
         assert!(run.status.is_none() && start.elapsed() < Duration::from_secs(12));
         let v = report(run, 6);
         assert!(v.text.contains("BEFORE_TIMEOUT") && v.text.contains("已停止"));
@@ -613,7 +762,7 @@ mod tests {
             "echo STARTED; sleep 40 &"
         };
         let start = std::time::Instant::now();
-        let run = collect(d.path(), shell(cmd)?, Duration::from_secs(35)).await?;
+        let run = spawn(d.path(), shell(cmd)?, Duration::from_secs(35)).await?;
         assert!(start.elapsed() < Duration::from_secs(20));
         assert!(run.success() && run.stdout.contains("STARTED"));
         Ok(())

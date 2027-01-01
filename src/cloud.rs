@@ -27,6 +27,24 @@ pub struct Call {
     pub name: String,
     pub arguments: String,
 }
+impl Call {
+    /// A tool without required arguments is often called with an empty string.
+    pub fn input(&self) -> &str {
+        if self.arguments.trim().is_empty() {
+            "{}"
+        } else {
+            &self.arguments
+        }
+    }
+    /// What later requests repeat. Malformed JSON is refused here and must not
+    /// make the service refuse the whole conversation as well.
+    fn replay(&self) -> &str {
+        match serde_json::from_str::<serde_json::Map<String, Value>>(self.input()) {
+            Ok(_) => self.input(),
+            Err(_) => "{}",
+        }
+    }
+}
 #[derive(Default)]
 pub struct Completion {
     pub text: String,
@@ -40,6 +58,14 @@ pub struct Completion {
     bytes: usize,
 }
 impl Completion {
+    /// The output limit ended the reply, so its last part may be missing.
+    pub fn truncated(&self) -> bool {
+        self.finish == "length"
+    }
+    /// The visible part of a reply without its tool calls.
+    pub fn spoken(&self) -> Option<Value> {
+        (!self.text.trim().is_empty()).then(|| json!({"role":"assistant","content":self.text}))
+    }
     pub fn assistant(&self) -> Value {
         let mut msg = json!({"role":"assistant","content":self.text});
         if !self.reasoning.is_empty() {
@@ -47,7 +73,7 @@ impl Completion {
         }
         if !self.calls.is_empty() {
             msg["tool_calls"]=Value::Array(self.calls.values().map(|call|json!({
-                "id":call.id,"type":"function","function":{"name":call.name,"arguments":call.arguments}
+                "id":call.id,"type":"function","function":{"name":call.name,"arguments":call.replay()}
             })).collect());
         }
         msg
@@ -64,7 +90,7 @@ impl Completion {
         }
         let obj: Value = serde_json::from_str(raw).context("套餐服务返回的数据无法解析。")?;
         if obj.get("error").is_some_and(|v| !v.is_null()) {
-            return Err(remote_error(StatusCode::OK, code_of(&obj), detail_of(&obj)));
+            return Err(remote_error(StatusCode::OK, &Refusal::read(&obj, None)));
         }
         if let Some(u) = obj.get("usage").filter(|v| v.is_object()) {
             self.usage.input = u["prompt_tokens"].as_u64().unwrap_or(0);
@@ -142,7 +168,8 @@ impl Completion {
     }
     fn feed(&mut self, chunk: &[u8], tx: &Sender<Event>) -> Result<()> {
         self.bytes += chunk.len();
-        ensure!(self.bytes <= MAX_REPLY * 8, "本轮响应超过安全大小限制。");
+        // One token can take 300 bytes of framing. The text itself is limited below.
+        ensure!(self.bytes <= MAX_REPLY * 64, "本轮响应超过安全大小限制。");
         for b in chunk {
             if *b == b'\n' {
                 self.line(tx)?;
@@ -170,7 +197,8 @@ impl Completion {
         );
         match self.finish.as_str() {
             "stop" | "tool_calls" => (),
-            "length" => bail!("回复达到输出上限，可调整上限或继续提问。"),
+            // The caller decides how to go on. Nothing in it may be executed.
+            "length" => return Ok(()),
             "content_filter" => bail!("服务没有返回本轮完整内容。"),
             _ => bail!("没有收到有效的结束状态，本轮已停止。"),
         }
@@ -241,14 +269,19 @@ impl Drop for PendingUsage<'_> {
 }
 impl Cloud {
     pub fn new(key: Secret) -> Result<Self> {
-        let client = Client::builder()
+        let builder = Client::builder();
+        // Loopback fixtures must not go through the developer's own proxy.
+        #[cfg(test)]
+        let builder = builder.no_proxy();
+        let client = builder
             .tls_backend_native()
             .https_only(!cfg!(test))
             .redirect(redirect::Policy::none())
             .retry(retry::never())
             .connect_timeout(Duration::from_secs(25))
+            // Ends a stalled connection. There is no limit on the total time,
+            // since long reasoning can stream for more than 15 minutes.
             .read_timeout(Duration::from_secs(180))
-            .timeout(Duration::from_secs(900))
             .user_agent(concat!("Light-QwenCloud/", env!("CARGO_PKG_VERSION")))
             .build()?;
         Ok(Self {
@@ -307,6 +340,9 @@ impl Cloud {
     pub async fn complete(&self, body: &Value, tx: &Sender<Event>) -> Result<Completion> {
         #[cfg(test)]
         ensure!(self.loopback.is_some(), "单元测试只允许本机模拟连接。");
+        // From here on the service may count the request, even if it is stopped
+        // before the first byte of a reply.
+        let mut pending = PendingUsage(Some(tx));
         let mut response = self
             .client
             .post(self.url())
@@ -317,6 +353,9 @@ impl Cloud {
             .await
             .map_err(|e| {
                 // The connection was never made, so nothing reached the service.
+                if e.is_connect() || e.is_builder() {
+                    pending.0 = None;
+                }
                 if e.is_connect() && !e.is_timeout() {
                     anyhow::Error::new(Busy {
                         reason: "无法连接",
@@ -330,6 +369,12 @@ impl Cloud {
             })?;
         let status = response.status();
         if !status.is_success() {
+            pending.0 = None;
+            let request_id = response
+                .headers()
+                .get("x-request-id")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
             let after = retry_after(response.headers().get("retry-after"));
             let mut bytes = Vec::new();
             while let Ok(Some(chunk)) = response.chunk().await {
@@ -339,10 +384,10 @@ impl Cloud {
                 bytes.extend_from_slice(&chunk);
             }
             let payload: Value = serde_json::from_slice(&bytes).unwrap_or_default();
-            let code = code_of(&payload);
-            let error = remote_error(status, code, detail_of(&payload));
+            let refusal = Refusal::read(&payload, request_id);
+            let error = remote_error(status, &refusal);
             let reason = match status.as_u16() {
-                429 if !out_of_credit(code) => "请求受限",
+                429 if !refusal.out_of_credit() => "请求受限",
                 503 => "服务繁忙",
                 _ => return Err(error),
             };
@@ -354,7 +399,6 @@ impl Cloud {
             }
             .into());
         }
-        let mut pending = PendingUsage(Some(tx));
         let mut reply = Completion {
             usage: Usage {
                 requests: 1,
@@ -392,64 +436,121 @@ fn network_error(err: reqwest::Error) -> anyhow::Error {
     if err.is_timeout() {
         anyhow!("等待 QwenCloud 超时，请检查网络后再试。")
     } else if err.is_connect() {
-        anyhow!("无法连接新加坡套餐服务，请检查网络或系统证书。")
+        anyhow!("无法连接新加坡套餐服务，请检查网络、系统代理或证书。")
     } else {
         anyhow!("连接已中断，未自动重发。")
     }
 }
-fn code_of(payload: &Value) -> &str {
-    let error = &payload["error"];
-    [&error["code"], &payload["code"], &error["type"]]
-        .into_iter()
-        .find_map(|v| v.as_str().filter(|s| !s.is_empty()))
-        .unwrap_or("")
+/// The service's own account of why it refused a request.
+#[derive(Default)]
+struct Refusal {
+    code: String,
+    detail: String,
+    request_id: Option<String>,
 }
-fn detail_of(payload: &Value) -> &str {
-    payload["error"]["message"]
-        .as_str()
-        .or(payload["message"].as_str())
-        .unwrap_or("")
-}
-fn out_of_credit(code: &str) -> bool {
-    matches!(code, "insufficient_quota" | "quota_exceeded")
-}
-fn remote_error(status: StatusCode, code: &str, detail: &str) -> anyhow::Error {
-    let msg = match (status.as_u16(), code) {
-        (401, _) | (_, "invalid_api_key") => {
-            "密钥无效或已过期，请检查新加坡区域的 Token Plan 专属密钥。"
+impl Refusal {
+    fn read(payload: &Value, request_id: Option<String>) -> Self {
+        let error = &payload["error"];
+        let first = |items: [&Value; 3]| {
+            items
+                .into_iter()
+                .find_map(|v| v.as_str().filter(|s| !s.trim().is_empty()))
+                .unwrap_or("")
+                .to_owned()
+        };
+        Self {
+            code: first([&error["code"], &payload["code"], &error["type"]]),
+            detail: first([&error["message"], &payload["message"], &Value::Null]),
+            request_id: request_id.or_else(|| {
+                let id = first([&payload["request_id"], &error["request_id"], &Value::Null]);
+                (!id.is_empty()).then_some(id)
+            }),
         }
-        (403, _) => "当前套餐或密钥没有该模型的权限，请检查订阅或切换到 Auto。",
-        (_, code) if out_of_credit(code) => {
-            "套餐额度已用尽。请到官方用量页核对剩余额度与重置时间。"
+    }
+    fn says(&self, words: &str) -> bool {
+        self.detail.to_ascii_lowercase().contains(words)
+    }
+    fn out_of_credit(&self) -> bool {
+        matches!(self.code.as_str(), "insufficient_quota" | "quota_exceeded")
+            || self.says("token-plan quota")
+    }
+    fn about(&self, name: &str) -> bool {
+        // Codes appear as Throttling.RateQuota and as limit_requests.
+        let plain = |s: &str| s.replace(['_', '.'], "").to_ascii_lowercase();
+        plain(&self.code).contains(&plain(name))
+    }
+}
+
+// Messages are matched as well as codes: the same code stands for several
+// causes, and an error can arrive inside a stream that began with HTTP 200.
+// https://docs.qwencloud.com/api-reference/preparation/error-messages
+fn remote_error(status: StatusCode, why: &Refusal) -> anyhow::Error {
+    let msg = match status.as_u16() {
+        401 => "密钥无效、已过期或订阅已到期，请检查新加坡区域的 Token Plan 专属密钥。",
+        _ if why.about("invalid_api_key") => {
+            "密钥无效、已过期或订阅已到期，请检查新加坡区域的 Token Plan 专属密钥。"
         }
-        (429, _) => "请求过于频繁，稍后再试。若仍受限，请查看官方用量页。",
-        (400, "context_length_exceeded") | (413, _) => "上下文过长，请新建对话并引用需要的消息。",
-        (400, _) => "服务未接受请求。请尝试切换模型、保持默认思考设置或缩短上下文。",
-        (404, _) => "套餐暂不支持此模型，请切换到 Auto。",
-        (300..=399, _) => "服务要求跳转。为了保护密钥，已停止请求。",
-        (500..=599, _) => "QwenCloud 暂时不可用，请稍后重试。",
+        _ if why.says("input length") || why.code == "context_length_exceeded" => {
+            "上下文过长，请减少携带的上文，或新建对话并引用需要的消息。"
+        }
+        _ if why.says("repetitive tool calls") => {
+            "模型反复发出相同的操作，服务已停止本轮。请换一种说法，或指出需要查看的文件。"
+        }
+        _ if why.about("data_inspection_failed") => {
+            "内容没有通过服务端的安全检查，请调整后再发送。"
+        }
+        _ if why.about("arrearage") => "账户有未结清的费用，请到官方控制台处理。",
+        // The service uses this wording for the plan and for the token rate.
+        _ if why.about("allocation_quota") || why.says("allocated quota exceeded") => {
+            "已达到额度或速率上限。稍后再试，若仍受限，请到官方用量页核对剩余额度。"
+        }
+        _ if why.out_of_credit() => "套餐额度已用尽。请到官方用量页核对剩余额度与重置时间。",
+        _ if why.about("concurrency") => {
+            "同时进行的请求过多。请等待其他窗口或工具中的任务结束后再试。"
+        }
+        _ if why.about("service_overloaded") || why.about("resource_exhausted") => {
+            "QwenCloud 当前繁忙，请稍后再试。"
+        }
+        403 => "当前套餐或密钥没有该模型的权限，请检查订阅或切换到 Auto。",
+        404 => "套餐暂不支持此模型，请切换到 Auto。",
+        413 => "上下文过长，请减少携带的上文，或新建对话并引用需要的消息。",
+        300..=399 => "服务要求跳转。为了保护密钥，已停止请求。",
+        429 => "请求过于频繁，稍后再试。若仍受限，请查看官方用量页。",
+        _ if why.about("throttling") || why.code.starts_with("limit_") => {
+            "请求过于频繁，稍后再试。若仍受限，请查看官方用量页。"
+        }
+        500..=599 => "QwenCloud 暂时不可用，请稍后重试。",
+        400 | 422 => "服务未接受请求。请尝试切换模型、保持默认思考设置或缩短上下文。",
+        _ if why.about("internal_error") => "QwenCloud 暂时不可用，请稍后重试。",
         _ => "套餐服务返回错误，请核对密钥、额度和模型权限。",
     };
-    // A rejected request needs the service's own explanation.
-    let detail = detail.split_whitespace().collect::<Vec<_>>().join(" ");
-    let note = if detail.is_empty() || !matches!(status.as_u16(), 200 | 400 | 404 | 422) {
-        String::new()
+    let mut text = if status.is_success() {
+        msg.to_owned()
     } else {
-        format!(
+        format!("HTTP {} · {msg}", status.as_u16())
+    };
+    // A rejected key may be repeated in the message, so leave that one out.
+    let detail = why.detail.split_whitespace().collect::<Vec<_>>().join(" ");
+    if !detail.is_empty() && status != StatusCode::UNAUTHORIZED {
+        text.push_str(&format!(
             "（服务说明：{}）",
             redact(&crate::model::short(&detail, 240))
-        )
-    };
-    if status.is_success() {
-        anyhow!("{msg}{note}")
-    } else {
-        anyhow!("HTTP {} · {msg}{note}", status.as_u16())
+        ));
     }
+    if let Some(id) = why
+        .request_id
+        .as_deref()
+        .filter(|id| id.len() <= 80 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+    {
+        text.push_str(&format!("（请求编号 {id}）"));
+    }
+    anyhow!(text)
 }
 
 pub fn request_body(prefs: &Preferences, messages: &[Value], tools: &[Value]) -> Value {
     let mut body = json!({"model":prefs.model, "messages":messages, "stream":true,
-        "stream_options":{"include_usage":true},"max_tokens":prefs.max_output});
+        "stream_options":{"include_usage":true},
+        "max_tokens":prefs.thinking.output_limit(&prefs.model, prefs.max_output)});
     if !tools.is_empty() {
         body["tools"] = json!(tools)
     }
@@ -535,16 +636,82 @@ mod tests {
         c.feed(b"data: [DONE]\n\n", &tx)?;
         c.validate()
     }
+    fn refused(status: u16, code: &str, message: &str) -> String {
+        let payload = json!({"error":{"code":code,"message":message},"request_id":"a1-b2"});
+        remote_error(
+            StatusCode::from_u16(status).unwrap(),
+            &Refusal::read(&payload, None),
+        )
+        .to_string()
+    }
     #[test]
     fn rejected_requests_carry_a_short_redacted_explanation() {
-        let payload = json!({"error":{"code":null,"type":"invalid_request_error",
-            "message":format!("bad field\n sk-sp-synthetic-key {}", "x".repeat(900))}});
-        assert_eq!(code_of(&payload), "invalid_request_error");
-        let text = remote_error(StatusCode::BAD_REQUEST, "", detail_of(&payload)).to_string();
+        let message = format!("bad field\n sk-sp-synthetic-key {}", "x".repeat(900));
+        let payload =
+            json!({"error":{"code":null,"type":"invalid_request_error","message":message}});
+        assert_eq!(Refusal::read(&payload, None).code, "invalid_request_error");
+        let text = refused(400, "", &message);
         assert!(text.contains("bad field") && !text.contains("synthetic"));
-        assert!(text.chars().count() < 400);
-        let hidden = remote_error(StatusCode::UNAUTHORIZED, "", detail_of(&payload)).to_string();
-        assert!(!hidden.contains("bad field"));
+        assert!(text.contains("请求编号 a1-b2") && text.chars().count() < 400);
+        assert!(!refused(401, "", &message).contains("bad field"));
+    }
+    #[test]
+    fn causes_are_told_apart_by_code_and_message() {
+        for (status, code, message, expected) in [
+            (
+                400,
+                "InvalidParameter",
+                "Range of input length should be [1, 1000000]",
+                "上下文过长",
+            ),
+            (
+                400,
+                "InternalError.Algo.InvalidParameter",
+                "Repetitive tool calls detected",
+                "相同的操作",
+            ),
+            (
+                400,
+                "DataInspectionFailed",
+                "Input data may contain inappropriate content",
+                "安全检查",
+            ),
+            (400, "data_inspection_failed", "", "安全检查"),
+            (200, "limit_requests", "", "过于频繁"),
+            (200, "Throttling.RateQuota", "", "过于频繁"),
+            (429, "Throttling.Concurrency", "", "同时进行"),
+            (
+                429,
+                "Throttling.AllocationQuota",
+                "Allocated quota exceeded",
+                "额度或速率",
+            ),
+            (429, "insufficient_quota", "", "已用尽"),
+            (
+                429,
+                "Throttling",
+                "Your token-plan quota has been exhausted.",
+                "已用尽",
+            ),
+            (429, "rate_limit_exceeded", "", "频繁"),
+            (200, "InternalError.Algo", "", "暂时不可用"),
+            (503, "ServiceUnavailable", "", "暂时不可用"),
+            (200, "InvalidApiKey", "", "密钥无效"),
+        ] {
+            let text = refused(status, code, message);
+            assert!(text.contains(expected), "{status} {code}: {text}");
+        }
+    }
+    #[test]
+    fn malformed_arguments_are_not_sent_back() {
+        let call = |s: &str| Call {
+            arguments: s.into(),
+            ..Default::default()
+        };
+        assert_eq!((call(" ").input(), call("").replay()), ("{}", "{}"));
+        assert_eq!(call(r#"{"path": "a"#).replay(), "{}");
+        assert_eq!(call("[1]").replay(), "{}");
+        assert_eq!(call(r#"{"path":"a"}"#).replay(), r#"{"path":"a"}"#);
     }
     #[test]
     fn retry_after_accepts_seconds_and_dates() {
@@ -561,18 +728,5 @@ mod tests {
         let mut c = Completion::default();
         c.feed(b"data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",&tx).unwrap();
         assert!(c.validate().is_err());
-    }
-    #[test]
-    fn quota_and_throttling_are_distinct() {
-        assert!(
-            remote_error(StatusCode::TOO_MANY_REQUESTS, "insufficient_quota", "")
-                .to_string()
-                .contains("已用尽")
-        );
-        assert!(
-            remote_error(StatusCode::TOO_MANY_REQUESTS, "rate_limit_exceeded", "")
-                .to_string()
-                .contains("频繁")
-        );
     }
 }

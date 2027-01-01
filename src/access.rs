@@ -31,8 +31,27 @@ pub fn checked(value: &str) -> Result<Secret> {
 }
 
 static KEY_LIKE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:sk-(?:spd?-|ws-)[a-z0-9._~+/=-]+|\bsk-[a-z0-9._~+/=-]{8,})").unwrap()
+    Regex::new(r"(?i)(?-u:\b)sk-(?:(?:spd?|ws)-[a-z0-9._~+/=-]+|[a-z0-9._~+/=-]{8,})").unwrap()
 });
+fn hide_keys(text: &str) -> String {
+    KEY_LIKE
+        .replace_all(text, |found: &regex::Captures| {
+            let found = &found[0];
+            // Keys of other services are long and random. Shorter words, such
+            // as the CSS class sk-folding-cube, are ordinary project text.
+            let plan = found.get(..6).is_some_and(|s| {
+                ["sk-sp-", "sk-spd", "sk-ws-"].contains(&s.to_ascii_lowercase().as_str())
+            });
+            let random = found.len() >= 20 && found.bytes().any(|b| b.is_ascii_digit());
+            if plan || random {
+                "[密钥已隐藏]"
+            } else {
+                found
+            }
+            .to_owned()
+        })
+        .into_owned()
+}
 /// Credentials of other services that project files and command output often
 /// contain. Patterns match documented, distinctive formats only.
 static OTHER_SECRETS: LazyLock<Regex> = LazyLock::new(|| {
@@ -63,10 +82,10 @@ fn redact_plan_keys(s: &str) -> String {
                 .collect::<String>(),
         );
         if KEY_LIKE.is_match(&clean) {
-            return KEY_LIKE.replace_all(&clean, "[密钥已隐藏]").into_owned();
+            return hide_keys(&clean);
         }
     }
-    KEY_LIKE.replace_all(s, "[密钥已隐藏]").into_owned()
+    hide_keys(s)
 }
 pub use crate::plan_key::contains_plan_key as has_plan_key;
 
@@ -322,6 +341,8 @@ mod tests {
             assert_eq!(redact(&text), "密钥[密钥已隐藏] end");
         }
         assert_eq!(redact("task-description"), "task-description");
+        let other = format!("sk-{}", "a1B2".repeat(8));
+        assert_eq!(redact(&format!("KEY={other}")), "KEY=[密钥已隐藏]");
     }
     #[test]
     fn redaction_covers_common_credentials_but_not_ordinary_code() {
@@ -345,6 +366,9 @@ mod tests {
             "-----BEGIN CERTIFICATE-----",
             "AKIA is a prefix",
             "const ghp_token_name = 1;",
+            ".sk-folding-cube .sk-cube1",
+            "locales/sk-SK/messages.json",
+            "docs/risk-sp-500.md",
         ] {
             assert_eq!(redact(code), code);
         }

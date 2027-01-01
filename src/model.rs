@@ -34,6 +34,19 @@ pub const MODELS: &[&str] = &[
     "deepseek-v4.1-flash-1214",
 ];
 
+/// Largest answer that can be asked for in one request.
+pub const MAX_OUTPUT: u32 = 131_072;
+
+/// Keep a record readable when one field came from a newer version.
+fn lenient<'de, D, T>(source: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + serde::de::DeserializeOwned,
+{
+    let value = serde_json::Value::deserialize(source)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
+}
+
 pub fn short(text: &str, n: usize) -> String {
     match text.char_indices().nth(n) {
         Some((i, _)) => format!("{}…", &text[..i]),
@@ -118,6 +131,19 @@ pub struct PromptTemplate {
     pub text: String,
 }
 
+impl PromptTemplate {
+    fn valid(&self) -> bool {
+        !self.id.is_empty()
+            && self.id.len() <= 64
+            && !self.name.trim().is_empty()
+            && self.name.chars().count() <= 40
+            && !self.text.trim().is_empty()
+            && self.text.len() <= 8192
+            && !crate::access::has_plan_key(&self.text)
+            && !crate::access::has_plan_key(&self.name)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Preferences {
@@ -152,7 +178,7 @@ impl Default for Preferences {
             thinking_by_model: BTreeMap::new(),
             favorites: Vec::new(),
             max_rounds: 12,
-            max_output: 8192,
+            max_output: 16_384,
             token_stop: 0,
             command_timeout_secs: 120,
             auto_retry: true,
@@ -192,6 +218,58 @@ impl Preferences {
         }
         Ok(())
     }
+    /// Read saved settings field by field. One value from another version, or
+    /// a slip in a hand edit, must not reset everything else. The flag says
+    /// that something had to be replaced.
+    pub(crate) fn recover(bytes: &[u8]) -> (Self, bool) {
+        use serde_json::Value;
+        let Ok(Value::Object(saved)) = serde_json::from_slice(bytes) else {
+            return (Self::default(), true);
+        };
+        let mut lost = false;
+        let mut prefs = Self::default();
+        if let Ok(all) = serde_json::from_value(Value::Object(saved.clone())) {
+            prefs = all;
+        } else if let Ok(Value::Object(mut good)) = serde_json::to_value(&prefs) {
+            for (name, value) in saved {
+                let old = good.insert(name.clone(), value);
+                match serde_json::from_value(Value::Object(good.clone())) {
+                    Ok(next) => prefs = next,
+                    Err(_) => {
+                        lost = true;
+                        match old {
+                            Some(old) => good.insert(name, old),
+                            None => good.remove(&name),
+                        };
+                    }
+                }
+            }
+        }
+        lost |= prefs.repair();
+        prefs.normalize_loaded();
+        (prefs, lost)
+    }
+    /// Bring every field into the range that `validate` accepts.
+    fn repair(&mut self) -> bool {
+        let old = self.clone();
+        if !MODELS.contains(&self.model.as_str()) {
+            self.model = "auto".into();
+            self.thinking = Thinking::Default;
+        }
+        self.max_rounds = self.max_rounds.clamp(1, 32);
+        self.max_output = self.max_output.clamp(256, MAX_OUTPUT);
+        self.token_stop = self.token_stop.min(100_000_000);
+        self.credit_limit = self.credit_limit.clamp(1, 100_000_000);
+        self.credit_used = self.credit_used.filter(|&n| n <= self.credit_limit);
+        if self.custom_instructions.len() > 8192
+            || crate::access::has_plan_key(&self.custom_instructions)
+        {
+            self.custom_instructions.clear();
+        }
+        self.templates.retain(PromptTemplate::valid);
+        self.templates.truncate(24);
+        *self != old
+    }
     pub(crate) fn normalize_loaded(&mut self) {
         self.mode.reset_yolo();
         let mut seen = std::collections::HashSet::new();
@@ -210,7 +288,6 @@ impl Preferences {
             self.command_timeout_secs = 120;
         }
         self.command_timeout_secs = self.command_timeout_secs.clamp(30, 600);
-        self.templates.truncate(24);
     }
     pub fn validate(&self) -> Result<()> {
         ensure!(
@@ -226,8 +303,8 @@ impl Preferences {
             "每轮请求上限应在 1 到 32 之间。"
         );
         ensure!(
-            (256..=65536).contains(&self.max_output),
-            "单次输出上限应在 256 到 65,536 之间。"
+            (256..=MAX_OUTPUT).contains(&self.max_output),
+            "单次输出上限应在 256 到 131,072 之间。"
         );
         ensure!(self.token_stop <= 100_000_000, "会话阈值过大。");
         ensure!(
@@ -243,19 +320,10 @@ impl Preferences {
             "自定义指令中不能包含密钥。"
         );
         ensure!(self.templates.len() <= 24, "快捷模板最多保存 24 条。");
-        for t in &self.templates {
-            ensure!(
-                !t.id.is_empty()
-                    && t.id.len() <= 64
-                    && !t.name.trim().is_empty()
-                    && t.name.chars().count() <= 40
-                    && !t.text.trim().is_empty()
-                    && t.text.len() <= 8192
-                    && !crate::access::has_plan_key(&t.text)
-                    && !crate::access::has_plan_key(&t.name),
-                "快捷模板内容无效或含有密钥。"
-            );
-        }
+        ensure!(
+            self.templates.iter().all(PromptTemplate::valid),
+            "快捷模板内容无效或含有密钥。"
+        );
         ensure!(
             (1..=100_000_000).contains(&self.credit_limit)
                 && self.credit_used.unwrap_or(0) <= self.credit_limit,
@@ -272,7 +340,14 @@ pub struct Usage {
     pub output: u64,
     pub cached: u64,
     pub requests: u64,
+    /// Requests without complete usage data from the service.
     pub unreported: u64,
+    /// Such requests that the user has checked and accepted.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub acknowledged: u64,
+}
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 impl Usage {
     pub fn total(self) -> u64 {
@@ -284,6 +359,7 @@ impl Usage {
         self.cached = self.cached.saturating_add(u.cached);
         self.requests = self.requests.saturating_add(u.requests);
         self.unreported = self.unreported.saturating_add(u.unreported);
+        self.acknowledged = self.acknowledged.saturating_add(u.acknowledged);
     }
 }
 
@@ -378,12 +454,20 @@ pub struct Conversation {
     pub usage: Usage,
     #[serde(default)]
     pub imported_from: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub scope: HistoryScope,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch_of: Option<Uuid>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub last_turn: Option<TurnReport>,
+    /// Set while a turn runs. Still set after a restart means that the
+    /// program ended in the middle of it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unfinished: bool,
 }
 impl Conversation {
     pub fn new(project: Option<PathBuf>, model: &str) -> Self {
@@ -400,6 +484,7 @@ impl Conversation {
             scope: HistoryScope::All,
             branch_of: None,
             last_turn: None,
+            unfinished: false,
         }
     }
     pub fn heading(&mut self, prompt: &str) {
@@ -496,6 +581,14 @@ pub enum Event {
     Usage(Usage),
     Ask(Approval),
     Edited(Box<crate::actions::LastEdit>),
-    Tool { label: String, detail: String },
+    /// A question the model asked during the turn, with the user's answer.
+    Answered {
+        question: String,
+        answer: String,
+    },
+    Tool {
+        label: String,
+        detail: String,
+    },
     End(Result<()>),
 }

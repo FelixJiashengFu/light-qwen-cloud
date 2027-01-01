@@ -26,6 +26,9 @@ const SHELL_NOTE: &str = if cfg!(windows) {
 /// instead of operations that can no longer run.
 const LAST_REQUEST: &str = "[Light QwenCloud] This is the last request of this turn. Do not call tools. Summarize what was done, what was verified, and what remains, so the user can decide how to continue.";
 
+/// Sent after a reply that was cut off at the output limit.
+const CONTINUE: &str = "[Light QwenCloud] Your previous output was cut off at the output limit, and none of its tool calls were executed. Continue from where it stopped. Write large files in several smaller steps.";
+
 /// Tool output kept for the current turn. Above the limit the oldest results
 /// are dropped in one step; trimming a little on every round would change the
 /// prefix each time and defeat the service's prompt cache.
@@ -67,6 +70,16 @@ pub struct Running {
 }
 
 impl Running {
+    /// A turn that does nothing, for controller tests.
+    #[cfg(test)]
+    pub(crate) fn idle() -> Self {
+        Self {
+            events: mpsc::channel().1,
+            decisions: channel::unbounded_channel().0,
+            stop: None,
+            join: None,
+        }
+    }
     pub fn start(prefs: Preferences, conversation: Conversation, key: Secret) -> Result<Self> {
         let (tx, events) = mpsc::channel();
         let (decisions, answers) = channel::unbounded_channel();
@@ -78,14 +91,17 @@ impl Running {
                     let runtime = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()?;
-                    runtime.block_on(async {
+                    let result = runtime.block_on(async {
                         let api = Cloud::new(key)?;
                         tokio::select! {
                             biased;
                             _=stopped=>bail!("已停止。已经完成的操作仍然保留。"),
                             res=turn(&api,&prefs,&conversation,&tx,answers)=>res,
                         }
-                    })
+                    });
+                    // A name lookup that is still blocked must not delay stopping.
+                    runtime.shutdown_background();
+                    result
                 };
                 let _ = tx.send(Event::End(run()));
             })?;
@@ -121,8 +137,8 @@ fn context(c: &Conversation, prefs: &Preferences) -> Result<Vec<Value>> {
     let mut system = vec![SYSTEM.to_owned()];
     if c.project.is_some() && prefs.mode != Mode::Chat {
         system.push(format!(
-            "Project root is represented by '.'. Platform: {}. Shell: {}. Operating mode: {}. {}",
-            std::env::consts::OS,SHELL_NOTE,prefs.mode.label(),
+            "Project root is represented by '.'. Platform: {}. Shell: {}. Date: {}. Operating mode: {}. {}",
+            std::env::consts::OS,SHELL_NOTE,chrono::Local::now().format("%Y-%m-%d"),prefs.mode.label(),
             match prefs.mode {
                 Mode::Yolo => "Tools run automatically in this conversation. Stay within the requested project and scope. Use ask_user if a decision is needed. Do not take destructive or external actions without explicit permission.",
                 Mode::AutoRead => "Read-only inspection tools (list_directory, find_files, read_file, search_text, git_inspect) run automatically. File creation, edits, commands, and ask_user still require user review.",
@@ -181,7 +197,7 @@ pub fn guard(p: &Preferences, u: Usage) -> Result<()> {
     if p.token_stop > 0 {
         ensure!(
             u.unreported == 0,
-            "服务未返回完整用量。会话阈值已暂停后续请求，请核对用量。"
+            "服务未返回完整用量，会话阈值已暂停后续请求。请在「用量」中核对并确认后继续，或关闭阈值。"
         );
         ensure!(
             u.total() < p.token_stop,
@@ -202,6 +218,7 @@ pub(crate) async fn turn(
     let mut history = context(c, p)?;
     let tools = schemas(p.mode, c.project.is_some());
     let mut usage = c.usage;
+    let mut cut = false;
     for round in 1..=p.max_rounds {
         guard(p, usage)?;
         tx.send(Event::Status(format!(
@@ -228,6 +245,27 @@ pub(crate) async fn turn(
         );
         let answer = api.complete_patiently(&b, tx, p.auto_retry).await?;
         usage.add(answer.usage);
+        if answer.truncated() {
+            let cause = if answer.text.trim().is_empty() && answer.calls.is_empty() {
+                "思考用完了单次输出上限，没有得到回答"
+            } else {
+                "回复达到单次输出上限"
+            };
+            ensure!(
+                !tools.is_empty() && !cut && round < p.max_rounds,
+                "{cause}，未完成的操作没有执行。可以提高单次输出上限、降低推理强度，或发送「继续」。"
+            );
+            guard(p, usage)?;
+            cut = true;
+            history.extend(answer.spoken());
+            history.push(json!({"role":"user","content":CONTINUE}));
+            let _ = tx.send(Event::Tool {
+                label: "已请模型分步继续".into(),
+                detail: format!("{cause}，未完成的操作没有执行。"),
+            });
+            continue;
+        }
+        cut = false;
         if answer.calls.is_empty() {
             return Ok(());
         }
@@ -240,7 +278,7 @@ pub(crate) async fn turn(
         ensure!(p.mode != Mode::Chat, "仅对话模式无法执行工具。");
         history.push(answer.assistant());
         for call in answer.calls.values() {
-            let result = match Proposal::new(p.mode, base, &call.name, &call.arguments) {
+            let result = match Proposal::new(p.mode, base, &call.name, call.input()) {
                 Err(e) => {
                     let reason = scrub_error(&e);
                     let _ = tx.send(Event::Tool {
@@ -283,12 +321,9 @@ pub(crate) async fn turn(
                                 if let Some(edit) = done.undo {
                                     let _ = tx.send(Event::Edited(Box::new(edit)));
                                 }
-                                let label = if card.question {
-                                    "已回复".to_owned()
-                                } else if let Some(remark) = done.remark {
-                                    format!("{} · {remark}", card.label)
-                                } else {
-                                    card.label
+                                let label = match done.remark {
+                                    Some(remark) => format!("{} · {remark}", card.label),
+                                    None => card.label,
                                 };
                                 (label, done.text)
                             }
@@ -308,6 +343,17 @@ pub(crate) async fn turn(
                             },
                         )
                     };
+                    if card.question && reply.allow {
+                        // Part of the conversation, so later turns know it too.
+                        let _ = tx.send(Event::Answered {
+                            question: card.preview,
+                            answer: detail.clone(),
+                        });
+                        history.push(
+                            json!({"role":"tool","tool_call_id":call.id,"content":redact(&detail)}),
+                        );
+                        continue;
+                    }
                     let _ = tx.send(Event::Tool {
                         label: if p.mode == Mode::Yolo && !card.question {
                             format!("YOLO · {label}")

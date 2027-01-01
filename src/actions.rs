@@ -2,6 +2,7 @@
 //! the same path, content and write-time checks.
 use crate::{
     access::{has_plan_key, redact},
+    encoding::Encoding,
     git,
     model::{Approval, Mode, short},
 };
@@ -59,7 +60,7 @@ pub fn schemas(mode: Mode, has_project: bool) -> Vec<Value> {
             "parameters":{"type":"object","properties":params,"required":required,"additionalProperties":false}
         }})
     }
-    let path = arg("UTF-8 project-relative path, no .. segments");
+    let path = arg("Project-relative path, no .. segments");
     let mut tools = vec![
         tool(
             "list_directory",
@@ -90,10 +91,10 @@ pub fn schemas(mode: Mode, has_project: bool) -> Vec<Value> {
         tools.extend([
             tool("create_file","Create a new UTF-8 text file in the project (creates missing parent folders inside the project). Never overwrites.",
                 json!({"path":path,"content":arg("Complete file content")}),&["path","content"]),
-            tool("replace_text","Replace one exact unique substring of a UTF-8 file. Preserve line endings.",
+            tool("replace_text","Replace one exact unique substring of a text file. Preserve line endings. The file keeps its encoding.",
                 json!({"path":path,"before":arg("Exact unique original content"),"after":arg("Replacement")}),
                 &["path","before","after"]),
-            tool("multi_replace_text","Apply 1 to 20 exact unique substring replacements sequentially inside one UTF-8 file atomically.",
+            tool("multi_replace_text","Apply 1 to 20 exact unique substring replacements sequentially inside one text file atomically.",
                 json!({
                     "path":path,
                     "edits":{
@@ -309,21 +310,96 @@ fn resolve_path(base: &Path, relative: &str, create: bool) -> Result<PathBuf> {
     Ok(out)
 }
 fn read(p: &Path) -> Result<String> {
+    Ok(open(p)?.0)
+}
+fn open(p: &Path) -> Result<(String, Encoding)> {
     let m = fs::symlink_metadata(p)?;
     ensure!(
         m.is_file() && m.len() <= MAX_FILE,
-        "仅支持 1 MiB 以内的 UTF-8 文本。"
+        "仅支持 1 MiB 以内的文本文件。"
     );
-    let mut s = String::new();
+    let mut bytes = Vec::new();
     fs::File::open(p)?
         .take(MAX_FILE + 1)
-        .read_to_string(&mut s)
-        .context("文件不是 UTF-8 文本。")?;
+        .read_to_end(&mut bytes)?;
     ensure!(
-        s.len() <= MAX_FILE as usize && !s.contains('\0'),
-        "文件过大或为二进制。"
+        bytes.len() <= MAX_FILE as usize,
+        "仅支持 1 MiB 以内的文本文件。"
     );
-    Ok(s)
+    Encoding::decode(&bytes)
+}
+
+/// Where a fragment stands, if it stands there only once. The reasons tell
+/// the model how to correct its next attempt.
+fn locate(text: &str, fragment: &str) -> Result<usize> {
+    ensure!(!fragment.is_empty(), "被替换的片段不能为空。");
+    let mut found = text.match_indices(fragment).map(|(at, _)| at);
+    if let Some(at) = found.next() {
+        let more = found.count();
+        ensure!(
+            more == 0,
+            "该片段在文件中出现了 {} 次。请加入前后几行，使它只出现一次。",
+            more + 1
+        );
+        return Ok(at);
+    }
+    let plain = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let first = plain(fragment.trim().lines().next().unwrap_or_default());
+    match text
+        .lines()
+        .position(|l| !first.is_empty() && plain(l).contains(&first))
+    {
+        Some(i) => bail!(
+            "没有找到完全相同的片段。第 {} 行的内容接近，请重新读取并核对空格、缩进和换行。",
+            i + 1
+        ),
+        None => bail!("文件中没有该片段。文件可能已经改变，请重新读取。"),
+    }
+}
+
+/// Apply exact edits in order. Returns the new text and a preview of the
+/// change and of its reversal.
+fn replace_in(path: &Path, original: &str, edits: &[(&str, &str)]) -> Result<[String; 3]> {
+    let crlf = original.contains("\r\n") && !original.replace("\r\n", "").contains('\n');
+    let endings = |s: &str| {
+        if crlf {
+            s.replace("\r\n", "\n").replace('\n', "\r\n")
+        } else {
+            s.to_owned()
+        }
+    };
+    let mut text = original.to_owned();
+    let (mut forward, mut reverse) = (Vec::new(), Vec::new());
+    for (i, (before, after)) in edits.iter().enumerate() {
+        let (before, after) = (endings(before), endings(after));
+        let step = || {
+            let at = locate(&text, &before)?;
+            ensure!(before != after, "替换前后内容相同，无需修改。");
+            let prefix = &text[..at];
+            let line = 1 + prefix.bytes().filter(|&b| b == b'\n').count();
+            let column = 1 + prefix
+                .rsplit('\n')
+                .next()
+                .unwrap_or_default()
+                .chars()
+                .count();
+            let next = [prefix, &after, &text[at + before.len()..]].concat();
+            ensure!(next.len() <= MAX_FILE as usize, "目标文件过大。");
+            Ok((next, line, column))
+        };
+        let (next, line, column) = step().map_err(|e: anyhow::Error| {
+            if edits.len() > 1 {
+                anyhow::anyhow!("第 {} 处修改：{e}", i + 1)
+            } else {
+                e
+            }
+        })?;
+        forward.push(edit_preview(path, line, column, &before, &after));
+        reverse.push(edit_preview(path, line, column, &after, &before));
+        text = next;
+    }
+    reverse.reverse();
+    Ok([text, forward.join("\n"), reverse.join("\n")])
 }
 fn files_in(dir: &Path) -> Result<Vec<(String, bool)>> {
     ensure!(dir.is_dir(), "需要一个文件夹。");
@@ -632,7 +708,8 @@ fn read_lines(text: &str, start: usize, count: usize) -> String {
 pub struct LastEdit {
     root: PathBuf,
     relative: String,
-    before: zeroize::Zeroizing<String>,
+    /// None for a file that did not exist before.
+    before: Option<zeroize::Zeroizing<String>>,
     after: zeroize::Zeroizing<String>,
     pub(crate) preview: Approval,
 }
@@ -646,20 +723,54 @@ impl std::fmt::Debug for LastEdit {
 }
 
 impl LastEdit {
+    fn new(
+        root: PathBuf,
+        relative: &str,
+        before: Option<String>,
+        after: String,
+        preview: String,
+    ) -> Self {
+        let label = if before.is_some() {
+            format!("撤销修改 · {relative}")
+        } else {
+            format!("撤销新建 · {relative}")
+        };
+        Self {
+            root,
+            relative: relative.to_owned(),
+            before: before.map(zeroize::Zeroizing::new),
+            after: zeroize::Zeroizing::new(after),
+            preview: Approval {
+                id: Uuid::new_v4(),
+                tool: "undo_edit".into(),
+                label,
+                preview,
+                question: false,
+                can_run: false,
+            },
+        }
+    }
     pub(crate) fn restore(&self, root: &Path) -> Result<()> {
         ensure!(
             root == self.root && dunce::canonicalize(root)? == root,
             "项目已切换，无法撤销。"
         );
         let target = resolve_path(root, &self.relative, false)?;
-        replace_if_unchanged(&target, &self.after, &self.before)
-            .context("撤销失败。请检查文件是否已被修改、移动或设为只读。")
+        match &self.before {
+            Some(before) => replace_if_unchanged(&target, &self.after, before),
+            None => read(&target).and_then(|now| {
+                ensure!(now == *self.after, "文件已有新的改动。");
+                Ok(fs::remove_file(&target)?)
+            }),
+        }
+        .context("撤销失败。请检查文件是否已被修改、移动或设为只读。")
     }
 }
 
 fn replace_if_unchanged(path: &Path, expected: &str, replacement: &str) -> Result<()> {
+    let encoding = open(path)?.1;
     let mut pending = tempfile::NamedTempFile::new_in(path.parent().context("找不到目标目录。")?)?;
-    pending.write_all(replacement.as_bytes())?;
+    pending.write_all(&encoding.encode(replacement)?)?;
     let meta = fs::symlink_metadata(path)?;
     ensure!(
         meta.is_file() && !meta.permissions().readonly(),
@@ -677,7 +788,7 @@ fn replace_if_unchanged(path: &Path, expected: &str, replacement: &str) -> Resul
     }
     pending.as_file().sync_all()?;
     ensure!(
-        read(path)? == expected,
+        open(path)? == (expected.to_owned(), encoding),
         "文件在审批时已变化，取消写入。请重新读取。"
     );
     pending.persist(path)?;
@@ -904,38 +1015,9 @@ impl Proposal {
                 )
             }
             "replace_text" if mode.can_write() => {
-                let before = field("before")?;
-                let after = field("after")?;
                 let original = read(&target)?;
-                let crlf =
-                    original.contains("\r\n") && !original.replace("\r\n", "").contains('\n');
-                let endings = |s: &str| {
-                    if crlf {
-                        s.replace("\r\n", "\n").replace('\n', "\r\n")
-                    } else {
-                        s.to_owned()
-                    }
-                };
-                let normalized = (endings(before), endings(after));
-                let (before, after) = (normalized.0.as_str(), normalized.1.as_str());
-                ensure!(
-                    !before.is_empty() && original.matches(before).count() == 1,
-                    "替换内容必须在原文件中恰好出现一次。"
-                );
-                ensure!(before != after, "替换前后内容相同，无需修改。");
-                let offset = original.find(before).context("找不到替换起点。")?;
-                let prefix = &original[..offset];
-                let line = 1 + prefix.bytes().filter(|&b| b == b'\n').count();
-                let column = 1 + prefix
-                    .rsplit('\n')
-                    .next()
-                    .unwrap_or_default()
-                    .chars()
-                    .count();
-                let updated = original.replacen(before, after, 1);
-                ensure!(updated.len() <= MAX_FILE as usize, "目标文件过大。");
-                let diff = edit_preview(&target, line, column, before, after);
-                let reverse_preview = edit_preview(&target, line, column, after, before);
+                let [updated, diff, reverse_preview] =
+                    replace_in(&target, &original, &[(field("before")?, field("after")?)])?;
                 (
                     format!("修改 · {path}"),
                     diff,
@@ -952,52 +1034,24 @@ impl Proposal {
                     !edits.is_empty() && edits.len() <= 20,
                     "edits 数量应在 1 到 20 之间。"
                 );
+                let edits = edits
+                    .iter()
+                    .map(|item| {
+                        Ok((
+                            item["before"].as_str().context("edit 缺少 before。")?,
+                            item["after"].as_str().context("edit 缺少 after。")?,
+                        ))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
                 let original = read(&target)?;
-                let crlf =
-                    original.contains("\r\n") && !original.replace("\r\n", "").contains('\n');
-                let endings = |s: &str| {
-                    if crlf {
-                        s.replace("\r\n", "\n").replace('\n', "\r\n")
-                    } else {
-                        s.to_owned()
-                    }
-                };
-                let mut current = original.clone();
-                let mut forward_parts = Vec::new();
-                let mut reverse_parts = Vec::new();
-                for (idx, item) in edits.iter().enumerate() {
-                    let raw_before = item["before"].as_str().context("edit 缺少 before。")?;
-                    let raw_after = item["after"].as_str().context("edit 缺少 after。")?;
-                    let b = endings(raw_before);
-                    let a = endings(raw_after);
-                    ensure!(
-                        !b.is_empty() && current.matches(&b).count() == 1,
-                        "第 {} 处替换内容必须在当前文本中恰好出现一次。",
-                        idx + 1
-                    );
-                    ensure!(b != a, "第 {} 处替换前后内容相同。", idx + 1);
-                    let offset = current.find(&b).context("找不到替换起点。")?;
-                    let prefix = &current[..offset];
-                    let line = 1 + prefix.bytes().filter(|&x| x == b'\n').count();
-                    let column = 1 + prefix
-                        .rsplit('\n')
-                        .next()
-                        .unwrap_or_default()
-                        .chars()
-                        .count();
-                    forward_parts.push(edit_preview(&target, line, column, &b, &a));
-                    reverse_parts.push(edit_preview(&target, line, column, &a, &b));
-                    current = current.replacen(&b, &a, 1);
-                    ensure!(current.len() <= MAX_FILE as usize, "目标文件过大。");
-                }
-                reverse_parts.reverse();
+                let [updated, diff, reverse_preview] = replace_in(&target, &original, &edits)?;
                 (
                     format!("批量修改 ({} 处) · {path}", edits.len()),
-                    forward_parts.join("\n"),
+                    diff,
                     Operation::Replace {
                         before_file: original,
-                        after_file: current,
-                        reverse_preview: reverse_parts.join("\n"),
+                        after_file: updated,
+                        reverse_preview,
                     },
                 )
             }
@@ -1101,7 +1155,14 @@ impl Proposal {
                 let text = git::inspect(&self.base, kind, path.as_deref(), staged, limit).await?;
                 crate::command::clip(&redact(&text), MAX_TOOL_RESULT)
             }
-            Operation::Read(start, n) => read_lines(&read(&dest)?, start, n),
+            Operation::Read(start, n) => {
+                let (text, encoding) = open(&dest)?;
+                let mut view = read_lines(&text, start, n);
+                if let Some(name) = encoding.note() {
+                    view.push_str(&format!("\n（文件编码为 {name}，修改时保持不变）"));
+                }
+                view
+            }
             Operation::Search(opts) => search(&self.base, &dest, &opts)?,
             Operation::Create(text) => {
                 let parent = dest.parent().context("缺少目录")?;
@@ -1111,8 +1172,14 @@ impl Proposal {
                 let mut f = tempfile::NamedTempFile::new_in(parent)?;
                 f.write_all(text.as_bytes())?;
                 f.as_file().sync_all()?;
-                f.persist_noclobber(dest)
+                f.persist_noclobber(&dest)
                     .context("该路径已有文件，未覆盖。")?;
+                let preview = format!(
+                    "{}\n\n删除本轮新建的文件（{} 行）。文件已有其他改动时不会删除。",
+                    dest.display(),
+                    text.lines().count()
+                );
+                undo = Some(LastEdit::new(self.base, &self.path, None, text, preview));
                 format!("已创建 {}。", self.path)
             }
             Operation::Replace {
@@ -1121,20 +1188,13 @@ impl Proposal {
                 reverse_preview,
             } => {
                 replace_if_unchanged(&dest, &before_file, &after_file)?;
-                undo = Some(LastEdit {
-                    root: self.base,
-                    relative: self.path.clone(),
-                    before: zeroize::Zeroizing::new(before_file),
-                    after: zeroize::Zeroizing::new(after_file),
-                    preview: Approval {
-                        id: Uuid::new_v4(),
-                        tool: "undo_edit".into(),
-                        label: format!("撤销修改 · {}", self.path),
-                        preview: reverse_preview,
-                        question: false,
-                        can_run: false,
-                    },
-                });
+                undo = Some(LastEdit::new(
+                    self.base,
+                    &self.path,
+                    Some(before_file),
+                    after_file,
+                    reverse_preview,
+                ));
                 format!("已更新 {}。", self.path)
             }
             Operation::Command(cmd) => {
@@ -1366,5 +1426,56 @@ mod tests {
             assert!(resolve_path(&base, "GIT~1/config", false).is_err());
         }
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn gbk_files_are_found_read_and_edited_in_place() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let base = dunce::canonicalize(tmp.path())?;
+        let file = base.join("旧项目.c");
+        let old = Encoding::Gbk.encode("// 能量单位\r\nint 数 = 1;\r\n")?;
+        fs::write(&file, &old)?;
+        let run =
+            |name: &str, args: Value| Proposal::new(Mode::Yolo, &base, name, &args.to_string());
+        let text = run("search_text", json!({"query":"能量"}))?.run("").await?;
+        assert!(text.contains("旧项目.c:1"));
+        let text = run("read_file", json!({"path":"旧项目.c"}))?
+            .run("")
+            .await?;
+        assert!(text.contains("能量单位") && text.contains("GBK"));
+        let edit = json!({"path":"旧项目.c","before":"数 = 1","after":"数 = 2"});
+        let undo = run("replace_text", edit)?.execute("", 30).await?.undo;
+        let new = Encoding::Gbk.encode("// 能量单位\r\nint 数 = 2;\r\n")?;
+        assert_eq!(fs::read(&file)?, new);
+        undo.unwrap().restore(&base)?;
+        assert_eq!(fs::read(&file)?, old);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_created_file_can_be_undone_until_it_changes() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let base = dunce::canonicalize(tmp.path())?;
+        let file = base.join("new.txt");
+        let args = json!({"path":"new.txt","content":"one\n"}).to_string();
+        let create = || Proposal::new(Mode::Yolo, &base, "create_file", &args);
+        let undo = create()?.execute("", 30).await?.undo.unwrap();
+        assert!(undo.preview.label.contains("撤销新建"));
+        fs::write(&file, "one\ntwo\n")?;
+        assert!(undo.restore(&base).is_err() && file.exists());
+        fs::write(&file, "one\n")?;
+        undo.restore(&base)?;
+        assert!(!file.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn failed_replacements_explain_what_to_correct() {
+        let text = "fn a() {\n    let x = 1;\n}\nlet x = 1;\n";
+        let why = |fragment| locate(text, fragment).unwrap_err().to_string();
+        assert!(why("let x = 1;").contains("2 次"));
+        assert!(why("\tlet  x = 1;\n}").contains("第 2 行"));
+        assert!(why("missing").contains("重新读取"));
+        assert_eq!(locate(text, "fn a()").unwrap(), 0);
     }
 }

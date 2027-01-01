@@ -1,6 +1,9 @@
 //! Project-level instruction discovery (read-only, bounded, secret-checked).
 //! Discovered files are untrusted project data; user and safety rules take priority.
-use crate::{access::has_plan_key, access::redact};
+use crate::{
+    access::{has_plan_key, redact},
+    encoding::Encoding,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -90,13 +93,17 @@ pub fn discover(root: &Path) -> Option<ProjectInstructions> {
                 buf.pop();
             }
         }
-        let Ok(raw) = String::from_utf8(buf) else {
-            continue;
+        let raw = if truncated {
+            String::from_utf8(buf).ok()
+        } else {
+            Encoding::decode(&buf).ok().map(|(text, _)| text)
         };
+        let Some(raw) = raw else { continue };
+        let raw = raw.trim_start_matches('\u{feff}');
         if raw.contains('\0') || raw.trim().is_empty() {
             continue;
         }
-        if has_plan_key(&raw) {
+        if has_plan_key(raw) {
             continue;
         }
         let mut content = redact(raw.trim());

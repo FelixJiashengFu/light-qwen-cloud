@@ -76,6 +76,31 @@ impl Thinking {
         }
     }
 
+    /// `max_tokens` for an answer of up to `answer` tokens. On most models the
+    /// limit covers reasoning and answer together, so leave room for both;
+    /// otherwise a hard question ends before the answer begins.
+    /// https://docs.qwencloud.com/api-reference/chat/openai-chat
+    pub fn output_limit(self, model: &str, answer: u32) -> u32 {
+        let off = self == Self::Off;
+        let (shared, most) = match model {
+            "qwen4-max" | "qwen4-35b-a3b" => (true, if off { 131_072 } else { 262_144 }),
+            "glm-5.4" | "glm-5.3" | "glm-5.2" => (true, 131_072),
+            // Routed by the service; stay below the smallest documented limit.
+            "auto" => (true, 65_536),
+            "qwen3.6-flash" => (false, 65_536),
+            m if m.starts_with("deepseek-") => (true, 393_216),
+            _ => (false, 131_072),
+        };
+        let room = match self {
+            _ if !shared || off => 0,
+            Self::Low => 16_384,
+            Self::Medium => 32_768,
+            Self::XHigh | Self::Max => 131_072,
+            _ => 65_536,
+        };
+        answer.saturating_add(room).min(most)
+    }
+
     pub fn description(self, model: &str) -> String {
         if let Some(n) = self.budget(model) {
             format!("思考预算上限 {} tokens", crate::model::count(n.into()))
@@ -160,7 +185,31 @@ mod tests {
                     choices.contains(&level),
                     "{model} {level:?}"
                 );
-                assert_eq!(body["max_tokens"], 8192);
+                let limit = body["max_tokens"].as_u64().unwrap();
+                if matches!(level, Off) || model.starts_with("qwen3.") {
+                    assert_eq!(limit, u64::from(p.max_output));
+                } else {
+                    // Reasoning must not use up the room for the answer.
+                    assert!(
+                        limit >= u64::from(p.max_output) + 16_384,
+                        "{model} {level:?}"
+                    );
+                }
+                let most = Preferences {
+                    max_output: 131_072,
+                    ..p.clone()
+                };
+                let limit = request_body(&most, &[], &[])["max_tokens"]
+                    .as_u64()
+                    .unwrap();
+                assert!(
+                    limit
+                        <= if model.starts_with("deepseek-") {
+                            393_216
+                        } else {
+                            262_144
+                        }
+                );
                 if !choices.contains(&level) || level == Default {
                     for field in ["reasoning_effort", "enable_thinking", "thinking_budget"] {
                         assert!(body.get(field).is_none(), "{model} {level:?}");
@@ -201,7 +250,8 @@ mod tests {
             store.root.join("settings.json"),
             r#"{"model":"glm-5.3","thinking":"Off","mode":"Yolo","dark":true}"#,
         )?;
-        let mut p = store.preferences()?;
+        let (mut p, warning) = store.preferences();
+        assert!(warning.is_none());
         assert_eq!(p.thinking, Thinking::Default);
         assert_eq!(p.mode, crate::model::Mode::Review);
         assert!(p.dark);
@@ -211,7 +261,8 @@ mod tests {
         p.select_model("auto");
         assert_eq!(p.thinking, Thinking::Default);
         store.save_preferences(&p)?;
-        let mut p = store.preferences()?;
+        let (mut p, warning) = store.preferences();
+        assert!(warning.is_none());
         p.select_model("glm-5.3");
         assert_eq!(p.thinking, Thinking::Max);
         p.select_model("qwen3.8-max");
