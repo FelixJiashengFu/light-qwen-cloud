@@ -201,6 +201,15 @@ pub(super) fn configure(app: &mut Desktop, ctx: &Context) {
                 can_run: !question,
             });
         }
+        if name.starts_with("link") {
+            app.app.chat.messages.push(Message::new(
+                light_qwen_cloud::model::Role::Assistant,
+                "换算常量可以核对 [NIST 的推荐值](https://physics.nist.gov/cgi-bin/cuu/Value?hrev)，写法见 https://doc.rust-lang.org/std/primitive.f64.html。\n\n| 来源 | 地址 |\n| --- | --- |\n| 说明 | https://docs.rs/approx/latest/approx/ |\n| 本地 | [readme](docs/readme.md) |",
+            ));
+            if name.contains("open") {
+                app.show_link("https://physics.nist.gov/cgi-bin/cuu/Value?hrev");
+            }
+        }
         if name.starts_with("problem") {
             app.problem(Topic::Other, "无法保存本地记录，请检查可用磁盘空间。");
             app.problem(

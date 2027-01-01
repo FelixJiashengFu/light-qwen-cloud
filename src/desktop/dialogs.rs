@@ -19,7 +19,11 @@ fn row(ui: &mut Ui, c: Palette, g: Glyph, caption: &str, description: &str, chos
         ),
         Sense::click(),
     );
-    let hot = res.hovered() || res.has_focus();
+    named(&res, format!("{caption}  {description}").trim());
+    if chosen {
+        paint::chosen(&res, true);
+    }
+    let hot = hot(&res);
     let p = ui.painter();
     if hot || chosen {
         p.rect_filled(r, 9, if chosen { c.tint } else { c.hover });
@@ -102,6 +106,7 @@ impl Desktop {
             Overlay::Yolo(_) => ("开启 YOLO 模式？", 462.),
             Overlay::Thinking => ("推理强度", 454.),
             Overlay::Guide => ("使用指南", 515.),
+            Overlay::Link => ("打开链接", 520.),
         };
         let bounds = ctx.content_rect();
         let frame = Frame::new()
@@ -127,10 +132,12 @@ impl Desktop {
         // Long previews may use the whole window.
         let tall = matches!(kind, Overlay::Approval | Overlay::Undo(_));
         let id = Id::unique(("dialog", std::mem::discriminant(&kind), variant));
-        let area = Modal::default_area(id).default_size(vec2(
-            w + 48.,
-            (bounds.height() - 32.).clamp(300., if tall { 4000. } else { 740. }),
-        ));
+        let area = Modal::default_area(id)
+            .accessible_name(name)
+            .default_size(vec2(
+                w + 48.,
+                (bounds.height() - 32.).clamp(300., if tall { 4000. } else { 740. }),
+            ));
         let show = Modal::new(id)
             .area(area)
             .frame(frame)
@@ -140,12 +147,20 @@ impl Desktop {
                 ui.set_width(w);
                 let (r, _) = ui.allocate_exact_size(vec2(w, 32.), Sense::hover());
                 line(ui.painter(), r.left_center(), name, 19., true, c.ink);
+                said(ui, r, accesskit::Role::Heading, name);
                 if icon(ui, c, r.right_center() - vec2(14., 0.), Glyph::X, "关闭") {
                     self.close();
                     return;
                 }
                 if !self.error.is_empty() {
-                    ui.label(RichText::new(&self.error).size(13.5).color(c.danger));
+                    let shown = ui.label(RichText::new(&self.error).size(13.5).color(c.danger));
+                    announced(
+                        ui,
+                        shown.rect,
+                        "dialog-error",
+                        accesskit::Role::Alert,
+                        &self.error,
+                    );
                 }
                 let pending = self.app.approval.is_some() && kind != Overlay::Approval;
                 if pending {
@@ -185,6 +200,7 @@ impl Desktop {
                             Overlay::Undo(id) => self.undo_card(ui, c, id),
                             Overlay::Import => self.import_dialog(ui, c),
                             Overlay::Guide => self.guide(ui, c),
+                            Overlay::Link => self.link_dialog(ui, c),
                         }
                     });
             });
@@ -216,6 +232,7 @@ impl Desktop {
                     "sk-sp-… 或 sk-spd-…"
                 }),
         );
+        let key = key.accessible_name("Token Plan 专属密钥");
         if key.changed() {
             self.error.clear();
         }
@@ -320,6 +337,7 @@ impl Desktop {
             let mut timeout = self.app.prefs.command_timeout_secs;
             if ui
                 .add(DragValue::new(&mut timeout).range(30..=600).suffix(" 秒"))
+                .accessible_name("命令超时，秒")
                 .changed()
             {
                 let mut p = self.app.prefs.clone();
@@ -357,7 +375,8 @@ impl Desktop {
                 .desired_width(f32::INFINITY)
                 .frame(field(c))
                 .hint_text("例如：优先使用简洁中文回复，改动后说明验证命令。"),
-        );
+        )
+        .accessible_name("自定义指令");
         if btn(
             ui,
             c,
@@ -633,6 +652,8 @@ impl Desktop {
         ];
         for (i, (key, n)) in cols.iter().enumerate() {
             let x = r.left() + 16. + i as f32 * (r.width() - 12.) / 4.;
+            let cell = rect(x, r.top() + 12., r.width() / 4. - 8., 58.);
+            said(ui, cell, accesskit::Role::Label, &format!("{key} {n}"));
             line(
                 ui.painter(),
                 pos2(x, r.top() + 22.),
@@ -690,13 +711,15 @@ impl Desktop {
                     .hint_text("未记录")
                     .char_limit(9)
                     .frame(field(c)),
-            );
+            )
+            .accessible_name("已用 Credits");
             info(ui, c, "总额度");
             ui.add(
                 DragValue::new(&mut self.prefs.credit_limit)
                     .range(1..=100_000_000u64)
                     .speed(200.),
-            );
+            )
+            .accessible_name("总额度");
             if btn(ui, c, "清空记录", None, Kind::Plain, 85.) {
                 self.used.clear();
             }
@@ -725,13 +748,15 @@ impl Desktop {
         heading(ui, c, "本机请求限制");
         ui.horizontal(|ui| {
             ui.label("每轮最多请求");
-            ui.add(DragValue::new(&mut self.prefs.max_rounds).range(1..=32));
+            ui.add(DragValue::new(&mut self.prefs.max_rounds).range(1..=32))
+                .accessible_name("每轮最多请求");
             ui.label("单次输出上限");
             ui.add(
                 DragValue::new(&mut self.prefs.max_output)
                     .range(256..=MAX_OUTPUT)
                     .speed(128.),
-            );
+            )
+            .accessible_name("单次输出上限");
         });
         ui.horizontal(|ui| {
             let mut enabled = self.prefs.token_stop > 0;
@@ -743,7 +768,8 @@ impl Desktop {
                     DragValue::new(&mut self.prefs.token_stop)
                         .range(1..=100_000_000u64)
                         .speed(100.),
-                );
+                )
+                .accessible_name("暂停阈值，tokens");
                 ui.label("tokens");
             }
         });
@@ -793,6 +819,7 @@ impl Desktop {
                 .desired_width(f32::INFINITY)
                 .frame(field(c)),
         );
+        let res = res.accessible_name("会话名称");
         if wide(ui, c, "保存名称", Some(Glyph::Pen), Kind::Primary)
             || (res.lost_focus() && !self.composing() && ui.input(|i| i.key_pressed(Key::Enter)))
         {
@@ -921,6 +948,7 @@ impl Desktop {
                 .frame(field(c))
                 .hint_text("输入文件名或 glob（例如 *.rs、src/）"),
         );
+        let res = res.accessible_name("搜索项目文件");
         if std::mem::take(&mut self.focus_filter) {
             res.request_focus();
         }

@@ -72,9 +72,11 @@ impl Desktop {
         );
         ui.horizontal(|ui| {
             ui.label("从第");
-            ui.add(DragValue::new(&mut pick.first).range(1..=n).speed(1.));
+            ui.add(DragValue::new(&mut pick.first).range(1..=n).speed(1.))
+                .accessible_name("起始行");
             ui.label("行到第");
-            ui.add(DragValue::new(&mut pick.last).range(1..=n).speed(1.));
+            ui.add(DragValue::new(&mut pick.last).range(1..=n).speed(1.))
+                .accessible_name("结束行");
             ui.label(format!("行   /   共 {} 行", count(n as u64)));
             if n <= 500 && ui.button("全选").clicked() {
                 pick.first = 1;

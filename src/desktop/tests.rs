@@ -13,6 +13,9 @@ struct Screen {
     /// Whether the system reports this window as the active one.
     focused: bool,
     commands: Vec<ViewportCommand>,
+    copied: Option<String>,
+    /// What a screen reader sees, when a test turns that on.
+    nodes: Vec<accesskit::Node>,
 }
 impl Screen {
     fn new(w: f32, h: f32) -> Self {
@@ -40,6 +43,8 @@ impl Screen {
             time: 0.,
             focused: true,
             commands: Vec::new(),
+            copied: None,
+            nodes: Vec::new(),
         };
         this.frames();
         this
@@ -68,6 +73,16 @@ impl Screen {
         for view in out.viewport_output.values() {
             self.commands.extend(view.commands.iter().cloned());
         }
+        for command in &out.platform_output.commands {
+            match command {
+                OutputCommand::CopyText(text) => self.copied = Some(text.clone()),
+                OutputCommand::OpenUrl(_) => panic!("nothing opens a browser by itself"),
+                _ => {}
+            }
+        }
+        if let Some(tree) = &out.platform_output.accesskit_update {
+            self.nodes = tree.nodes.iter().map(|(_, node)| node.clone()).collect();
+        }
         self.labels = out
             .shapes
             .iter()
@@ -82,6 +97,7 @@ impl Screen {
             })
             .collect();
         out.drop_without_applying_deltas();
+        assert!(!self.has_text("use of widget ID"), "{:?}", self.labels);
     }
     fn frames(&mut self) {
         for _ in 0..4 {
@@ -337,6 +353,33 @@ impl Screen {
         while self.time < end {
             self.frame(vec![]);
         }
+    }
+    fn place_of(&self, label: &str) -> Option<Pos2> {
+        self.labels
+            .iter()
+            .find(|(s, _)| s == label)
+            .map(|(_, p)| *p)
+    }
+    fn scroll(&mut self, at: Pos2, by: f32) {
+        self.frame(vec![
+            GuiEvent::PointerMoved(at),
+            GuiEvent::MouseWheel {
+                unit: MouseWheelUnit::Point,
+                delta: vec2(0., by),
+                phase: TouchPhase::Move,
+                source: MouseWheelSource::Unknown,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+        self.wait(1.5);
+    }
+    fn say(&mut self, role: light_qwen_cloud::model::Role, text: &str) {
+        self.app.app.chat.messages.push(Message::new(role, text));
+    }
+    fn node(&self, role: accesskit::Role, name: &str) -> Option<&accesskit::Node> {
+        self.nodes
+            .iter()
+            .find(|n| n.role() == role && n.label() == Some(name))
     }
     fn has_text(&self, part: &str) -> bool {
         self.labels.iter().any(|(s, _)| s.contains(part))
@@ -837,4 +880,200 @@ fn unreported_usage_and_plan_size_are_set_in_the_usage_dialog() {
     assert_eq!(screen.app.app.chat.usage.unreported, 0);
     assert!(screen.app.overlay.is_none());
     assert!(screen.shown("Pro"));
+}
+
+#[test]
+fn new_messages_do_not_move_the_text_being_read() {
+    use light_qwen_cloud::model::Role;
+    let mut screen = Screen::new(1140., 788.);
+    let mut n = 0;
+    let mut add = |screen: &mut Screen| {
+        n += 1;
+        screen.say(Role::Assistant, &format!("第 {n} 条"));
+    };
+    for _ in 0..80 {
+        add(&mut screen);
+    }
+    screen.wait(1.);
+    assert!(screen.shown("第 80 条"));
+    // At the end new messages come into view.
+    add(&mut screen);
+    screen.wait(0.5);
+    assert!(screen.shown("第 81 条") && !screen.shown("回到最新"));
+    let middle = pos2(700., 300.);
+    screen.scroll(middle, 1200.);
+    let seen: Vec<_> = screen
+        .labels
+        .iter()
+        .filter(|(s, _)| s.starts_with('第'))
+        .cloned()
+        .collect();
+    assert!(seen.len() > 3 && !screen.shown("第 81 条"));
+    for _ in 0..60 {
+        add(&mut screen);
+        screen.frame(vec![]);
+        for (text, at) in &seen {
+            assert_eq!(screen.place_of(text), Some(*at), "{text}");
+        }
+    }
+    assert!(!screen.has_text("查看后续消息"));
+    screen.click("↓  回到最新");
+    assert!(screen.shown("第 141 条") && !screen.shown("↓  回到最新"));
+    add(&mut screen);
+    screen.frames();
+    assert!(screen.shown("第 142 条"));
+    // Scrolling back to the end by hand follows new messages as well.
+    screen.scroll(middle, 600.);
+    add(&mut screen);
+    screen.frames();
+    assert!(!screen.shown("第 143 条"));
+    screen.scroll(middle, -900.);
+    assert!(screen.shown("第 143 条"));
+    add(&mut screen);
+    screen.frames();
+    assert!(screen.shown("第 144 条"));
+    // Older pages open next to the message that led there.
+    screen.scroll(middle, 50_000.);
+    screen.click("↑  查看更早的消息  ·  前面还有 96 条");
+    assert!(screen.shown("第 96 条"));
+    let at = screen.place_of("第 96 条");
+    add(&mut screen);
+    screen.frames();
+    assert_eq!(screen.place_of("第 96 条"), at);
+}
+
+#[test]
+fn a_link_shows_its_address_before_anything_opens() {
+    use light_qwen_cloud::model::Role;
+    let mut screen = Screen::new(1140., 788.);
+    screen.say(
+        Role::Assistant,
+        "[官方说明](https://docs.example/a?from=reply)",
+    );
+    screen.frames();
+    screen.click("官方说明");
+    assert!(screen.app.overlay == Some(Overlay::Link));
+    assert!(screen.shown("docs.example"));
+    assert!(screen.shown("https://docs.example/a?from=reply"));
+    assert!(screen.shown("地址带有参数，打开后对方会收到这些内容。"));
+    screen.click("复制地址");
+    assert_eq!(
+        screen.copied.as_deref(),
+        Some("https://docs.example/a?from=reply")
+    );
+    assert!(screen.app.opened.is_empty());
+    screen.click("官方说明");
+    screen.press(Key::Escape, Modifiers::NONE);
+    assert!(screen.app.overlay.is_none() && screen.app.opened.is_empty());
+    screen.click("官方说明");
+    screen.click("在浏览器中打开");
+    assert_eq!(screen.app.opened, ["https://docs.example/a?from=reply"]);
+    // Other addresses are shown and can only be copied.
+    screen.say(
+        Role::Assistant,
+        "[运行](file:///C:/Windows/System32/calc.exe)",
+    );
+    screen.say(
+        Role::Assistant,
+        "| 来源 | 说明 |\n| --- | --- |\n| https://table.example/x | 文档 |\n| https://table.example/y | 源码 |",
+    );
+    screen.frames();
+    screen.click("运行");
+    assert!(screen.shown("这不是完整的网页地址，只能复制。"));
+    assert!(!screen.shown("在浏览器中打开"));
+    screen.click("取消");
+    screen.click("https://table.example/x");
+    assert!(screen.shown("table.example"));
+}
+
+#[test]
+fn a_screen_reader_finds_the_controls_by_name() {
+    use accesskit::{Live, Role, Toggled};
+    let mut screen = Screen::new(1140., 788.);
+    screen.ctx.enable_accesskit();
+    // The key that is being typed stays hidden here as well.
+    screen.app.secret = "sk-sp-SYNTHETIC".into();
+    screen.frames();
+    let field = |n: &&accesskit::Node| n.label() == Some("Token Plan 专属密钥");
+    assert!(screen.nodes.iter().any(|n| field(&n)));
+    assert!(!format!("{:?}", screen.nodes).contains("SYNTHETIC"));
+    screen.app.secret.clear();
+    let path = screen.temp.path().join("可信项目");
+    std::fs::create_dir(&path).unwrap();
+    screen.app.select_project(&path);
+    screen.say(
+        light_qwen_cloud::model::Role::Assistant,
+        "见 [官方说明](https://docs.example/)",
+    );
+    screen.frames();
+    for name in [
+        "新对话",
+        "导入 Qwen Code",
+        "当前项目 可信项目",
+        "未设置密钥",
+        "设置",
+        "切换外观",
+        "模型 Auto",
+        "项目权限 逐项确认",
+        "发送",
+        "复制整条消息",
+    ] {
+        assert!(screen.node(Role::Button, name).is_some(), "{name}");
+    }
+    assert!(screen.node(Role::Link, "官方说明").is_some());
+    let status = screen.node(Role::Status, "就绪").unwrap();
+    assert_eq!(status.live(), Some(Live::Polite));
+    assert!(
+        screen
+            .nodes
+            .iter()
+            .any(|n| n.role() == Role::MultilineTextInput && n.label() == Some("消息草稿"))
+    );
+    // Every button has a name.
+    let unnamed = |screen: &Screen| {
+        screen
+            .nodes
+            .iter()
+            .filter(|n| n.role() == Role::Button && n.label().is_none_or(str::is_empty))
+            .count()
+    };
+    assert_eq!(unnamed(&screen), 0);
+    let long: String = (1..=80).map(|n| format!("echo {n}\n")).collect();
+    screen.ask(&long, false, true);
+    screen.wait(0.5);
+    assert!(screen.node(Role::Dialog, "确认操作").is_some());
+    assert!(screen.node(Role::Button, "拒绝").is_some());
+    assert!(screen.node(Role::Button, "停止本轮").is_some());
+    let allow = screen.node(Role::Button, "仅允许这次").unwrap();
+    assert!(allow.is_disabled());
+    screen.press(Key::End, Modifiers::NONE);
+    screen.frames();
+    let allow = screen.node(Role::Button, "仅允许这次").unwrap();
+    assert!(!allow.is_disabled());
+    screen.app.stop();
+    screen.app.close();
+    // Choices say which one is current.
+    screen.app.open(Overlay::Mode);
+    screen.frames();
+    let current = format!("{}  {}", Mode::Review.label(), Mode::Review.note());
+    let current = screen.node(Role::Button, &current).unwrap();
+    assert_eq!(current.toggled(), Some(Toggled::True));
+    for overlay in [
+        Overlay::Settings,
+        Overlay::Models,
+        Overlay::Usage,
+        Overlay::Project,
+        Overlay::Context,
+        Overlay::Find,
+        Overlay::QuickFile,
+        Overlay::Guide,
+    ] {
+        screen.app.open(overlay);
+        screen.frames();
+        assert_eq!(unnamed(&screen), 0);
+    }
+    screen.app.close();
+    screen.app.problem(Topic::Other, "测试错误");
+    screen.frames();
+    assert!(screen.node(Role::Alert, "测试错误").is_some());
 }

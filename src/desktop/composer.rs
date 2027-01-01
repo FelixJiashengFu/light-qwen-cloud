@@ -88,6 +88,7 @@ impl Desktop {
                     .font(font(16., false))
                     .frame(Frame::NONE),
             );
+            let res = res.accessible_name("Token Plan 专属密钥");
             if res.changed() {
                 self.settled(Topic::Key);
             }
@@ -295,7 +296,7 @@ impl Desktop {
                     .desired_rows(3)
                     .desired_width(w)
                     .return_key(KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter));
-                let response = ui.add(input);
+                let response = ui.add(input).accessible_name("消息草稿");
                 if response.changed() {
                     self.typed = self.clock;
                 }
@@ -405,20 +406,21 @@ impl Desktop {
                 self.choose_file();
             }
         }
-        let hot = busy || !self.draft.trim().is_empty();
+        let ready = busy || !self.draft.trim().is_empty();
         let send =
             Rect::from_center_size(pos2(r.right() - 29., r.bottom() - 28.), Vec2::splat(36.));
-        let response = hit(ui, send, "send").on_hover_text(if busy {
-            "停止本轮"
-        } else {
-            "发送（Enter）"
-        });
+        let response =
+            hit(ui, send, "send", if busy { "停止本轮" } else { "发送" }).on_hover_text(if busy {
+                "停止本轮"
+            } else {
+                "发送（Enter）"
+            });
         p.circle_filled(
             send.center(),
             18.,
             if busy {
                 c.danger
-            } else if hot || response.hovered() {
+            } else if ready || hot(&response) {
                 c.action
             } else {
                 c.hover
@@ -429,7 +431,7 @@ impl Desktop {
             if busy { Glyph::Stop } else { Glyph::Send },
             send.center(),
             21.,
-            if hot || response.hovered() {
+            if ready || hot(&response) {
                 Color32::WHITE
             } else {
                 c.soft
@@ -456,6 +458,21 @@ impl Desktop {
                 self.app.chat.usage.requests
             )
         };
+        let status = if self.stop_armed() {
+            "再按一次 Esc 停止本轮"
+        } else if let Some(card) = &self.app.approval {
+            if card.question {
+                "等待回答"
+            } else {
+                "等待审批"
+            }
+        } else if busy {
+            &self.app.status
+        } else {
+            "就绪"
+        };
+        let area = rect(r.left() + 5., bottom - 9., 190., 18.);
+        announced(ui, area, "status", accesskit::Role::Status, status);
         if self.stop_armed() {
             line(
                 &p,
@@ -472,7 +489,7 @@ impl Desktop {
                 "等待审批  ·  点击处理"
             };
             let b = line(&p, pos2(r.left() + 5., bottom), label, 12.5, true, c.accent);
-            if hit(ui, b.expand(6.), "approval-open").clicked() {
+            if hit(ui, b.expand(6.), "approval-open", label).clicked() {
                 self.open(Overlay::Approval);
             }
         } else {
@@ -484,7 +501,7 @@ impl Desktop {
                 false,
                 if busy { c.accent } else { c.soft },
             );
-            if hit(ui, b.expand(5.), "usage-link")
+            if hit(ui, b.expand(5.), "usage-link", &left)
                 .on_hover_text("本机会话统计")
                 .clicked()
             {
@@ -494,8 +511,9 @@ impl Desktop {
         if !wide_context {
             let label = format!("上下文 · {}", scope.label());
             let area = rect(r.right() - 129., bottom - 12., 125., 24.);
-            let res = hit(ui, area, "context-compact").on_hover_text("调整下条问题携带的历史");
-            let color = if res.hovered() || scope != HistoryScope::All {
+            let res =
+                hit(ui, area, "context-compact", &label).on_hover_text("调整下条问题携带的历史");
+            let color = if hot(&res) || scope != HistoryScope::All {
                 c.accent
             } else {
                 c.hint
@@ -569,7 +587,13 @@ pub(super) fn take_enter(i: &mut InputState) -> bool {
     i.events.len() != before
 }
 fn choice(ui: &mut Ui, c: Palette, r: Rect, g: Glyph, label: &str, accent: bool) -> bool {
-    let res = hit(ui, r, ("choice", label));
+    let what = match g {
+        Glyph::Model => "模型",
+        Glyph::Layers | Glyph::Book => "",
+        _ => "项目权限",
+    };
+    let res = hit(ui, r, ("choice", label), format!("{what} {label}").trim());
+    let hot = hot(&res);
     let res = if matches!(g, Glyph::Model) {
         res.on_hover_text(label)
     } else {
@@ -589,9 +613,8 @@ fn choice(ui: &mut Ui, c: Palette, r: Rect, g: Glyph, label: &str, accent: bool)
         r,
         9,
         if danger {
-            c.danger
-                .gamma_multiply(if res.hovered() { 0.19 } else { 0.10 })
-        } else if res.hovered() {
+            c.danger.gamma_multiply(if hot { 0.19 } else { 0.10 })
+        } else if hot {
             c.hover
         } else if accent {
             c.tint

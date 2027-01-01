@@ -1,6 +1,10 @@
-//! Native, selectable chat history. Markdown is data only. No browser,
-//! image loader, URL handler, or raw HTML interpreter is used for messages.
-use super::paint::{self, Glyph, Palette, font};
+//! Native, selectable chat history. Markdown is data only. Messages use no
+//! browser, image loader, or raw HTML interpreter. A click on a link only
+//! shows its address, see `links.rs`.
+use super::{
+    links::Rich,
+    paint::{self, Glyph, Palette, font},
+};
 use eframe::egui::{
     cache::{ComputerMut, FrameCache},
     text::{LayoutJob, TextFormat},
@@ -12,12 +16,25 @@ use std::sync::Arc;
 
 const PAGE: usize = 48;
 
+/// Rows a page may grow to while the reader stays in one place.
+const LONG_PAGE: usize = 4 * PAGE;
+
+#[derive(Clone, Copy)]
+enum Jump {
+    Row(usize, Align),
+    End,
+}
+
 #[derive(Default)]
 pub(super) struct Navigation {
     conversation: Option<uuid::Uuid>,
-    // None follows the live tail. A fixed page stays put during new events.
+    /// None follows the live tail. A fixed start stays put during new events.
     first: Option<usize>,
-    jump: Option<(usize, Align)>,
+    /// The page reached the newest message, so new ones are added to it.
+    open: bool,
+    /// Start of the page in the last pass.
+    shown: usize,
+    jump: Option<Jump>,
     highlight: Option<(usize, f64)>,
 }
 
@@ -26,6 +43,7 @@ pub(super) enum Interaction {
     Quote(String),
     Branch(usize),
     RetryLast,
+    Link(String),
 }
 
 impl Navigation {
@@ -34,9 +52,14 @@ impl Navigation {
             return;
         }
         self.conversation = Some(chat.id);
-        self.first = Some(index.saturating_sub(PAGE / 2));
-        self.jump = Some((index, Align::Min));
+        self.page(index.saturating_sub(PAGE / 2));
+        self.jump = Some(Jump::Row(index, Align::Min));
         self.highlight = Some((index, time + 3.));
+    }
+
+    fn page(&mut self, first: usize) {
+        self.first = Some(first);
+        self.open = false;
     }
 
     fn bounds(&mut self, chat: &Conversation) -> std::ops::Range<usize> {
@@ -49,19 +72,35 @@ impl Navigation {
         let n = chat.messages.len();
         let last = n.saturating_sub(PAGE);
         let start = self.first.unwrap_or(last).min(last);
-        start..(start + PAGE).min(n)
+        let rows = if self.open { LONG_PAGE } else { PAGE };
+        start..(start + rows).min(n)
     }
 
-    pub fn latest(&mut self, chat: &Conversation) {
+    /// Keep the page where it is while the reader is away from the end.
+    /// Following the tail again drops rows above, which the end hides.
+    fn settle(&mut self, range: &std::ops::Range<usize>, n: usize, remaining: f32) {
+        self.open = range.end == n;
+        if self.jump.is_some() {
+            return;
+        }
+        if self.open && remaining <= 4. {
+            self.first = None;
+        } else {
+            self.first.get_or_insert(range.start);
+        }
+    }
+
+    pub fn latest(&mut self) {
         self.first = None;
-        self.jump = chat.messages.len().checked_sub(1).map(|i| (i, Align::Max));
+        self.jump = Some(Jump::End);
         self.highlight = None;
     }
 }
 
 fn page_link(ui: &mut Ui, c: Palette, text: String) -> bool {
     let (r, response) = ui.allocate_exact_size(vec2(ui.available_width(), 34.), Sense::click());
-    if response.hovered() {
+    paint::named(&response, &text);
+    if paint::hot(&response) {
         ui.painter().rect_filled(r, 9, c.hover);
     }
     paint::text(
@@ -87,6 +126,11 @@ pub(super) fn draw(
 ) -> Option<Interaction> {
     let range = nav.bounds(chat);
     let jump = nav.jump.take();
+    if jump.is_some() || range.start != nav.shown {
+        // The new offset is known only after the rows were laid out.
+        ui.ctx().request_discard("the page of messages moved");
+    }
+    nav.shown = range.start;
     let now = ui.input(|i| i.time);
     let mut action = None;
     let mut pane = paint::sub(ui, rect, ("chat-history", chat.id));
@@ -94,7 +138,7 @@ pub(super) fn draw(
         .id_salt(("dialogue", chat.id))
         .auto_shrink([false, false])
         .animated(false)
-        .stick_to_bottom(nav.first.is_none())
+        .stick_to_bottom(range.end == chat.messages.len())
         .show(&mut pane, |ui| {
             let width = ui.available_width();
             let inset = ((width - 800.) / 2.).max(if width < 580. { 17. } else { 30. });
@@ -110,8 +154,8 @@ pub(super) fn draw(
                         format!("↑  查看更早的消息  ·  前面还有 {} 条", range.start),
                     )
                 {
-                    nav.first = Some(range.start.saturating_sub(PAGE - 2));
-                    nav.jump = Some((range.start - 1, Align::Max));
+                    nav.page(range.start.saturating_sub(PAGE - 2));
+                    nav.jump = Some(Jump::Row(range.start - 1, Align::Max));
                 }
                 for i in range.clone() {
                     let m = &chat.messages[i];
@@ -124,7 +168,10 @@ pub(super) fn draw(
                     );
                     let measured = ui.data(|d| d.get_temp::<((u32, usize, usize, bool), f32)>(key));
                     let start = ui.cursor().min;
-                    let target = jump.filter(|(idx, _)| *idx == i);
+                    let target = match jump {
+                        Some(Jump::Row(row, align)) if row == i => Some(align),
+                        _ => None,
+                    };
                     if let Some((previous, h)) = measured
                         && target.is_none()
                         && previous == signature
@@ -149,7 +196,7 @@ pub(super) fn draw(
                             ),
                         });
                         let area = row.response.rect;
-                        if let Some((_, align)) = target {
+                        if let Some(align) = target {
                             ui.scroll_to_rect(area.expand(4.), Some(align));
                             ui.ctx().request_repaint();
                         }
@@ -183,8 +230,8 @@ pub(super) fn draw(
                             chat.messages.len() - range.end
                         ),
                     ) {
-                        nav.first = Some(range.end.saturating_sub(2));
-                        nav.jump = Some((range.end, Align::Min));
+                        nav.page(range.end.saturating_sub(2));
+                        nav.jump = Some(Jump::Row(range.end, Align::Min));
                     }
                 } else if busy
                     && chat
@@ -202,19 +249,30 @@ pub(super) fn draw(
                     });
                 }
                 ui.add_space(5.);
+                if matches!(jump, Some(Jump::End)) {
+                    ui.scroll_to_cursor(Some(Align::Max));
+                    ui.ctx().request_repaint();
+                }
             });
         });
     let remaining =
         scroll.content_size.y - scroll.inner_rect.height() - scroll.state.clamped_offset().y;
+    if jump.is_none() {
+        nav.settle(&range, chat.messages.len(), remaining);
+    }
     if range.end < chat.messages.len() || remaining > 120. {
         let size = vec2(103., 29.);
         let r = Rect::from_center_size(pos2(rect.center().x, rect.bottom() - 19.), size);
-        let response = paint::hit(&mut pane, r, "to-latest");
+        let response = paint::hit(&mut pane, r, "to-latest", "回到最新");
         paint::paint_box(
             pane.painter(),
             r,
             14,
-            if response.hovered() { c.tint } else { c.card },
+            if paint::hot(&response) {
+                c.tint
+            } else {
+                c.card
+            },
             c.bar,
         );
         paint::text(
@@ -227,7 +285,7 @@ pub(super) fn draw(
             c.accent,
         );
         if response.clicked() {
-            nav.latest(chat);
+            nav.latest();
         }
     }
     if nav.jump.is_some() {
@@ -276,8 +334,8 @@ fn action(
     done: bool,
 ) -> bool {
     let r = Rect::from_min_size(right - vec2(68., 13.), vec2(68., 26.));
-    let response = paint::hit(ui, r, label).on_hover_text(hint);
-    let hot = response.hovered() || response.has_focus();
+    let response = paint::hit(ui, r, label, hint).on_hover_text(hint);
+    let hot = paint::hot(&response);
     if hot {
         ui.painter().rect_filled(r, 7, c.hover);
     }
@@ -328,6 +386,9 @@ fn toolbar(
     let y = r.center().y;
     let time = local_time(m.at);
     let time = time.get(11..).unwrap_or(&time);
+    let who = if logo.is_some() { "QwenCloud" } else { "我" };
+    let by = Rect::from_min_size(r.min, vec2(r.width() / 2., r.height()));
+    paint::said(ui, by, accesskit::Role::Heading, &format!("{who} {time}"));
     let mut x = r.right();
     if let Some(logo) = logo {
         paint::brand(
@@ -412,13 +473,16 @@ fn tool(ui: &mut Ui, c: Palette, m: &Message) {
             .unwrap_or(false);
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.), Sense::hover());
     let hovered = if available {
-        let response = paint::hit(ui, r, "toggle-output").on_hover_text("展开或收起本轮工具输出");
+        let response =
+            paint::hit(ui, r, "toggle-output", &m.text).on_hover_text("展开或收起本轮工具输出");
         if response.clicked() {
             expanded = !expanded;
             ui.data_mut(|d| d.insert_temp(expanded_id, expanded));
         }
-        response.hovered() || response.has_focus()
+        paint::expanded(&response, expanded);
+        paint::hot(&response)
     } else {
+        paint::said(ui, r, accesskit::Role::Label, &m.text);
         false
     };
     let p = ui.painter();
@@ -596,7 +660,7 @@ fn code(ui: &mut Ui, c: Palette, language: &str, source: &str) {
 
 enum Block {
     Text {
-        job: Arc<LayoutJob>,
+        body: Rich,
         indent: u8,
         quoted: bool,
         heading: bool,
@@ -605,7 +669,7 @@ enum Block {
         language: String,
         source: String,
     },
-    Table(Vec<Vec<Arc<LayoutJob>>>),
+    Table(Vec<Vec<Rich>>),
     Divider,
 }
 
@@ -632,16 +696,18 @@ fn assistant(
         let open_id = ui.scope_id().with("reasoning-open");
         let mut open = ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.), Sense::hover());
-        let resp = paint::hit(ui, r, "reasoning-toggle").on_hover_text("展开或收起思考过程");
+        let resp =
+            paint::hit(ui, r, "reasoning-toggle", "思考过程").on_hover_text("展开或收起思考过程");
         if resp.clicked() {
             open = !open;
             ui.data_mut(|d| d.insert_temp(open_id, open));
         }
+        paint::expanded(&resp, open);
         paint::paint_box(
             ui.painter(),
             r,
             7,
-            if resp.hovered() { c.hover } else { c.rail },
+            if paint::hot(&resp) { c.hover } else { c.rail },
             Color32::TRANSPARENT,
         );
         paint::symbol(
@@ -691,7 +757,7 @@ fn assistant(
     for (i, block) in parsed.iter().enumerate() {
         ui.push_id(("block", i), |ui| match block {
             Block::Text {
-                job,
+                body,
                 indent,
                 quoted,
                 heading,
@@ -706,7 +772,9 @@ fn assistant(
                         ..Default::default()
                     })
                     .show(ui, |ui| {
-                        ui.add(Label::new(job.clone()).wrap().selectable(true));
+                        if let Some(url) = body.show(ui, c) {
+                            *quote = Some(Interaction::Link(url));
+                        }
                     });
                 if *quoted {
                     let r = frame.response.rect;
@@ -715,7 +783,7 @@ fn assistant(
                 }
             }
             Block::Code { language, source } => code(ui, c, language, source),
-            Block::Table(rows) => table(ui, c, rows),
+            Block::Table(rows) => table(ui, c, rows, quote),
             Block::Divider => {
                 ui.separator();
             }
@@ -723,7 +791,7 @@ fn assistant(
     }
 }
 
-fn table(ui: &mut Ui, c: Palette, rows: &[Vec<Arc<LayoutJob>>]) {
+fn table(ui: &mut Ui, c: Palette, rows: &[Vec<Rich>], out: &mut Option<Interaction>) {
     let count = rows.first().map_or(0, Vec::len);
     if count == 0 {
         return;
@@ -743,8 +811,10 @@ fn table(ui: &mut Ui, c: Palette, rows: &[Vec<Arc<LayoutJob>>]) {
                     .show(ui, |ui| {
                         ui.set_width(width - 20.);
                         ui.columns(count, |cols| {
-                            for (col, job) in cols.iter_mut().zip(row) {
-                                col.add(Label::new(job.clone()).wrap().selectable(true));
+                            for (col, cell) in cols.iter_mut().zip(row) {
+                                if let Some(url) = cell.show(col, c) {
+                                    *out = Some(Interaction::Link(url));
+                                }
                             }
                         });
                     });
@@ -760,7 +830,8 @@ struct Inline {
     bold: usize,
     italic: usize,
     strike: usize,
-    link: usize,
+    /// Where the open links started in the line, and where they lead.
+    links: Vec<(usize, String)>,
     heading: Option<HeadingLevel>,
     quotes: usize,
     table: bool,
@@ -775,7 +846,7 @@ impl Inline {
             None if self.table => 14.,
             None => 15.5,
         };
-        let color = if self.link > 0 || code {
+        let color = if !self.links.is_empty() || code {
             c.accent
         } else if self.quotes > 0 {
             c.hint
@@ -807,9 +878,10 @@ fn blocks(source: &str, c: Palette) -> Vec<Block> {
     let mut out = Vec::new();
     let mut fmt = Inline::default();
     let mut line = LayoutJob::default();
+    let mut links = Vec::new();
     let mut lists = Vec::<Option<u64>>::new();
     let mut code = None::<(String, String)>;
-    let mut rows = Vec::<Vec<Arc<LayoutJob>>>::new();
+    let mut rows = Vec::<Vec<Rich>>::new();
     let mut tr = Vec::new();
     for event in Parser::new_ext(source, flags) {
         if let Some((_, body)) = code.as_mut() {
@@ -840,7 +912,7 @@ fn blocks(source: &str, c: Palette) -> Vec<Block> {
             )
         {
             out.push(Block::Text {
-                job: Arc::new(std::mem::take(&mut line)),
+                body: Rich::new(std::mem::take(&mut line), std::mem::take(&mut links), c),
                 indent: lists.len().min(6) as u8,
                 quoted: fmt.quotes > 0,
                 heading: fmt.heading.is_some(),
@@ -857,8 +929,18 @@ fn blocks(source: &str, c: Palette) -> Vec<Block> {
             Md::End(TagEnd::Emphasis) => fmt.italic = fmt.italic.saturating_sub(1),
             Md::Start(Tag::Strikethrough) => fmt.strike += 1,
             Md::End(TagEnd::Strikethrough) => fmt.strike = fmt.strike.saturating_sub(1),
-            Md::Start(Tag::Link { .. } | Tag::Image { .. }) => fmt.link += 1,
-            Md::End(TagEnd::Link | TagEnd::Image) => fmt.link = fmt.link.saturating_sub(1),
+            Md::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. }) => {
+                fmt.links.push((line.text.len(), dest_url.into_string()))
+            }
+            Md::End(TagEnd::Link | TagEnd::Image) => {
+                // An image inside a link belongs to the link.
+                if let Some((start, url)) = fmt.links.pop()
+                    && fmt.links.is_empty()
+                    && start < line.text.len()
+                {
+                    links.push((start..line.text.len(), url));
+                }
+            }
             Md::Start(Tag::List(n)) => lists.push(n),
             Md::End(TagEnd::List(_)) => {
                 lists.pop();
@@ -886,7 +968,11 @@ fn blocks(source: &str, c: Palette) -> Vec<Block> {
             }
             Md::Start(Tag::Table(_)) => fmt.table = true,
             Md::Start(Tag::TableHead) => fmt.header = true,
-            Md::End(TagEnd::TableCell) => tr.push(Arc::new(std::mem::take(&mut line))),
+            Md::End(TagEnd::TableCell) => tr.push(Rich::new(
+                std::mem::take(&mut line),
+                std::mem::take(&mut links),
+                c,
+            )),
             Md::End(TagEnd::TableHead | TagEnd::TableRow) => {
                 fmt.header = false;
                 rows.push(std::mem::take(&mut tr));
@@ -909,7 +995,7 @@ fn blocks(source: &str, c: Palette) -> Vec<Block> {
     }
     if !line.text.is_empty() {
         out.push(Block::Text {
-            job: Arc::new(line),
+            body: Rich::new(line, links, c),
             indent: 0,
             quoted: false,
             heading: false,
@@ -926,7 +1012,9 @@ mod tests {
     fn markdown_keeps_code_and_table_cells_separate() {
         let text = "### 验证\n\n> 一行说明\n\n1. **正文** 与 ~~~\n2. [说明](https://example.invalid)\n\n~~~rust\nlet foo = \"原文\";\n~~~\n\n| 名称 | 数值 |\n| --- | ---: |\n| 长度 | 4 |";
         let parts = blocks(text, Palette::new(false));
-        assert!(matches!(parts.first(),Some(Block::Text{heading:true,job,..}) if job.text=="验证"));
+        assert!(
+            matches!(parts.first(),Some(Block::Text{heading:true,body,..}) if body.text()=="验证")
+        );
         assert!(
             parts
                 .iter()
@@ -936,7 +1024,7 @@ mod tests {
         assert!(
             parts
                 .iter()
-                .any(|p| matches!(p,Block::Table(rows) if rows.len()==2 && rows[1][1].text=="4"))
+                .any(|p| matches!(p,Block::Table(rows) if rows.len()==2 && rows[1][1].text()=="4"))
         );
     }
 
