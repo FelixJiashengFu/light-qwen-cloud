@@ -139,6 +139,24 @@ fn system_faces() -> [Face; 4] {
     [regular, semibold, None, None]
 }
 
+/// Check marks, warning signs, arrows and Korean are missing from both UI
+/// fonts on Windows. Without these files a pass looks the same as a failure.
+#[cfg(windows)]
+fn symbol_faces() -> Vec<(&'static str, FontData)> {
+    let root = std::env::var("WINDIR").unwrap_or_else(|_| "C:/Windows".into());
+    [("symbols", "seguisym.ttf"), ("korean", "malgun.ttf")]
+        .into_iter()
+        .filter_map(|(name, file)| {
+            let bytes = std::fs::read(format!("{root}/Fonts/{file}")).ok()?;
+            Some((name, FontData::from_owned(bytes)))
+        })
+        .collect()
+}
+#[cfg(not(windows))]
+fn symbol_faces() -> Vec<(&'static str, FontData)> {
+    Vec::new()
+}
+
 pub fn setup_fonts(ctx: &Context) {
     let mut f = FontDefinitions::default();
     let mut normal = Vec::new();
@@ -165,6 +183,14 @@ pub fn setup_fonts(ctx: &Context) {
         bold.push("bold-cjk".into());
     }
     normal.extend(f.families[&FontFamily::Proportional].clone());
+    for (name, data) in symbol_faces() {
+        f.font_data.insert(name.into(), data.into());
+        normal.push(name.into());
+        f.families
+            .entry(FontFamily::Monospace)
+            .or_default()
+            .push(name.into());
+    }
     bold.extend(normal.clone());
     f.families.insert(FontFamily::Proportional, normal);
     f.families.insert(FontFamily::Name("heading".into()), bold);
@@ -639,10 +665,26 @@ pub enum Kind {
     Destructive,
 }
 pub fn button(ui: &mut Ui, c: Palette, r: Rect, label: &str, g: Option<Glyph>, kind: Kind) -> bool {
-    let res = hit(ui, r, label);
+    button_if(ui, c, r, label, g, kind, true)
+}
+pub fn button_if(
+    ui: &mut Ui,
+    c: Palette,
+    r: Rect,
+    label: &str,
+    g: Option<Glyph>,
+    kind: Kind,
+    on: bool,
+) -> bool {
+    let res = if on {
+        hit(ui, r, label)
+    } else {
+        ui.interact(r, ui.scope_id().with(label), Sense::hover())
+    };
     let hot = res.hovered() || res.has_focus();
     let clear = Color32::TRANSPARENT;
     let (bg, stroke, fg) = match kind {
+        _ if !on => (c.hover, clear, c.soft),
         Kind::Primary => (
             if hot { hex(0x5630cf) } else { c.action },
             clear,
@@ -684,7 +726,7 @@ pub fn button(ui: &mut Ui, c: Palette, r: Rect, label: &str, g: Option<Glyph>, k
         )
     }
     p.galley(r.center() - size * 0.5 + vec2(offset, 0.), galley, fg);
-    res.clicked()
+    on && res.clicked()
 }
 
 pub fn link(ui: &mut Ui, c: Palette, x: f32, y: f32, label: &str, url: &'static str) -> bool {

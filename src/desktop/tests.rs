@@ -10,11 +10,24 @@ struct Screen {
     size: Vec2,
     labels: Vec<(String, Pos2)>,
     time: f64,
+    /// Whether the system reports this window as the active one.
+    focused: bool,
+    commands: Vec<ViewportCommand>,
 }
 impl Screen {
     fn new(w: f32, h: f32) -> Self {
+        Self::open(tempfile::tempdir().unwrap(), vec2(w, h))
+    }
+    /// Close the window and start the app again with the same data.
+    fn restart(self) -> Self {
+        let Self {
+            temp, app, size, ..
+        } = self;
+        drop(app);
+        Self::open(temp, size)
+    }
+    fn open(temp: tempfile::TempDir, size: Vec2) -> Self {
         let ctx = Context::default();
-        let temp = tempfile::tempdir().unwrap();
         let store = Store::at(temp.path().join("app")).unwrap();
         let mut app = Desktop::new(&ctx, store, false).unwrap();
         app.app.access = Access::empty(&app.app.store.root);
@@ -22,9 +35,11 @@ impl Screen {
             ctx,
             temp,
             app,
-            size: vec2(w, h),
+            size,
             labels: Vec::new(),
             time: 0.,
+            focused: true,
+            commands: Vec::new(),
         };
         this.frames();
         this
@@ -38,19 +53,21 @@ impl Screen {
         dropped_files: Vec<egui::DroppedFileHandle>,
     ) {
         self.time += 0.12;
-        let out = self.ctx.run_ui(
-            RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
-                time: Some(self.time),
-                events,
-                dropped_files,
-                ..Default::default()
-            },
-            |ui| {
-                self.app.tick(ui.ctx());
-                self.app.paint(ui)
-            },
-        );
+        let mut input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
+            time: Some(self.time),
+            events,
+            dropped_files,
+            ..Default::default()
+        };
+        input.viewports.entry(ViewportId::ROOT).or_default().focused = Some(self.focused);
+        let out = self.ctx.run_ui(input, |ui| {
+            self.app.tick(ui.ctx());
+            self.app.paint(ui)
+        });
+        for view in out.viewport_output.values() {
+            self.commands.extend(view.commands.iter().cloned());
+        }
         self.labels = out
             .shapes
             .iter()
@@ -108,6 +125,19 @@ fn mac_system_fonts_cover_chinese_ui_and_code() {
     });
 }
 
+#[cfg(windows)]
+#[test]
+fn windows_fonts_cover_symbols_in_replies() {
+    let screen = Screen::new(940., 680.);
+    screen.ctx.fonts_mut(|fonts| {
+        for id in [font(14., false), font(18., true), FontId::monospace(13.)] {
+            for c in "新对话推理强度✓✗✅❌⚠▶⇒∀→≤•🚀한국어".chars() {
+                assert!(fonts.has_glyph(&id, c), "{c} {id:?}");
+            }
+        }
+    });
+}
+
 #[test]
 fn onboarding_and_selecting_models_do_not_spend() {
     let mut screen = Screen::new(1140., 788.);
@@ -141,7 +171,7 @@ fn onboarding_cleans_single_key_and_reports_mask_without_leaking_it() {
     let mut screen = Screen::new(1160., 788.);
     screen.app.secret = "sk-sp-SYNTHETIC***hidden".to_owned();
     screen.click("使用密钥");
-    let error = &screen.app.notice.as_ref().unwrap().0;
+    let error = &screen.app.problems.last().unwrap().text;
     assert!(error.contains("掩码") && !error.contains("SYNTHETIC"));
     assert!(!screen.app.app.access.configured());
     screen.app.secret = "\u{feff}Bearer \"sk-spd-SYNTHETIC.part+aa/b_~==\"".to_owned();
@@ -283,6 +313,51 @@ impl Screen {
             repeat: false,
             modifiers: Modifiers::COMMAND,
         }]);
+        self.frames();
+    }
+    fn press(&mut self, key: Key, modifiers: Modifiers) {
+        for pressed in [true, false] {
+            self.frame(vec![GuiEvent::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers,
+            }]);
+        }
+        self.frames();
+    }
+    fn write(&mut self, text: &str) {
+        self.frame(vec![GuiEvent::Text(text.into())]);
+        self.frames();
+    }
+    /// Let some time pass without input.
+    fn wait(&mut self, seconds: f64) {
+        let end = self.time + seconds;
+        while self.time < end {
+            self.frame(vec![]);
+        }
+    }
+    fn has_text(&self, part: &str) -> bool {
+        self.labels.iter().any(|(s, _)| s.contains(part))
+    }
+    /// A running turn with a pending operation. Nothing is sent.
+    fn ask(&mut self, preview: &str, question: bool, can_run: bool) {
+        self.app.staged.get_or_insert_default();
+        self.app.app.approval = Some(Approval {
+            id: Uuid::new_v4(),
+            tool: "demo".into(),
+            label: "测试操作".into(),
+            preview: preview.into(),
+            question,
+            can_run,
+        });
+    }
+    fn decisions(&self) -> Vec<(bool, String)> {
+        self.app.staged.clone().unwrap_or_default()
+    }
+    fn focus_draft(&mut self) {
+        self.app.set_focus = true;
         self.frames();
     }
     fn shown(&self, label: &str) -> bool {
@@ -447,4 +522,304 @@ fn v04_desktop_autoread_recent8_quickfile_and_reasoning() {
     screen.frames();
     assert!(screen.labels.iter().any(|(s, _)| s.contains("思考过程")));
     assert!(!screen.shown("内部思考步骤"));
+}
+
+#[test]
+fn shift_enter_adds_a_line_and_plain_enter_sends() {
+    let mut screen = Screen::new(1140., 788.);
+    screen.focus_draft();
+    screen.write("a");
+    screen.press(Key::Enter, Modifiers::SHIFT);
+    assert_eq!(screen.app.draft, "a\n");
+    assert!(screen.app.overlay.is_none());
+    screen.write("b");
+    // Sending without a key leads to the settings. Nothing reaches the service.
+    screen.press(Key::Enter, Modifiers::NONE);
+    assert!(screen.app.overlay == Some(Overlay::Settings));
+    assert_eq!(screen.app.draft, "a\nb");
+}
+
+#[test]
+fn clicking_away_from_a_composition_keeps_shortcuts_working() {
+    let mut screen = Screen::new(1140., 788.);
+    let compose = |text: &str| {
+        vec![GuiEvent::Ime(ImeEvent::Preedit {
+            text: text.into(),
+            active_range_chars: None,
+        })]
+    };
+    screen.focus_draft();
+    screen.frame(compose("ce"));
+    assert!(screen.app.composing());
+    screen.shortcut(Key::K);
+    assert!(screen.app.overlay.is_none());
+    // Microsoft Pinyin reports nothing when a click ends the composition.
+    screen.click("Token Plan");
+    assert!(screen.app.overlay == Some(Overlay::Usage));
+    assert!(!screen.app.composing());
+    screen.press(Key::Escape, Modifiers::NONE);
+    screen.shortcut(Key::K);
+    assert!(screen.app.overlay == Some(Overlay::Models));
+    screen.press(Key::Escape, Modifiers::NONE);
+    screen.focus_draft();
+    screen.frame(compose("ni"));
+    screen.frame(vec![GuiEvent::WindowFocused(false)]);
+    assert!(!screen.app.composing());
+}
+
+#[test]
+fn unsent_drafts_belong_to_their_conversation_or_project() {
+    use light_qwen_cloud::model::Role;
+    let mut screen = Screen::new(1140., 788.);
+    let dir = |name: &str| {
+        let path = screen.temp.path().join(name);
+        std::fs::create_dir(&path).unwrap();
+        path
+    };
+    let (first, second) = (dir("甲"), dir("乙"));
+    // Written before a project is chosen, then carried into it.
+    screen.app.draft = "整理数据".into();
+    screen.app.select_project(&first);
+    assert_eq!(screen.app.draft, "整理数据");
+    let mut old = Conversation::new(screen.app.app.chat.project.clone(), "auto");
+    old.title = "旧对话".into();
+    old.messages.push(Message::new(Role::User, "测试"));
+    let old_id = old.id;
+    screen.app.change(|a| a.import(old));
+    assert_eq!(screen.app.draft, "");
+    screen.app.draft = "追问".into();
+    screen.frames();
+    screen.click("新对话");
+    assert_eq!(screen.app.draft, "整理数据");
+    screen.click("旧对话");
+    assert_eq!(screen.app.draft, "追问");
+    screen.app.select_project(&second);
+    assert_eq!(screen.app.draft, "");
+    screen.app.draft = "另一个项目".into();
+    let mut screen = screen.restart();
+    assert_eq!(screen.app.draft, "另一个项目");
+    screen.app.select_project(&first);
+    assert_eq!(screen.app.draft, "整理数据");
+    screen.app.change(|a| a.resume(old_id));
+    assert_eq!(screen.app.draft, "追问");
+    // A new conversation has its own undo history.
+    screen.frames();
+    screen.click("新对话");
+    screen.shortcut(Key::Z);
+    assert_eq!(screen.app.draft, "整理数据");
+    let text = "sk-spd-SYNTHETIC-never-stored";
+    screen.app.draft = text.into();
+    let screen = screen.restart();
+    assert_eq!(screen.app.draft, "");
+    let disk = std::fs::read_to_string(screen.temp.path().join("app/drafts.json")).unwrap();
+    assert!(disk.contains("追问") && !disk.contains("SYNTHETIC"));
+}
+
+#[test]
+fn retry_keeps_the_next_draft() {
+    use light_qwen_cloud::model::Role;
+    let mut screen = Screen::new(1140., 788.);
+    screen.app.app.prefs.mode = Mode::Chat;
+    for (role, text) in [(Role::User, "上一个问题"), (Role::Notice, "服务繁忙。")] {
+        screen.app.app.chat.messages.push(Message::new(role, text));
+    }
+    screen.app.draft = "下一条消息".into();
+    screen.frames();
+    screen.click("重试上条");
+    assert!(screen.app.overlay == Some(Overlay::Settings));
+    screen.press(Key::Escape, Modifiers::NONE);
+    // The local usage limit stops the request before it leaves the machine.
+    screen.app.app.key("sk-sp-loopback-only", false).unwrap();
+    screen.app.app.prefs.token_stop = 1;
+    screen.app.app.chat.usage.input = 10;
+    screen.click("重试上条");
+    assert!(!screen.app.app.busy());
+    assert_eq!(screen.app.draft, "下一条消息");
+    assert_eq!(screen.app.app.chat.messages.len(), 2);
+}
+
+#[test]
+fn approval_waits_for_a_pause_and_gives_the_focus_back() {
+    let mut screen = Screen::new(1140., 788.);
+    screen.focus_draft();
+    screen.write("下一步");
+    screen.ask("读取 a.rs", false, false);
+    screen.frame(vec![GuiEvent::Text("先".into())]);
+    assert!(screen.app.overlay.is_none());
+    assert!(screen.shown("等待审批  ·  点击处理"));
+    screen.wait(1.5);
+    assert!(screen.app.overlay == Some(Overlay::Approval));
+    assert_eq!(screen.app.draft, "下一步先");
+    // No button has the focus, so a stray key decides nothing.
+    screen.press(Key::Enter, Modifiers::NONE);
+    screen.press(Key::Space, Modifiers::NONE);
+    assert!(screen.decisions().is_empty());
+    screen.click("仅允许这次");
+    assert_eq!(screen.decisions(), [(true, String::new())]);
+    screen.write("继续");
+    assert_eq!(screen.app.draft, "下一步先继续");
+    // A second approval in the same turn behaves the same way.
+    screen.ask("读取 b.rs", false, false);
+    screen.wait(1.5);
+    screen.click("拒绝");
+    screen.write("。");
+    assert_eq!(screen.app.draft, "下一步先继续。");
+    assert_eq!(screen.decisions()[1], (false, String::new()));
+}
+
+#[test]
+fn approval_never_replaces_an_open_dialog() {
+    let mut screen = Screen::new(1140., 788.);
+    screen.app.open(Overlay::Usage);
+    screen.app.used = "852".into();
+    screen.ask("读取 a.rs", false, false);
+    screen.wait(1.5);
+    assert!(screen.app.overlay == Some(Overlay::Usage));
+    assert!(screen.shown("有操作等待审批，关闭此窗口后处理。"));
+    assert_eq!(screen.app.used, "852");
+    screen.press(Key::Escape, Modifiers::NONE);
+    assert!(screen.app.overlay == Some(Overlay::Approval));
+    // Closing it only puts it aside.
+    screen.press(Key::Escape, Modifiers::NONE);
+    assert!(screen.app.overlay.is_none() && screen.app.app.approval.is_some());
+    screen.click("等待审批  ·  点击处理");
+    assert!(screen.app.overlay == Some(Overlay::Approval));
+}
+
+#[test]
+fn a_long_command_is_allowed_only_after_its_end_was_shown() {
+    let long: String = (1..=80).map(|n| format!("echo {n}\n")).collect();
+    let mut screen = Screen::new(940., 620.);
+    screen.ask(&long, false, true);
+    screen.wait(0.5);
+    assert!(screen.has_text("共 80 行，当前显示到第"));
+    assert!(screen.has_text("滚动到末尾后可以允许"));
+    screen.click("仅允许这次");
+    assert!(screen.decisions().is_empty());
+    screen.press(Key::PageDown, Modifiers::NONE);
+    screen.click("仅允许这次");
+    assert!(screen.decisions().is_empty());
+    screen.press(Key::End, Modifiers::NONE);
+    // Scrolling back keeps the button available.
+    screen.press(Key::Home, Modifiers::NONE);
+    assert!(screen.has_text("共 80 行，当前显示到第"));
+    screen.click("仅允许这次");
+    assert_eq!(screen.decisions(), [(true, String::new())]);
+    // The next command has to be read again. A diff never has to.
+    screen.ask(&long, false, true);
+    screen.wait(0.5);
+    screen.click("仅允许这次");
+    assert_eq!(screen.decisions().len(), 1);
+    screen.ask(&long, false, false);
+    screen.wait(0.5);
+    screen.click("仅允许这次");
+    assert_eq!(screen.decisions().len(), 2);
+}
+
+#[test]
+fn rejections_carry_a_reason_and_questions_an_answer() {
+    let mut screen = Screen::new(1140., 788.);
+    screen.ask("del build", false, true);
+    screen.wait(0.5);
+    screen.click("拒绝理由（可选），会告诉模型");
+    screen.press(Key::Enter, Modifiers::NONE);
+    assert!(screen.decisions().is_empty());
+    screen.click("拒绝理由（可选），会告诉模型");
+    screen.write("目录不对");
+    screen.press(Key::Enter, Modifiers::NONE);
+    assert_eq!(screen.decisions(), [(false, "目录不对".to_owned())]);
+    // A reason that was typed but not used is not sent with an approval.
+    screen.ask("del build", false, true);
+    screen.wait(0.5);
+    assert!(screen.app.answer.is_empty());
+    screen.app.answer = "目录不对".into();
+    screen.click("仅允许这次");
+    assert_eq!(screen.decisions()[1], (true, String::new()));
+    // The answer box of a question is ready for typing.
+    screen.ask("保留哪个文件？", true, false);
+    screen.wait(0.5);
+    screen.write("第一个");
+    screen.press(Key::Enter, Modifiers::SHIFT);
+    screen.write("其余删除");
+    screen.press(Key::Enter, Modifiers::NONE);
+    assert_eq!(screen.decisions()[2], (true, "第一个\n其余删除".to_owned()));
+}
+
+#[test]
+fn a_background_window_asks_for_attention_once_per_event() {
+    let asked = |screen: &mut Screen| {
+        screen
+            .commands
+            .drain(..)
+            .filter(|c| matches!(c, ViewportCommand::RequestUserAttention(_)))
+            .count()
+    };
+    let mut screen = Screen::new(1140., 788.);
+    screen.ask("读取 a.rs", false, false);
+    screen.wait(0.5);
+    assert_eq!(asked(&mut screen), 0);
+    screen.focused = false;
+    screen.ask("读取 b.rs", false, false);
+    screen.wait(2.);
+    assert_eq!(asked(&mut screen), 1);
+    screen.app.app.approval = None;
+    screen.app.staged = None;
+    screen.wait(2.);
+    assert_eq!(asked(&mut screen), 1);
+    screen.wait(2.);
+    assert_eq!(asked(&mut screen), 0);
+}
+
+#[test]
+fn stopping_with_escape_needs_two_presses_in_the_conversation() {
+    let mut screen = Screen::new(1140., 788.);
+    screen.focus_draft();
+    screen.app.staged = Some(Vec::new());
+    screen.press(Key::Escape, Modifiers::NONE);
+    assert!(screen.app.busy());
+    assert!(screen.shown("再按一次 Esc 停止本轮"));
+    // Too late, so this counts as a first press again.
+    screen.wait(2.5);
+    assert!(!screen.shown("再按一次 Esc 停止本轮"));
+    screen.press(Key::Escape, Modifiers::NONE);
+    assert!(screen.app.busy());
+    // The input box keeps the focus in between.
+    screen.write("继续写");
+    assert_eq!(screen.app.draft, "继续写");
+    screen.press(Key::Escape, Modifiers::NONE);
+    assert!(!screen.app.busy());
+    // A dialog and a composition use Esc for themselves.
+    screen.app.staged = Some(Vec::new());
+    screen.wait(2.5);
+    screen.shortcut(Key::K);
+    screen.press(Key::Escape, Modifiers::NONE);
+    assert!(screen.app.overlay.is_none());
+    assert!(screen.app.busy() && !screen.app.stop_armed());
+    screen.focus_draft();
+    screen.frame(vec![GuiEvent::Ime(ImeEvent::Preedit {
+        text: "ce".into(),
+        active_range_chars: None,
+    })]);
+    screen.press(Key::Escape, Modifiers::NONE);
+    assert!(!screen.app.stop_armed());
+    // Without a running turn nothing is announced.
+    screen.app.staged = None;
+    screen.press(Key::Escape, Modifiers::NONE);
+    assert!(!screen.app.stop_armed());
+}
+
+#[test]
+fn errors_stay_until_closed_or_solved() {
+    let mut screen = Screen::new(760., 560.);
+    screen.app.problem(Topic::Other, "第一个错误");
+    screen.app.problem(Topic::Key, "第二个错误");
+    screen.app.problem(Topic::Key, "第二个错误");
+    screen.wait(20.);
+    assert!(screen.shown("第二个错误") && screen.shown("关闭后还有 1 条"));
+    screen.app.settled(Topic::Key);
+    screen.frames();
+    assert!(screen.shown("第一个错误") && !screen.shown("第二个错误"));
+    screen.app.success("完成");
+    screen.frames();
+    assert!(screen.shown("完成") && screen.shown("第一个错误"));
 }

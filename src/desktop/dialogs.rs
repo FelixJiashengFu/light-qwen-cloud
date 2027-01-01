@@ -1,9 +1,9 @@
 use super::*;
 
-fn info(ui: &mut Ui, c: Palette, msg: impl Into<String>) {
+pub(super) fn info(ui: &mut Ui, c: Palette, msg: impl Into<String>) {
     ui.label(RichText::new(msg.into()).size(13.5).color(c.hint));
 }
-fn title(ui: &mut Ui, c: Palette, label: &str) {
+pub(super) fn heading(ui: &mut Ui, c: Palette, label: &str) {
     ui.label(RichText::new(label).font(font(14., true)).color(c.ink));
 }
 fn thin(ui: &mut Ui, c: Palette) {
@@ -80,7 +80,7 @@ fn outside(ui: &mut Ui, c: Palette, label: &str, url: &'static str) -> bool {
 
 impl Desktop {
     pub(super) fn dialog(&mut self, ctx: &Context, c: Palette, kind: Overlay) {
-        let (heading, w) = match kind {
+        let (name, w) = match kind {
             Overlay::Models => ("选择模型", 505.),
             Overlay::Context => ("发送上下文", 558.),
             Overlay::Find => ("搜索当前对话", 554.),
@@ -93,6 +93,9 @@ impl Desktop {
             Overlay::Import => ("导入 Qwen Code 会话", 600.),
             Overlay::Delete(_) => ("删除本地会话", 410.),
             Overlay::Manage(_) => ("管理会话", 460.),
+            Overlay::Approval if self.app.approval.as_ref().is_some_and(|a| a.question) => {
+                ("需要你的回答", 610.)
+            }
             Overlay::Approval => ("确认操作", 610.),
             Overlay::Undo(_) => ("撤销最近一次文本替换", 610.),
             Overlay::Mode => ("项目权限", 460.),
@@ -121,9 +124,13 @@ impl Desktop {
             Overlay::Yolo(_) => usize::from(self.app.chat.project.is_some()),
             _ => 0,
         };
+        // Long previews may use the whole window.
+        let tall = matches!(kind, Overlay::Approval | Overlay::Undo(_));
         let id = Id::unique(("dialog", std::mem::discriminant(&kind), variant));
-        let area = Modal::default_area(id)
-            .default_size(vec2(w + 48., (bounds.height() - 32.).clamp(300., 740.)));
+        let area = Modal::default_area(id).default_size(vec2(
+            w + 48.,
+            (bounds.height() - 32.).clamp(300., if tall { 4000. } else { 740. }),
+        ));
         let show = Modal::new(id)
             .area(area)
             .frame(frame)
@@ -132,7 +139,7 @@ impl Desktop {
                 let w = f32::min(w, bounds.width() - 78.);
                 ui.set_width(w);
                 let (r, _) = ui.allocate_exact_size(vec2(w, 32.), Sense::hover());
-                line(ui.painter(), r.left_center(), heading, 19., true, c.ink);
+                line(ui.painter(), r.left_center(), name, 19., true, c.ink);
                 if icon(ui, c, r.right_center() - vec2(14., 0.), Glyph::X, "关闭") {
                     self.close();
                     return;
@@ -140,13 +147,23 @@ impl Desktop {
                 if !self.error.is_empty() {
                     ui.label(RichText::new(&self.error).size(13.5).color(c.danger));
                 }
+                let pending = self.app.approval.is_some() && kind != Overlay::Approval;
+                if pending {
+                    ui.label(
+                        RichText::new("有操作等待审批，关闭此窗口后处理。")
+                            .size(13.5)
+                            .color(c.accent),
+                    );
+                }
                 ui.add_space(3.);
-                let h =
-                    (bounds.height() - if self.error.is_empty() { 128. } else { 170. }).max(240.);
+                let used = 128.
+                    + if self.error.is_empty() { 0. } else { 42. }
+                    + if pending { 28. } else { 0. };
+                let h = (bounds.height() - used).max(240.);
                 ScrollArea::vertical()
                     .auto_shrink([false, true])
                     .id_salt(("dialog-scroll", id))
-                    .max_height(h.min(630.))
+                    .max_height(if tall { h } else { h.min(630.) })
                     .show(ui, |ui| {
                         ui.set_width(w - 8.);
                         match kind {
@@ -179,7 +196,7 @@ impl Desktop {
         let has_key = self.app.access.configured();
         let source = self.app.access.source;
         ui.horizontal(|ui| {
-            title(ui, c, "Token Plan 专属密钥");
+            heading(ui, c, "Token Plan 专属密钥");
             ui.label(
                 RichText::new(format!("·  {source}"))
                     .size(13.)
@@ -206,7 +223,7 @@ impl Desktop {
         if key.changed() {
             self.error.clear();
         }
-        if key.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !self.ime {
+        if key.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !self.composing() {
             self.save_key();
         }
         if cfg!(any(windows, target_os = "macos")) {
@@ -240,14 +257,11 @@ impl Desktop {
                 let result = self.app.key("", false);
                 if self.done(result).is_some() {
                     self.close();
-                    self.alert(
-                        if source == "环境变量" {
-                            "本次已清除。下次启动会重新检查环境变量。"
-                        } else {
-                            "已删除本机保存的密钥。"
-                        },
-                        false,
-                    );
+                    self.success(if source == "环境变量" {
+                        "本次已清除。下次启动会重新检查环境变量。"
+                    } else {
+                        "已删除本机保存的密钥。"
+                    });
                 }
             }
             if btn(ui, c, "获取专属密钥", Some(Glyph::Link), Kind::Plain, 140.) {
@@ -304,7 +318,7 @@ impl Desktop {
             self.open(Overlay::Guide);
         }
         thin(ui, c);
-        title(ui, c, "项目规则与命令超时");
+        heading(ui, c, "项目规则与命令超时");
         ui.horizontal(|ui| {
             ui.label(RichText::new("命令超时").color(c.hint).size(13.5));
             let mut timeout = self.app.prefs.command_timeout_secs;
@@ -371,7 +385,7 @@ impl Desktop {
             169.,
         ) && open::that_detached(dir).is_err()
         {
-            self.alert("无法打开应用数据目录。", true);
+            self.alert(Topic::Other, "无法打开应用数据目录。");
         }
     }
     fn guide(&mut self, ui: &mut Ui, c: Palette) {
@@ -418,7 +432,7 @@ impl Desktop {
                 },
             ),
         ] {
-            title(ui, c, s);
+            heading(ui, c, s);
             info(ui, c, detail);
             ui.add_space(5.);
         }
@@ -492,7 +506,7 @@ impl Desktop {
             }
             return;
         };
-        title(ui, c, "当前项目");
+        heading(ui, c, "当前项目");
         ui.label(
             RichText::new(path.display().to_string())
                 .monospace()
@@ -534,7 +548,7 @@ impl Desktop {
     }
     fn thinking(&mut self, ui: &mut Ui, c: Palette) {
         let model = self.app.prefs.model.clone();
-        title(ui, c, &model);
+        heading(ui, c, &model);
         info(ui, c, Thinking::hint(&model));
         if model == "auto" {
             if wide(ui, c, "选择具体模型", Some(Glyph::Model), Kind::Primary) {
@@ -595,7 +609,7 @@ impl Desktop {
         let paths = self.app.prefs.projects.clone();
         if !paths.is_empty() {
             thin(ui, c);
-            title(ui, c, "最近项目");
+            heading(ui, c, "最近项目");
             for path in paths {
                 let name = path.file_name().unwrap_or_default().to_string_lossy();
                 if row(
@@ -641,7 +655,7 @@ impl Desktop {
             );
         }
         if let Some(report) = &self.app.chat.last_turn {
-            title(ui, c, &format!("最近一轮  ·  {}", self.app.chat.model));
+            heading(ui, c, &format!("最近一轮  ·  {}", self.app.chat.model));
             info(ui, c, report.label());
         }
         if usage.unreported > 0 {
@@ -653,7 +667,7 @@ impl Desktop {
                 .color(c.danger),
             );
         }
-        title(ui, c, "Individual Pro  ·  个人套餐");
+        heading(ui, c, "Individual Pro  ·  个人套餐");
         info(
             ui,
             c,
@@ -695,7 +709,7 @@ impl Desktop {
             );
         }
         thin(ui, c);
-        title(ui, c, "本机请求限制");
+        heading(ui, c, "本机请求限制");
         ui.horizontal(|ui| {
             ui.label("每轮最多请求");
             ui.add(DragValue::new(&mut self.prefs.max_rounds).range(1..=32));
@@ -734,7 +748,7 @@ impl Desktop {
             } else if let Ok(n) = parsed.parse::<u64>() {
                 Some(n)
             } else {
-                self.alert("已用 Credits 应为非负整数。", true);
+                self.hint("已用 Credits 应为非负整数。");
                 return;
             };
             if p.credit_used != self.app.prefs.credit_used
@@ -767,7 +781,7 @@ impl Desktop {
                 .frame(field(c)),
         );
         if wide(ui, c, "保存名称", Some(Glyph::Pen), Kind::Primary)
-            || (res.lost_focus() && !self.ime && ui.input(|i| i.key_pressed(Key::Enter)))
+            || (res.lost_focus() && !self.composing() && ui.input(|i| i.key_pressed(Key::Enter)))
         {
             let title = self.title_edit.clone();
             self.change(|a| a.rename(id, &title));
@@ -796,7 +810,7 @@ impl Desktop {
     }
     fn remove_dialog(&mut self, ui: &mut Ui, c: Palette, id: Uuid) {
         if let Some(item) = self.app.history.iter().find(|h| h.id == id) {
-            title(ui, c, &item.title);
+            heading(ui, c, &item.title);
         }
         info(
             ui,
@@ -817,7 +831,9 @@ impl Desktop {
                 140.,
             ) {
                 self.change(|a| a.remove(id));
-                self.drafts.remove(&id);
+                if !self.app.history.iter().any(|h| h.id == id) {
+                    self.drafts.forget(&drafts::Place::Chat(id));
+                }
             }
         });
     }
@@ -860,7 +876,7 @@ impl Desktop {
             });
         thin(ui, c);
         let selected = &self.candidates[self.selected];
-        title(ui, c, "对话预览");
+        heading(ui, c, "对话预览");
         info(ui, c, format!("原会话 ID   {}", selected.id));
         ScrollArea::vertical()
             .id_salt(("import-preview", self.selected))
@@ -877,165 +893,6 @@ impl Desktop {
             if let Some(conversation) = self.done(result) {
                 self.change(|a| a.import(conversation));
                 self.candidates.clear();
-            }
-        }
-    }
-    fn permission_card(&mut self, ui: &mut Ui, c: Palette) {
-        let Some(card) = self.app.approval.clone() else {
-            self.close();
-            return;
-        };
-        title(ui, c, &card.label);
-        if let Some(p) = self.app.chat.project.as_ref() {
-            info(ui, c, format!("项目   {}", p.display()));
-        }
-        let cmd = card.can_run;
-        preview_card(ui, c, &card);
-        if card.question {
-            ui.add(
-                TextEdit::multiline(&mut self.answer)
-                    .desired_rows(2)
-                    .font(font(14., false))
-                    .desired_width(f32::INFINITY)
-                    .frame(field(c))
-                    .hint_text("填写你的回答…"),
-            );
-        } else if cmd {
-            ui.label(
-                RichText::new("命令可以访问项目外的文件和网络。仅在理解命令后允许。")
-                    .color(c.danger)
-                    .size(13.5),
-            );
-        }
-        info(
-            ui,
-            c,
-            "本次决定及操作结果将发送给所选模型。关闭窗口只会收起这条确认。",
-        );
-        ui.add_space(4.);
-        let mut decision = None;
-        ui.horizontal(|ui| {
-            if btn(ui, c, "停止本轮", Some(Glyph::Stop), Kind::Plain, 118.) {
-                let r = self.app.stop();
-                self.done(r);
-                self.close();
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if btn(
-                    ui,
-                    c,
-                    if card.question {
-                        "提交回答"
-                    } else {
-                        "仅允许这次"
-                    },
-                    Some(Glyph::Check),
-                    Kind::Primary,
-                    142.,
-                ) {
-                    decision = Some(true)
-                }
-                if btn(ui, c, "拒绝", None, Kind::Border, 92.) {
-                    decision = Some(false)
-                }
-            });
-        });
-        if let Some(allow) = decision {
-            let result = self.app.decide(card.id, allow, &self.answer);
-            if self.done(result).is_some() {
-                self.answer.clear();
-                self.close();
-            }
-        }
-    }
-}
-
-fn preview_card(ui: &mut Ui, c: Palette, card: &Approval) {
-    let panel = Frame::new()
-        .inner_margin(14)
-        .fill(c.rail)
-        .corner_radius(10)
-        .stroke(Stroke::new(1., c.edge));
-    panel.show(ui, |ui| {
-        ui.set_min_width((ui.available_width() - 1.).max(240.));
-        ScrollArea::vertical()
-            .max_height(206.)
-            .id_salt(("review", card.id))
-            .show(ui, |ui| {
-                let mut job = egui::text::LayoutJob::default();
-                for part in card.preview.split_inclusive('\n') {
-                    let is_diff = matches!(
-                        card.tool.as_str(),
-                        "replace_text" | "multi_replace_text" | "undo_edit"
-                    );
-                    let (col, bg) = if is_diff && part.starts_with("- ") {
-                        (c.danger, c.danger.gamma_multiply(0.11))
-                    } else if is_diff && part.starts_with("+ ") {
-                        (c.good, c.good.gamma_multiply(0.11))
-                    } else {
-                        (c.ink, Color32::TRANSPARENT)
-                    };
-                    job.append(
-                        part,
-                        0.,
-                        TextFormat {
-                            color: col,
-                            background: bg,
-                            font_id: FontId::monospace(13.5),
-                            ..Default::default()
-                        },
-                    );
-                }
-                ui.add(Label::new(job).wrap().selectable(true));
-            });
-    });
-}
-
-impl Desktop {
-    fn undo_card(&mut self, ui: &mut Ui, c: Palette, id: Uuid) {
-        let Some(card) = self.app.undo_preview().filter(|v| v.id == id) else {
-            self.close();
-            return;
-        };
-        title(ui, c, &card.label);
-        info(
-            ui,
-            c,
-            "以下差异将恢复上一次替换前的内容。文件若已变化，操作会停止。",
-        );
-        preview_card(ui, c, card);
-        info(
-            ui,
-            c,
-            "仅撤销这一次内置文本替换，不撤销命令或新建文件。不会发送模型请求。",
-        );
-        if !self.app.prefs.mode.can_write() {
-            ui.label(RichText::new("当前模式不允许写入，切换到逐项确认后可恢复。").color(c.danger));
-            return;
-        }
-        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 38.), Sense::hover());
-        if button(
-            ui,
-            c,
-            rect(r.left(), r.top(), 92., 38.),
-            "取消",
-            None,
-            Kind::Border,
-        ) {
-            self.close();
-        }
-        if button(
-            ui,
-            c,
-            rect(r.right() - 157., r.top(), 157., 38.),
-            "确认撤销",
-            Some(Glyph::Refresh),
-            Kind::Destructive,
-        ) {
-            let result = self.app.undo_edit(id);
-            if self.done(result).is_some() {
-                self.close();
-                self.alert("已恢复这次替换前的文件内容。", false);
             }
         }
     }
