@@ -11,6 +11,7 @@ const DIST = path.join(ROOT, 'dist');
 await mkdir(DIST, { recursive: true });
 
 const cssText = await readFile(path.join(ROOT, 'src', 'styles.css'), 'utf8');
+const { version } = JSON.parse(await readFile(path.join(ROOT, 'package.json'), 'utf8'));
 const logoSvg = (await readFile(path.join(REPO, 'harness', 'package', 'icon.svg'), 'utf8')).trim();
 
 const bundle = await build({
@@ -22,7 +23,7 @@ const bundle = await build({
   target: 'chrome120',
   minify: true,
   define: {
-    __LQC_VERSION__: JSON.stringify('0.4.0'),
+    __LQC_VERSION__: JSON.stringify(version),
     __LQC_LOGO__: JSON.stringify(logoSvg),
   },
   legalComments: 'eof',
@@ -32,7 +33,7 @@ const safeJs = bundle.outputFiles[0].text.replace(/<\/script/gi, '<\\/script');
 const safeCss = cssText.replace(/<\/style/gi, '<\\/style');
 
 const html = `<!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-panel-token="__LQC_PANEL_TOKEN__">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
