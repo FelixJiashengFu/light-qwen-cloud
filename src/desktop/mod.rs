@@ -109,6 +109,8 @@ pub struct Desktop {
     /// Input time of the first of two Esc presses that stop a turn.
     stop_asked: Option<f64>,
     was_busy: bool,
+    /// Input time when the last turn ended.
+    ended: f64,
     /// The widget whose text is being composed in an input method.
     ime: Option<Id>,
     /// Input time of the last frame that was handled.
@@ -190,6 +192,7 @@ impl Desktop {
             refocus: false,
             stop_asked: None,
             was_busy: false,
+            ended: f64::NEG_INFINITY,
             ime: None,
             clock: -1.,
             smoke: if smoke { 1 } else { 0 },
@@ -616,6 +619,7 @@ impl Desktop {
             ctx.request_repaint_after(Duration::from_millis(42));
         } else if self.was_busy {
             self.stop_asked = None;
+            self.ended = ctx.input(|i| i.time);
             self.attract(ctx);
         }
         self.was_busy = busy;

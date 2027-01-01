@@ -863,6 +863,33 @@ fn an_approval_opened_by_hand_can_be_put_aside() {
 }
 
 #[test]
+fn a_late_click_on_stop_does_not_send_the_next_draft() {
+    let mut screen = Screen::new(1140., 788.);
+    screen.ctx.enable_accesskit();
+    screen.app.staged = Some(Vec::new());
+    screen.app.draft = "写到一半".into();
+    screen.frames();
+    let stop = screen.node(accesskit::Role::Button, "停止本轮").unwrap();
+    let area = stop.bounds().unwrap();
+    let at = pos2(area.x0 as f32 + 18., area.y0 as f32 + 18.);
+    screen.pointer(at, true);
+    // The turn ends while the button is held down.
+    screen.app.staged = None;
+    screen.pointer(at, false);
+    for pressed in [true, false] {
+        screen.pointer(at, pressed);
+    }
+    assert!(screen.app.overlay.is_none());
+    screen.wait(1.);
+    for pressed in [true, false] {
+        screen.pointer(at, pressed);
+    }
+    // Sending without a key leads to the settings.
+    assert!(screen.app.overlay == Some(Overlay::Settings));
+    assert_eq!(screen.app.draft, "写到一半");
+}
+
+#[test]
 fn approval_never_replaces_an_open_dialog() {
     let mut screen = Screen::new(1140., 788.);
     screen.app.open(Overlay::Usage);
