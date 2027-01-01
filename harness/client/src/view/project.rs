@@ -1,7 +1,7 @@
 //! Project files and Git. Both pages show lookups and change nothing. A file
 //! range only becomes part of the draft, which the user still has to send.
 use super::*;
-use crate::model::{Git, Reply, append, line_range};
+use crate::model::{Git, OPENING_LINES, Reply, append, line_range};
 use serde_json::Value;
 
 const FILES_SHOWN: usize = 200;
@@ -9,7 +9,9 @@ const FILES_SHOWN: usize = 200;
 pub(super) struct Opened {
     path: String,
     shown: (usize, usize),
-    total: usize,
+    /// None until a part of the file could be shown. The first lines may be
+    /// too long or hold a key while others can still be used.
+    total: Option<usize>,
 }
 
 /// The helper's notes for an empty diff are written for the model.
@@ -36,8 +38,15 @@ impl View {
         );
     }
     pub(super) fn open_file(self: &Rc<Self>, app: &Rc<Runtime>, path: &str) {
-        self.last.borrow_mut().file = None;
+        self.last.borrow_mut().file = Some(Opened {
+            path: path.to_owned(),
+            shown: OPENING_LINES,
+            total: None,
+        });
         self.fill("file_source", "");
+        for key in ["file_first", "file_last"] {
+            self.set_value(key, "");
+        }
         self.txt("file_name", path);
         if let Some(el) = self.el("file_name") {
             attr(&el, "title", path);
@@ -62,7 +71,7 @@ impl View {
             let cache = self.last.borrow();
             let Some(file) = &cache.file else { return };
             let (first, last) = self.typed_range(file);
-            if (first, last) == file.shown {
+            if (first, last) == file.shown && file.total.is_some() {
                 self.set_value("file_first", &first.to_string());
                 self.set_value("file_last", &last.to_string());
                 return;
@@ -74,7 +83,9 @@ impl View {
     pub(super) fn add_file(self: &Rc<Self>, app: &Rc<Runtime>) {
         let request = {
             let cache = self.last.borrow();
-            let Some(file) = &cache.file else { return };
+            let Some(file) = cache.file.as_ref().filter(|f| f.total.is_some()) else {
+                return;
+            };
             let (first, last) = self.typed_range(file);
             json!({"action":"file_excerpt","path":file.path,"first":first,"last":last})
         };
@@ -140,15 +151,12 @@ impl View {
         match page {
             Page::Files => self.txt("files_note", &note(&cache.note)),
             Page::File => {
-                let total = cache
-                    .file
-                    .as_ref()
-                    .map(|f| format!("共 {} 行", grouped(f.total as u64)))
-                    .unwrap_or_default();
-                self.txt("file_note", &note(&total));
+                let total = cache.file.as_ref().and_then(|f| f.total);
+                let length = total.map(|n| format!("共 {} 行", grouped(n as u64)));
+                self.txt("file_note", &note(&length.unwrap_or_default()));
                 // Leaving a range field starts a preview between press and
                 // release. Disabling the button there would swallow the click.
-                self.btn("add_file", cache.file.is_none());
+                self.btn("add_file", total.is_none());
             }
             Page::Git => {
                 self.txt("git_note", &note(""));
@@ -267,7 +275,7 @@ impl View {
                 self.last.borrow_mut().file = Some(Opened {
                     path: reply.path,
                     shown: (reply.first, reply.last),
-                    total: reply.total_lines,
+                    total: Some(reply.total_lines),
                 });
             }
             ("file_excerpt", Page::File) => {

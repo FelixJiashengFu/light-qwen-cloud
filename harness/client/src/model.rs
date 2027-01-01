@@ -315,10 +315,18 @@ pub fn append(draft: &str, block: &str) -> Option<String> {
     (text.len() <= PROMPT_LIMIT).then_some(text)
 }
 
+/// Lines shown when a file opens.
+pub const OPENING_LINES: (usize, usize) = (1, 120);
+
 /// The range to show after one end was edited. Typing a later first line
-/// moves the window along instead of leaving an empty range.
-pub fn line_range(shown: (usize, usize), typed: (usize, usize), total: usize) -> (usize, usize) {
-    let total = total.max(1);
+/// moves the window along instead of leaving an empty range. The length of a
+/// file is unknown until a part of it could be shown.
+pub fn line_range(
+    shown: (usize, usize),
+    typed: (usize, usize),
+    total: Option<usize>,
+) -> (usize, usize) {
+    let total = total.unwrap_or(u32::MAX as usize).max(1);
     let first = typed.0.clamp(1, total);
     let mut last = typed.1;
     if last < first {
@@ -536,13 +544,16 @@ mod tests {
         }
         assert!(append("", &"a".repeat(PROMPT_LIMIT)).is_some());
         assert!(append("x", &"a".repeat(PROMPT_LIMIT - 2)).is_none());
-        assert_eq!(line_range((1, 120), (1, 120), 40), (1, 40));
-        assert_eq!(line_range((1, 120), (300, 120), 2000), (300, 419));
-        assert_eq!(line_range((1, 120), (1990, 120), 2000), (1990, 2000));
-        assert_eq!(line_range((300, 419), (300, 5), 2000), (300, 300));
-        assert_eq!(line_range((1, 120), (1, 2000), 2000), (1, 500));
-        assert_eq!(line_range((1, 120), (0, 0), 2000), (1, 120));
-        assert_eq!(line_range((1, 1), (5, 5), 0), (1, 1));
+        let long = Some(2000);
+        assert_eq!(line_range((1, 120), (1, 120), Some(40)), (1, 40));
+        assert_eq!(line_range((1, 120), (300, 120), long), (300, 419));
+        assert_eq!(line_range((1, 120), (1990, 120), long), (1990, 2000));
+        assert_eq!(line_range((300, 419), (300, 5), long), (300, 300));
+        assert_eq!(line_range((1, 120), (1, 2000), long), (1, 500));
+        assert_eq!(line_range((1, 120), (0, 0), long), (1, 120));
+        assert_eq!(line_range((1, 1), (5, 5), Some(0)), (1, 1));
+        assert_eq!(line_range(OPENING_LINES, (300, 120), None), (300, 419));
+        assert_eq!(line_range(OPENING_LINES, (10, 12), None), (10, 12));
         assert_eq!(count(" 200,000 ", "总额度"), Ok(200_000));
         for bad in ["", "-1", "1.5", "abc", "99999999999999999999999"] {
             assert!(count(bad, "总额度").unwrap_err().starts_with("总额度"));
