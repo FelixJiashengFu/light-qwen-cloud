@@ -201,7 +201,13 @@ class QwenApp {
         this.render();
       }
     } catch {
-      // ignore transient poll abort on panel close
+      // The host answers with an error once the server has ended. Without a
+      // notice the page would go on showing a running turn.
+      const error = '与本机服务的连接中断，正在重试。';
+      if (this.linkError !== error) {
+        this.linkError = error;
+        this.render();
+      }
     } finally {
       this.polling = false;
     }
@@ -493,8 +499,8 @@ class QwenApp {
       if (act === 'close-modal' && target.classList.contains('lqc-modal-backdrop') && e.target !== target) {
         return;
       }
-      // Folders are often double-clicked. The second click would land on
-      // whatever the new list shows at the same place.
+      // Folders and the send button are often double-clicked. The second click
+      // would land on what has taken their place: another folder, or "stop".
       if (act && !(e.detail > 1 && target.dataset.once !== undefined)) void this.handleAction(act, target);
     });
 
@@ -596,7 +602,11 @@ class QwenApp {
       return;
     }
     this.sending = true;
+    // Saved after the message, the text would be back as an unsent draft.
+    this.cancelDraftSave();
+    let sent = false;
     await this.act({ action: 'send', text }, () => {
+      sent = true;
       this.jumpToEnd = true;
       // Keep what was typed while the message was on its way.
       if (this.draftText.trim() === text) {
@@ -604,6 +614,7 @@ class QwenApp {
         this.cancelDraftSave();
       }
     });
+    if (!sent) this.scheduleSaveDraft();
     this.sending = false;
   }
 
@@ -625,7 +636,6 @@ class QwenApp {
       case 'new-chat':
         await this.act({ action: 'new' }, () => {
           this.tab = 'chat';
-          this.draftText = '';
         });
         break;
       // Two actions, so that a click on "stop" just as the turn ends can
@@ -1343,7 +1353,7 @@ class QwenApp {
           </select>
           <button type="button" class="lqc-btn sm ghost" data-tab="files" ${!s.project ? 'disabled' : ''} title="引用项目文件">引用</button>
           <button type="button" class="lqc-btn sm ghost" data-act="open-templates" title="快捷模板">模板</button>
-          <button type="button" class="lqc-send-btn ${s.busy ? 'stop' : ''}" data-act="${s.busy ? 'stop' : 'send'}" title="${s.busy ? '停止' : '发送'}">${s.busy ? '■' : '↑'}</button>
+          <button type="button" class="lqc-send-btn ${s.busy ? 'stop' : ''}" data-once data-act="${s.busy ? 'stop' : 'send'}" title="${s.busy ? '停止' : '发送'}">${s.busy ? '■' : '↑'}</button>
         </div>
       </div>
       <div class="lqc-composer-foot">
@@ -1412,7 +1422,7 @@ class QwenApp {
     return `<div class="lqc-center-col">
       <div class="lqc-between">
         <div>
-          <strong>${g ? `分支 ${esc(g.branch || 'HEAD')}` : '未检测到 Git 仓库'}</strong>
+          <strong>${g ? `分支 ${esc(g.branch || 'HEAD')}` : this.gitData.error ? '无法读取 Git 仓库' : '未检测到 Git 仓库'}</strong>
           ${g ? `<span class="lqc-muted" style="margin-left:8px">暂存 ${g.staged} · 未暂存 ${g.unstaged} · 未跟踪 ${g.untracked}</span>` : ''}
         </div>
         <div class="lqc-row">

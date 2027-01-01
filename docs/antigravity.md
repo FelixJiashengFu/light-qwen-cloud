@@ -106,5 +106,5 @@ cargo run --locked --manifest-path harness/pack/Cargo.toml -- --antigravity
 
 1. **固定套餐端点**：仍硬编码新加坡个人 Token Plan 端点 `https://token-plan.maas.qwencloudapi.com/compatible-mode/v1`，无按量付费回退。
 2. **人工在环**：宿主工具绝不能自动发送回合、开启 `YOLO`、批准写入/命令或读取原始 API Key。面板专用工具另有令牌校验，模型直接调用会被拒绝。这项校验的边界是页面本身：如果宿主允许模型读取 `ui://` 资源正文或数据目录中的 `panel-token` 文件，令牌就不再保密，因此不要给予这类权限。
-3. **离线自包含 UI**：`app.html` 由 esbuild 打包为单文件，无外部 script/stylesheet，不使用 `localStorage`/`sessionStorage`/`indexedDB`；草稿保存在本机 Rust 引擎侧并自动拒绝包含密钥的文本。宿主不允许写入剪贴板时，面板会显示待复制的文本，不会误报已复制。
+3. **离线自包含 UI**：`app.html` 由 esbuild 打包为单文件，无外部 script/stylesheet，不使用 `localStorage`/`sessionStorage`/`indexedDB`；草稿保存在本机 Rust 引擎的内存中并自动拒绝包含密钥的文本，新对话中未发送的文字会留给同一项目的下一个新对话，服务退出后不保留。宿主不允许写入剪贴板时，面板会显示待复制的文本，不会误报已复制。
 4. **隔离存储与权限**：`YOLO` 严格绑定单次对话并在新建/恢复/分支/导入/切项目/重启后归零；`ask_user` 即使在 YOLO 下仍会暂停。文件工具拒绝 `..`、符号链接和敏感路径，所有输出统一经过密钥脱敏。

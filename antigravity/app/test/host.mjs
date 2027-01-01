@@ -94,7 +94,8 @@ addEventListener('message', async ({ data, source }) => {
     } });
   } else if (data.method === 'tools/call') {
     const answer = await fetch('/call', { method: 'POST', body: JSON.stringify(data.params) });
-    reply({ result: await answer.json() });
+    const body = await answer.json();
+    reply(answer.ok ? { result: body } : { error: { code: -32000, message: body } });
   } else {
     reply({ error: { code: -32601, message: 'Not part of this test host' } });
   }
@@ -140,11 +141,10 @@ export async function startHost(dataDir, home) {
     const body = [];
     request.on('data', (chunk) => body.push(chunk));
     request.on('end', async () => {
-      const result = await forward(JSON.parse(Buffer.concat(body).toString('utf8'))).catch((e) => ({
-        isError: true,
-        content: [],
-        structuredContent: { ok: false, error: String(e) },
-      }));
+      const result = await forward(JSON.parse(Buffer.concat(body).toString('utf8'))).catch((e) => {
+        response.statusCode = 500;
+        return String(e);
+      });
       response.end(JSON.stringify(result));
     });
   });

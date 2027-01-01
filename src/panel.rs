@@ -16,16 +16,28 @@ use std::{
 };
 use uuid::Uuid;
 
+/// Where unsent text belongs. A conversation without messages is not listed
+/// anywhere, so its text waits for the next new one in the same project.
+#[derive(PartialEq, Eq, Hash)]
+enum Place {
+    Chat(Uuid),
+    New(Option<PathBuf>),
+}
+
 pub struct Panel {
     pub controller: Controller,
     instance: Uuid,
+    /// Revision after the last poll, and the oldest one that differs from it
+    /// only by a newer Git summary.
+    polled: u64,
+    same_since: u64,
     session: String,
     shared: bool,
     draft: String,
     draft_id: String,
     open: u64,
     open_session: String,
-    editor_drafts: HashMap<Uuid, String>,
+    editor_drafts: HashMap<Place, String>,
     import_cache: Vec<crate::import::Candidate>,
 }
 impl Panel {
@@ -34,6 +46,8 @@ impl Panel {
     }
     pub fn new_with_session(controller: Controller, session: impl Into<String>) -> Self {
         Self {
+            polled: controller.revision,
+            same_since: controller.revision,
             controller,
             instance: Uuid::new_v4(),
             session: session.into(),
@@ -82,8 +96,39 @@ impl Panel {
         self.draft.clear();
         self.draft_id.clear();
     }
+    fn place(&self) -> Place {
+        let chat = &self.controller.chat;
+        // A branch from the first question has its own text to edit.
+        if chat.messages.is_empty() && chat.branch_of.is_none() {
+            Place::New(chat.project.clone())
+        } else {
+            Place::Chat(chat.id)
+        }
+    }
     pub(crate) fn version(&self) -> String {
         format!("{}-{}", self.instance, self.controller.revision)
+    }
+    /// Take in finished work and background answers.
+    pub fn poll(&mut self) {
+        let before = self.controller.revision;
+        let running = self.controller.busy();
+        self.controller.poll();
+        let after = self.controller.revision;
+        if running && after != before {
+            self.same_since = after;
+        } else if before != self.polled {
+            self.same_since = before;
+        }
+        self.polled = after;
+    }
+    /// Whether the user saw this conversation as it is now. Git answers arrive
+    /// in the background a moment after a turn ends, just when the next
+    /// question is sent. They change nothing that is sent or approved.
+    fn seen(&self, version: &str) -> bool {
+        version
+            .strip_prefix(&format!("{}-", self.instance))
+            .and_then(|n| n.parse().ok())
+            .is_some_and(|n: u64| (self.same_since..=self.controller.revision).contains(&n))
     }
     pub fn snapshot(&self) -> Value {
         let app = &self.controller;
@@ -125,10 +170,10 @@ impl Panel {
             .filter_map(|p| p.to_str().map(str::to_owned))
             .collect();
         let inst_meta = app.project_instructions().map(|i| i.meta());
-        let git = if !app.busy() { app.git_summary() } else { None };
+        let git = app.git_summary();
         let saved_draft = self
             .editor_drafts
-            .get(&chat.id)
+            .get(&self.place())
             .cloned()
             .unwrap_or_default();
         let thinking_by_model = &app.prefs.thinking_by_model;
@@ -181,7 +226,7 @@ impl Panel {
         json!({"ok":true,"snapshot":snapshot})
     }
     pub fn handle(&mut self, v: &Value) -> Result<Value> {
-        self.controller.poll();
+        self.poll();
         let get = |field: &str| -> Result<&str> {
             v[field].as_str().context("请求缺少必要字段。")
         };
@@ -231,7 +276,7 @@ impl Panel {
             }
             "fork" => {
                 ensure!(
-                    get("expectedVersion")? == self.version(),
+                    self.seen(get("expectedVersion")?),
                     "对话已更新，请重新选择分支起点。"
                 );
                 let index = usize::try_from(v["index"].as_u64().context("请选择分支起点。")?)?;
@@ -252,7 +297,7 @@ impl Panel {
             "delete" => {
                 let del_id = Uuid::parse_str(get("conversationId")?)?;
                 self.controller.remove(del_id)?;
-                self.editor_drafts.remove(&del_id);
+                self.editor_drafts.remove(&Place::Chat(del_id));
             }
             "export_markdown" => {
                 let exp_id = v["conversationId"]
@@ -415,11 +460,11 @@ impl Panel {
             }
             "save_draft" => {
                 let text = v["text"].as_str().unwrap_or("");
-                let cid = self.controller.chat.id;
+                let place = self.place();
                 if text.is_empty() || has_plan_key(text) || text.len() > 64 * 1024 {
-                    self.editor_drafts.remove(&cid);
-                } else if self.editor_drafts.len() < 64 || self.editor_drafts.contains_key(&cid) {
-                    self.editor_drafts.insert(cid, text.to_owned());
+                    self.editor_drafts.remove(&place);
+                } else if self.editor_drafts.len() < 64 || self.editor_drafts.contains_key(&place) {
+                    self.editor_drafts.insert(place, text.to_owned());
                 }
                 return Ok(json!({"ok": true}));
             }
@@ -520,15 +565,16 @@ impl Panel {
                 }
                 if let Some(expected) = v.get("expectedVersion") {
                     ensure!(
-                        expected.as_str().is_some_and(|s| s == self.version()),
+                        expected.as_str().is_some_and(|s| self.seen(s)),
                         "对话或设置已更新，请核对模型与当前消息后再发送。"
                     );
                 }
                 if action == "retry" {
                     self.controller.retry_last()?;
                 } else {
+                    let place = self.place();
                     self.controller.send(get("text")?)?;
-                    self.editor_drafts.remove(&self.controller.chat.id);
+                    self.editor_drafts.remove(&place);
                 }
             }
             "undo_edit" => {
@@ -779,7 +825,7 @@ fn browse_dirs(start: Option<&str>, typed: bool) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::Store;
+    use crate::{model::Conversation, storage::Store};
     #[test]
     fn panel_enforces_per_model_options_and_conversation_bound_yolo() -> Result<()> {
         let tmp = tempfile::tempdir()?;
@@ -1215,6 +1261,124 @@ mod tests {
         let broken = status(false, "")?;
         assert_eq!(broken["git"], Value::Null);
         assert!(!broken["diffError"].as_str().unwrap().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_git_answer_does_not_get_in_the_way_of_sending() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = dunce::canonicalize(tmp.path())?;
+        let project = root.join("项目");
+        std::fs::create_dir(&project)?;
+        let git = std::process::Command::new("git")
+            .current_dir(&project)
+            .args(["init", "-q", "-b", "main"])
+            .output()?;
+        assert!(git.status.success());
+        let store = Store::at(root.join("db"))?;
+        let access = crate::access::Access::empty(&store.root);
+        let mut panel = Panel::new(Controller::open_with_access(store, access, false)?);
+        let id = panel.controller.chat.id;
+        let keyed = panel.handle(&json!({
+            "action":"key","value":"sk-sp-test-only-value",
+            "expectedSessionId":"","expectedConversationId":id
+        }))?;
+        // The page shows this state while Git is still being asked.
+        let shown = panel.handle(&json!({"action":"workspace","path":project,"sessionId":"g"}))?;
+        let shown = &shown["snapshot"];
+        while panel.controller.git_loading() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let request = |mut fields: Value| {
+            fields["expectedSessionId"] = json!("g");
+            fields["expectedConversationId"] = shown["conversationId"].clone();
+            fields
+        };
+        let send = |version: &Value| {
+            request(json!({
+                "action":"send","text":"hello","expectedMode":shown["mode"],
+                "expectedScope":shown["scope"],"expectedVersion":version
+            }))
+        };
+        panel.handle(&request(json!({"action":"save_draft","text":"hello"})))?;
+        assert_ne!(shown["version"], panel.version());
+        // What the user has not seen still refuses the message.
+        let instance = panel.instance;
+        for stale in [
+            keyed["snapshot"]["version"].clone(),
+            json!(""),
+            json!(format!("{instance}-")),
+            json!(format!("{instance}-{}", panel.controller.revision + 1)),
+            json!(format!("{}-{}", Uuid::nil(), panel.controller.revision)),
+        ] {
+            let error = panel.handle(&send(&stale)).unwrap_err().to_string();
+            assert!(error.contains("已更新"), "{error}");
+        }
+        let sent = panel.handle(&send(&shown["version"]))?;
+        assert_eq!(sent["snapshot"]["busy"], true);
+        // The project is still a repository during the turn.
+        assert_eq!(sent["snapshot"]["git"]["branch"], "main");
+        // The end of the turn is news for whoever sends the next message.
+        while panel.controller.busy() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            panel.poll();
+        }
+        assert!(!panel.seen(sent["snapshot"]["version"].as_str().unwrap()));
+        assert!(panel.seen(&panel.version()));
+        Ok(())
+    }
+
+    #[test]
+    fn unsent_text_of_a_new_conversation_is_not_lost() -> Result<()> {
+        use crate::model::Message;
+        let tmp = tempfile::tempdir()?;
+        let root = dunce::canonicalize(tmp.path())?;
+        for name in ["one", "two"] {
+            std::fs::create_dir(root.join(name))?;
+        }
+        let store = Store::at(root.join("db"))?;
+        let mut old = Conversation::new(Some(root.join("one")), "auto");
+        old.messages.push(Message::new(Role::User, "old question"));
+        store.save(&old)?;
+        let access = crate::access::Access::empty(&store.root);
+        let mut panel = Panel::new(Controller::open_with_access(store, access, false)?);
+        // Returns the text that the composer shows after the action.
+        let run = |panel: &mut Panel, mut request: Value| -> Result<Value> {
+            request["expectedSessionId"] = json!(panel.session);
+            request["expectedConversationId"] = json!(panel.controller.chat.id);
+            Ok(panel.handle(&request)?["snapshot"]["savedDraft"].clone())
+        };
+        let open =
+            |name: &str| json!({"action":"workspace","path":root.join(name),"sessionId":"s"});
+        let save = |text: &str| json!({"action":"save_draft","text":text});
+        let resume = json!({"action":"resume","conversationId":old.id});
+        let new = json!({"action":"new"});
+
+        run(&mut panel, open("one"))?;
+        run(&mut panel, save("long new text"))?;
+        assert_eq!(run(&mut panel, resume.clone())?, "");
+        run(&mut panel, save("reply to the old one"))?;
+        assert_eq!(run(&mut panel, new.clone())?, "long new text");
+        assert_eq!(run(&mut panel, open("two"))?, "");
+        assert_eq!(run(&mut panel, open("one"))?, "long new text");
+        assert_eq!(run(&mut panel, resume.clone())?, "reply to the old one");
+        // A branch without messages does not take the text of a new conversation.
+        let fork = json!({"action":"fork","index":0,"expectedVersion":panel.version()});
+        assert_eq!(run(&mut panel, fork)?, "");
+        run(&mut panel, save("edited question"))?;
+        assert_eq!(run(&mut panel, new.clone())?, "long new text");
+        // Sent text is gone for good.
+        run(
+            &mut panel,
+            json!({"action":"key","value":"sk-sp-test-only-value"}),
+        )?;
+        run(&mut panel, json!({"action":"send","text":"long new text"}))?;
+        while panel.controller.busy() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            panel.poll();
+        }
+        assert_eq!(run(&mut panel, json!({"action":"state"}))?, "");
+        assert_eq!(run(&mut panel, new)?, "");
         Ok(())
     }
 }

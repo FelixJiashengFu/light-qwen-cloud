@@ -130,8 +130,8 @@ export async function openPage(executable, profile, url) {
   }
   const exists = (selector) => run((doc, s) => Boolean(doc.querySelector(s)), selector);
   const shown = (selector) => until(() => exists(selector), selector);
-  const mouse = (type, { x, y }) =>
-    send('Input.dispatchMouseEvent', { type, x, y, button: 'left', clickCount: 1 });
+  const mouse = (type, { x, y }, clickCount = 1) =>
+    send('Input.dispatchMouseEvent', { type, x, y, button: 'left', clickCount });
   /** Centre of an element. The frame fills the window, so no offset is needed. */
   async function locate(selector) {
     await shown(selector);

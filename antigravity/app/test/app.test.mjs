@@ -124,6 +124,18 @@ test('panel app', {
     assert.equal(after.same, true);
   });
 
+  await t.test('the cursor stays where the user is typing', async () => {
+    await page.type(DRAFT, '前面后面');
+    await page.run((doc, s) => doc.querySelector(s).setSelectionRange(2, 2), DRAFT);
+    await next();
+    await next();
+    const at = await page.run((doc, s) => {
+      const box = doc.querySelector(s);
+      return [box.value, box.selectionStart, box.selectionEnd, doc.activeElement === box];
+    }, DRAFT);
+    assert.deepEqual(at, ['前面后面', 2, 2, true]);
+  });
+
   await t.test('a click that spans a redraw still stops the turn', async () => {
     host.answers.interrupt = () => ({ ok: true });
     const at = await page.locate(`.lqc-composer ${act('stop')}`);
@@ -183,6 +195,46 @@ test('panel app', {
     // The draft of the first conversation stayed there.
     await resume();
     assert.equal(await value(DRAFT), '未发送的草稿');
+  });
+
+  await t.test('text of a new conversation waits for the next one', async () => {
+    await page.click(`.lqc-rail ${act('new-chat')}`);
+    await until(async () => (await value(DRAFT)) === '', 'an empty composer');
+    await page.type(DRAFT, '新对话中未发送的内容');
+    await resume();
+    assert.equal(await value(DRAFT), '未发送的草稿');
+    await page.click(`.lqc-rail ${act('new-chat')}`);
+    await until(async () => (await value(DRAFT)) === '新对话中未发送的内容', 'the unsent text');
+    await resume();
+  });
+
+  await t.test('a double click sends once, and the sent text is no draft any more', async () => {
+    let sent = false;
+    host.view.edit = (snapshot) => Object.assign(snapshot, { configured: true, busy: sent, status: `步骤 ${host.view.step}` });
+    await next();
+    host.answers.send = async () => {
+      // Slower than the pause after which a draft is saved.
+      await sleep(600);
+      sent = true;
+      host.view.step += 1;
+      const snapshot = await state();
+      host.view.edit(snapshot);
+      return { ok: true, snapshot: { ...snapshot, version: `view-${host.view.step}`, revision: host.view.step } };
+    };
+    await page.type(DRAFT, '马上发送');
+    const before = host.calls.length;
+    const at = await page.locate(`.lqc-composer ${act('send')}`);
+    await page.mouse('mousePressed', at);
+    await page.mouse('mouseReleased', at);
+    await page.shown(`.lqc-composer ${act('stop')}`);
+    await page.mouse('mousePressed', at, 2);
+    await page.mouse('mouseReleased', at, 2);
+    await sleep(400);
+    assert.deepEqual(host.calls.slice(before).map((call) => call.action).filter((name) => name !== 'state'), ['send']);
+    assert.equal(await value(DRAFT), '');
+    delete host.answers.send;
+    host.view.edit = null;
+    await page.shown(`.lqc-composer ${act('send')}`);
   });
 
   await t.test('settings text survives updates until it is saved', async () => {
@@ -247,11 +299,20 @@ test('panel app', {
     await until(() => page.run((doc) => !doc.querySelector('.lqc-modal')), 'the dialog to close');
   });
 
+  await t.test('says when the server does not answer, until it does again', async () => {
+    host.answers.state = () => { throw new Error('the server has ended'); };
+    await page.shown('.lqc-banner.error');
+    assert.match(await text('.lqc-banner.error'), /连接/);
+    delete host.answers.state;
+    await until(() => page.run((doc) => !doc.querySelector('.lqc-banner.error')), 'the notice to go');
+  });
+
   await t.test('Git errors are shown', async () => {
     host.answers.git_status = () => ({ ok: true, git: null, diff: '', diffError: 'Git 返回错误：示例' });
     await page.click('[data-tab="git"]');
     await page.shown('[data-key="git-error"]');
     assert.match(await text('[data-key="git-error"]'), /示例/);
+    assert.ok(!(await text('.lqc-body')).includes('未检测到'), 'an unreadable repository is not called missing');
     await page.click('[data-tab="chat"]');
   });
 
