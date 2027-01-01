@@ -184,8 +184,15 @@ pub fn helper(executable: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The command a host starts, read from the packaged mcp_config.json.
-fn plugin_command(root: &Path, data: &Path) -> Result<Vec<String>> {
+/// What a host starts, read from the packaged mcp_config.json.
+#[derive(Debug, PartialEq)]
+struct Launch {
+    command: String,
+    args: Vec<String>,
+    cwd: Option<String>,
+    env: Vec<(String, String)>,
+}
+fn launch(root: &Path, data: &Path) -> Result<Launch> {
     let config: Value = serde_json::from_slice(&fs::read(root.join("mcp_config.json"))?)?;
     let servers = config["mcpServers"]
         .as_object()
@@ -194,26 +201,49 @@ fn plugin_command(root: &Path, data: &Path) -> Result<Vec<String>> {
         .get("qwen")
         .and_then(Value::as_object)
         .context("mcp_config.json has no qwen server")?;
-    // Anything else, such as an environment, would go untested below.
+    // Anything else would go untested below.
     ensure!(
-        servers.len() == 1 && server.keys().all(|key| key == "command" || key == "args"),
+        servers.len() == 1
+            && server
+                .keys()
+                .all(|key| ["command", "args", "cwd", "env"].contains(&key.as_str())),
         "mcp_config.json has settings this check does not apply"
     );
     let root = root.to_str().context("Package path is not Unicode")?;
     let data = data.to_str().context("Data path is not Unicode")?;
-    let args = server.get("args").and_then(Value::as_array);
-    std::iter::once(server.get("command").context("No command")?)
-        .chain(args.context("No arguments")?)
-        .map(|part| {
-            let part = part
-                .as_str()
-                .context("The command must be text")?
-                .replace("${PLUGIN_ROOT}", root)
-                .replace("${PLUGIN_DATA}", data);
-            ensure!(!part.contains("${"), "Unknown variable in {part}");
-            Ok(part)
-        })
-        .collect()
+    let expand = |part: &Value| {
+        let part = part
+            .as_str()
+            .context("The settings must be text")?
+            .replace("${PLUGIN_ROOT}", root)
+            .replace("${PLUGIN_DATA}", data);
+        ensure!(!part.contains("${"), "Unknown variable in {part}");
+        Ok(part)
+    };
+    let command = server["command"].as_str().context("No command")?;
+    // `agy plugin validate --strict` reports this as well.
+    ensure!(
+        !command.contains("${"),
+        "Antigravity expands variables in args, cwd and env only, not in {command}"
+    );
+    Ok(Launch {
+        command: command.to_owned(),
+        args: server
+            .get("args")
+            .and_then(Value::as_array)
+            .context("No arguments")?
+            .iter()
+            .map(expand)
+            .collect::<Result<_>>()?,
+        cwd: server.get("cwd").map(expand).transpose()?,
+        env: server
+            .get("env")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+            .map(|(name, value)| Ok((name.clone(), expand(value)?)))
+            .collect::<Result<_>>()?,
+    })
 }
 
 /// The token that the app page carries for its own calls. Older servers have
@@ -253,12 +283,13 @@ pub fn mcp_server(root: &Path, version: &str) -> Result<()> {
     let data = temp.path().join("plugin data 数据");
     fs::create_dir(&project)?;
     fs::create_dir(&data)?;
-    let command = plugin_command(root, &data)?;
-    let mut child = offline(command[0].as_ref(), temp.path())
-        .args(&command[1..])
-        .current_dir(&project)
+    let start = launch(root, &data)?;
+    let mut child = offline(start.command.as_ref(), temp.path())
+        .args(&start.args)
+        .current_dir(start.cwd.as_deref().map_or(project.as_path(), Path::new))
+        .envs(start.env.iter().map(|(name, value)| (name, value)))
         .spawn()
-        .with_context(|| format!("Could not start {command:?} from mcp_config.json"))?;
+        .with_context(|| format!("Could not start {start:?} from mcp_config.json"))?;
     let version = version.to_owned();
     let mut stdin = child.stdin.take().context("No input pipe")?;
     let mut stdout = BufReader::new(
@@ -544,44 +575,54 @@ mod tests {
     use super::*;
 
     #[test]
-    fn plugin_command_follows_the_packaged_config() -> Result<()> {
+    fn the_start_follows_the_packaged_config() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let root = temp.path().to_str().unwrap();
         let repository = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         for (config, expected) in [
             (
                 "mcp_config.json",
-                vec![
-                    "/bin/sh".to_owned(),
-                    format!("{root}/antigravity/launch.sh"),
-                    "--data-dir=my data".to_owned(),
-                ],
+                Launch {
+                    command: "/bin/sh".into(),
+                    args: vec![
+                        format!("{root}/antigravity/launch.sh"),
+                        "--data-dir=my data".into(),
+                    ],
+                    cwd: None,
+                    env: vec![],
+                },
             ),
             (
                 "antigravity/mcp_config.windows.json",
-                vec![
-                    format!("{root}/bin/light-qwen-mcp.exe"),
-                    "--data-dir=my data".to_owned(),
-                ],
+                Launch {
+                    command: "cmd.exe".into(),
+                    args: ["/d", "/c", r"bin\light-qwen-mcp.exe"]
+                        .map(String::from)
+                        .to_vec(),
+                    cwd: Some(root.to_owned()),
+                    env: vec![("LIGHT_QWEN_DATA_DIR".into(), "my data".into())],
+                },
             ),
         ] {
             fs::copy(repository.join(config), temp.path().join("mcp_config.json"))?;
             assert_eq!(
-                plugin_command(temp.path(), Path::new("my data"))?,
+                launch(temp.path(), Path::new("my data"))?,
                 expected,
                 "{config}"
             );
         }
         for server in [
-            json!({"command": "${HOME}/server", "args": []}),
-            json!({"command": "server", "args": [], "env": {"A": "1"}}),
+            json!({"command": "${PLUGIN_ROOT}/server.exe", "args": []}),
+            json!({"command": "server", "args": ["${HOME}"]}),
+            json!({"command": "server", "args": [], "env": {"A": 1}}),
+            json!({"command": "server", "args": [], "timeout": 5}),
             json!({"command": "server"}),
         ] {
             fs::write(
                 temp.path().join("mcp_config.json"),
                 json!({"mcpServers": {"qwen": server}}).to_string(),
             )?;
-            assert!(plugin_command(temp.path(), Path::new("data")).is_err());
+            assert!(launch(temp.path(), Path::new("data")).is_err());
         }
         Ok(())
     }

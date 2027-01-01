@@ -48,7 +48,7 @@ cargo install wasm-bindgen-cli --version 0.2.130 --locked
 
 所有检查都在临时目录中离线进行，不读取密钥，也不发送模型请求。
 
-- **Antigravity 插件**　按包内的 `mcp_config.json` 替换 `${PLUGIN_ROOT}` 与 `${PLUGIN_DATA}` 后启动服务，与宿主的启动方式一致。随后核对工具列表、界面资源、面板令牌、草稿、共享限制、权限模式、YOLO 复位、过期窗口拒绝和正常退出。Windows 使用 `antigravity/mcp_config.windows.json` 直接启动程序。macOS 和 Linux 使用根目录的 `mcp_config.json` 与 `antigravity/launch.sh`，源码目录也能直接使用。
+- **Antigravity 插件**　按包内的 `mcp_config.json` 替换 `${PLUGIN_ROOT}` 与 `${PLUGIN_DATA}` 后启动服务，与宿主的启动方式一致。随后核对工具列表、界面资源、面板令牌、草稿、共享限制、权限模式、YOLO 复位、过期窗口拒绝和正常退出。Antigravity 只在 `args`、`cwd` 和 `env` 中展开这两个变量，所以 Windows 使用 `antigravity/mcp_config.windows.json`，以插件目录为工作目录，由 `cmd.exe` 启动 `bin\light-qwen-mcp.exe`。macOS 和 Linux 使用根目录的 `mcp_config.json` 与 `antigravity/launch.sh`，源码目录也能直接使用。
 - **Harness 插件**　运行原生助手，检查项目绑定、草稿、正文共享限制、推理强度、YOLO 退出、过期窗口拒绝和正常退出。
 - **Windows 程序**　读取每个 EXE 的导入表。出现 `VCRUNTIME*`、`MSVCP*`、`api-ms-win-crt-*`、`libgcc` 或 `libunwind` 时停止打包。`.cargo/config.toml` 将 C 运行库静态链接进程序，环境变量 `RUSTFLAGS` 会覆盖此设置，打包时请勿使用。
 - **归档**　只收录明确列出的文件，回读 ZIP 并逐个核对内容后才写成正式文件名。
