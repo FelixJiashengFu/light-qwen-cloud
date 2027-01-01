@@ -140,4 +140,4 @@ cargo run --locked --manifest-path harness/pack/Cargo.toml -- --desktop
 
 [构建插件与完整发行包](harness/pack/README.md) · [测试范围与限制](docs/protocol.md) · [报告问题](https://github.com/FelixJiashengFu/light-qwen-cloud/issues) · [MIT 许可](LICENSE)
 
-界面截图来自实际应用，任务、项目和回复使用演示数据。[早期 Windows 浅色界面](docs/images/desktop.png) · [早期 Windows 深色界面](docs/images/desktop-dark.png)。本项目从 [light-muse-code](https://github.com/FelixJiashengFu/light-muse-code) 的桌面与侧栏工作方式出发，针对 QwenCloud 个人套餐独立实现。
+界面截图来自实际应用，任务、项目和回复使用演示数据。[Windows 浅色界面](docs/images/desktop.png) · [Windows 深色界面](docs/images/desktop-dark.png)。本项目从 [light-muse-code](https://github.com/FelixJiashengFu/light-muse-code) 的桌面与侧栏工作方式出发，针对 QwenCloud 个人套餐独立实现。

@@ -123,15 +123,20 @@ fn preview(ui: &mut Ui, c: Palette, card: &Approval, state: &mut Review, height:
     let Some((shown, total)) = count else {
         return;
     };
+    // Not even the first of several very long lines may fit.
+    let place = match shown {
+        0 => String::new(),
+        _ => format!("，当前显示到第 {shown} 行"),
+    };
     let (text, color) = if shown >= total {
         (format!("共 {total} 行"), c.soft)
     } else if card.can_run && !state.read {
         (
-            format!("共 {total} 行，当前显示到第 {shown} 行。滚动到末尾后可以允许。"),
+            format!("共 {total} 行{place}。滚动到末尾后可以允许。"),
             c.accent,
         )
     } else {
-        (format!("共 {total} 行，当前显示到第 {shown} 行"), c.hint)
+        (format!("共 {total} 行{place}"), c.hint)
     };
     ui.label(RichText::new(text).size(12.5).color(color));
 }
