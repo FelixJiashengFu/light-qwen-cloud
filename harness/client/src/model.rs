@@ -1,4 +1,5 @@
 use serde::Deserialize;
+use serde_json::Value;
 
 /// This is the public UI subset of docs/harness-rpc.md. No raw key is
 /// present in this structure, not even when a key is loaded.
@@ -332,6 +333,18 @@ pub fn follows(known: Option<&str>, typed: &str) -> bool {
     known.is_none_or(|old| old == typed)
 }
 
+/// What a settings field counts as known once `sent` was stored. None lets it
+/// show the stored value. Text typed while the request was under way is newer
+/// and has to stay, so it is then compared with what was sent.
+pub fn after_saving(sent: &Value, typed: &str) -> Option<String> {
+    let (same, known) = match sent {
+        Value::String(text) => (text == typed, text.clone()),
+        Value::Null => (typed.trim().is_empty(), String::new()),
+        number => (count(typed, "").ok() == number.as_u64(), number.to_string()),
+    };
+    (!same).then_some(known)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -518,5 +531,24 @@ mod tests {
         assert!(follows(None, "typed"));
         assert!(follows(Some("12"), "12"));
         assert!(!follows(Some("12"), "1"));
+    }
+    #[test]
+    fn text_typed_while_saving_is_kept() {
+        let sent = serde_json::json!({"text":"先说结论","used":1500,"none":null});
+        // Untouched fields show the stored form, such as 1500 for 1,500.
+        assert_eq!(after_saving(&sent["text"], "先说结论"), None);
+        assert_eq!(after_saving(&sent["used"], " 1,500 "), None);
+        assert_eq!(after_saving(&sent["none"], " "), None);
+        for (key, typed, stored) in [
+            ("text", "先说结论，再补充", "先说结论"),
+            ("text", "", "先说结论"),
+            ("used", "15001", "1500"),
+            ("used", "x", "1500"),
+            ("none", "7", ""),
+        ] {
+            let known = after_saving(&sent[key], typed);
+            assert_eq!(known.as_deref(), Some(stored));
+            assert!(!follows(known.as_deref(), typed));
+        }
     }
 }

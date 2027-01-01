@@ -1,7 +1,7 @@
 //! Fields that are saved with a button. They follow the helper until the
 //! user types, and a save button is enabled only while something differs.
 use super::*;
-use crate::model::{count, follows};
+use crate::model::{after_saving, count, follows};
 use serde_json::Value;
 
 const LIMITS: [(&str, &str, &str); 4] = [
@@ -31,14 +31,18 @@ impl View {
             .get(key)
             .is_some_and(|known| *known != self.field(key))
     }
-    /// Forget the old values of saved fields, so they show what was stored.
+    /// Saved fields show what was stored, unless the user typed on meanwhile.
     pub(super) fn saved_settings(&self, sent: &Value) {
         let mut cache = self.last.borrow_mut();
         let pairs = LIMITS.iter().map(|(key, name, _)| (*key, *name));
         for (key, name) in pairs.chain([CUSTOM, USED, TOTAL]) {
-            if sent.get(name).is_some() {
-                cache.fields.remove(key);
-            }
+            let Some(value) = sent.get(name) else {
+                continue;
+            };
+            match after_saving(value, &self.field(key)) {
+                Some(known) => cache.fields.insert(key, known),
+                None => cache.fields.remove(key),
+            };
         }
     }
 
