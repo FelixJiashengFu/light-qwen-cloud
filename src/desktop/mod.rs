@@ -357,8 +357,10 @@ impl Desktop {
         self.ask_path(picker::Ask::Project { then_yolo: false });
     }
     fn select_project(&mut self, path: &Path) {
-        // Text written before a project was chosen is meant for that project.
-        let from = self.app.chat.project.is_none().then(|| self.place());
+        // Text that cannot be sent without a project is meant for that project.
+        // A question for an existing plain conversation stays there.
+        let plain = self.app.prefs.mode == Mode::Chat && !self.app.chat.messages.is_empty();
+        let from = (self.app.chat.project.is_none() && !plain).then(|| self.place());
         let text = self.draft.clone();
         self.change(|a| a.project(path));
         if let Some(from) = from

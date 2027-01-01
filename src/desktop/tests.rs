@@ -682,6 +682,22 @@ fn unsent_drafts_belong_to_their_conversation_or_project() {
 }
 
 #[test]
+fn a_plain_conversation_keeps_its_draft_when_a_project_is_chosen() {
+    use light_qwen_cloud::model::Role;
+    let mut screen = Screen::new(1140., 788.);
+    screen.app.change(Controller::detach_project);
+    screen.say(Role::User, "已有的对话");
+    screen.app.draft = "这里的追问".into();
+    screen.frames();
+    let place = screen.app.place();
+    let path = screen.temp.path().join("项目");
+    std::fs::create_dir(&path).unwrap();
+    screen.app.select_project(&path);
+    assert_eq!(screen.app.draft, "");
+    assert_eq!(screen.app.drafts.get(&place), "这里的追问");
+}
+
+#[test]
 fn retry_keeps_the_next_draft() {
     use light_qwen_cloud::model::Role;
     let mut screen = Screen::new(1140., 788.);
