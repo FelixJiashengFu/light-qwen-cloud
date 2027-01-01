@@ -412,6 +412,10 @@ impl Desktop {
             info(ui, c, detail);
             ui.add_space(5.);
         }
+        const REPOSITORY: &str = "https://github.com/FelixJiashengFu/light-qwen-cloud";
+        if outside(ui, c, "在 GitHub 上点星", REPOSITORY) {
+            self.go(REPOSITORY);
+        }
         if outside(ui, c, "查看个人套餐官方说明", PLAN_DOC) {
             self.go(PLAN_DOC);
         }

@@ -17,6 +17,8 @@
   <a href="docs/protocol.md">开发与验证</a>
 </p>
 
+<p align="center"><a href="https://github.com/FelixJiashengFu/light-qwen-cloud#start-of-content" title="打开仓库后，点击右上角的 Star"><img src=".github/star-zh.svg" width="182" height="36" alt="在 GitHub 点星 · light-qwen-cloud"></a></p>
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/mac-dark.png">
