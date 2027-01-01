@@ -271,14 +271,14 @@ impl Desktop {
         info(
             ui,
             c,
-            "以下差异将恢复上一次替换前的内容。文件若已变化，操作会停止。",
+            "确认后恢复到这次修改之前。新建的文件会被删除。文件若已变化，操作会停止。",
         );
         let height = Self::preview_height(ui.ctx(), 340.);
         preview(ui, c, &card, &mut self.review, height);
         info(
             ui,
             c,
-            "仅撤销这一次内置文本替换，不撤销命令或新建文件。不会发送模型请求。",
+            "只撤销这一次内置修改，命令产生的改动不受影响。不会发送模型请求。",
         );
         if !self.app.prefs.mode.can_write() {
             ui.label(RichText::new("当前模式不允许写入，切换到逐项确认后可恢复。").color(c.danger));

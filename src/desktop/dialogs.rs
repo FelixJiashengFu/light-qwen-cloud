@@ -97,7 +97,7 @@ impl Desktop {
                 ("需要你的回答", 610.)
             }
             Overlay::Approval => ("确认操作", 610.),
-            Overlay::Undo(_) => ("撤销最近一次文本替换", 610.),
+            Overlay::Undo(_) => ("撤销最近一次文件修改", 610.),
             Overlay::Mode => ("项目权限", 460.),
             Overlay::Yolo(_) => ("开启 YOLO 模式？", 462.),
             Overlay::Thinking => ("推理强度", 454.),
@@ -203,11 +203,7 @@ impl Desktop {
                     .color(if has_key { c.good } else { c.soft }),
             );
         });
-        info(
-            ui,
-            c,
-            "新加坡 · Individual Pro。仅连接 Token Plan 专属地址。",
-        );
+        info(ui, c, "新加坡 · 个人套餐。仅连接 Token Plan 专属地址。");
         let key = ui.add(
             TextEdit::singleline(&mut self.secret)
                 .password(true)
@@ -417,7 +413,7 @@ impl Desktop {
             ),
             (
                 "5   引用与撤销",
-                "把项目里的文本文件拖入窗口，先预览行号再加入草稿。替换文本后，点击顶部的撤销图标可核对差异，确认后恢复最近一次替换。切换对话或退出后将清空撤销记录。",
+                "把项目里的文本文件拖入窗口，先预览行号再加入草稿。修改或新建文件后，点击顶部的撤销图标核对差异，可从最近一步开始恢复。切换对话或退出后将清空撤销记录。",
             ),
             (
                 "隐私与用量",
@@ -666,8 +662,18 @@ impl Desktop {
                 ))
                 .color(c.danger),
             );
+            if btn(
+                ui,
+                c,
+                "核对用量并继续",
+                Some(Glyph::Check),
+                Kind::Border,
+                158.,
+            ) {
+                self.change(Controller::acknowledge_usage);
+            }
         }
-        heading(ui, c, "Individual Pro  ·  个人套餐");
+        heading(ui, c, "个人套餐");
         info(
             ui,
             c,
@@ -695,6 +701,13 @@ impl Desktop {
                 self.used.clear();
             }
         });
+        ui.horizontal(|ui| {
+            info(ui, c, "套餐档位");
+            for (name, limit) in PLANS {
+                ui.selectable_value(&mut self.prefs.credit_limit, limit, name)
+                    .on_hover_text(format!("每月 {} Credits", count(limit)));
+            }
+        });
         if self.app.prefs.credit_updated > 0
             && let Some(u) = self.app.prefs.credit_used
         {
@@ -716,7 +729,7 @@ impl Desktop {
             ui.label("单次输出上限");
             ui.add(
                 DragValue::new(&mut self.prefs.max_output)
-                    .range(256..=65536)
+                    .range(256..=MAX_OUTPUT)
                     .speed(128.),
             );
         });

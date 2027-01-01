@@ -823,3 +823,18 @@ fn errors_stay_until_closed_or_solved() {
     screen.frames();
     assert!(screen.shown("完成") && screen.shown("第一个错误"));
 }
+
+#[test]
+fn unreported_usage_and_plan_size_are_set_in_the_usage_dialog() {
+    let mut screen = Screen::new(1140., 788.);
+    screen.app.app.key("sk-sp-loopback-only", false).unwrap();
+    screen.app.app.chat.usage.unreported = 2;
+    screen.app.open(Overlay::Usage);
+    screen.frames();
+    screen.click("Standard");
+    assert_eq!(screen.app.prefs.credit_limit, 80_000);
+    screen.click("核对用量并继续");
+    assert_eq!(screen.app.app.chat.usage.unreported, 0);
+    assert!(screen.app.overlay.is_none());
+    assert!(screen.shown("Pro"));
+}

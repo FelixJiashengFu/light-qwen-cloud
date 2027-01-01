@@ -34,6 +34,15 @@ pub const MODELS: &[&str] = &[
     "deepseek-v4.1-flash-1214",
 ];
 
+/// Monthly Credits of the individual plans. The key cannot tell which one it
+/// belongs to. https://docs.qwencloud.com/token-plan/personal/token-plan-personal-overview
+pub const PLANS: [(&str, u64); 4] = [
+    ("Lite", 20_000),
+    ("Essential", 45_000),
+    ("Standard", 80_000),
+    ("Pro", 200_000),
+];
+
 /// Largest answer that can be asked for in one request.
 pub const MAX_OUTPUT: u32 = 131_072;
 

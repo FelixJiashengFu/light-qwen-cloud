@@ -506,9 +506,9 @@ impl Desktop {
             let id = card.id;
             let count = self.app.undo_count();
             let tip = if count > 1 {
-                format!("撤销最近一次文本替换（共 {count} 步）")
+                format!("撤销最近一次文件修改（共 {count} 步）")
             } else {
-                "撤销最近一次文本替换".to_owned()
+                "撤销最近一次文件修改".to_owned()
             };
             if icon(ui, c, pos2(end - 14., h), Glyph::Refresh, &tip) {
                 self.open(Overlay::Undo(id));

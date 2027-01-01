@@ -353,17 +353,21 @@ impl Desktop {
             true,
             c.ink,
         );
-        let pro = rect(rr.right() + 7., y - 9., 34., 19.);
-        paint_box(ui.painter(), pro, 6, c.tint, Color32::TRANSPARENT);
-        text(
-            ui.painter(),
-            pro.center(),
-            Align2::CENTER_CENTER,
-            "Pro",
-            11.8,
-            true,
-            c.accent,
-        );
+        let limit = self.app.prefs.credit_limit;
+        if let Some((name, _)) = PLANS.iter().find(|(_, n)| *n == limit) {
+            let width = name.len() as f32 * 7.2 + 13.;
+            let tier = rect(rr.right() + 7., y - 9., width, 19.);
+            paint_box(ui.painter(), tier, 6, c.tint, Color32::TRANSPARENT);
+            text(
+                ui.painter(),
+                tier.center(),
+                Align2::CENTER_CENTER,
+                name,
+                11.8,
+                true,
+                c.accent,
+            );
+        }
         symbol(
             ui.painter(),
             Glyph::Right,
@@ -435,4 +439,4 @@ impl Desktop {
         }
     }
 }
-use light_qwen_cloud::model::count as crate_count;
+use light_qwen_cloud::model::{PLANS, count as crate_count};
