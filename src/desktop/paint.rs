@@ -139,6 +139,24 @@ fn system_faces() -> [Face; 4] {
     [regular, semibold, None, None]
 }
 
+/// Check marks, warning signs, arrows and Korean are missing from both UI
+/// fonts on Windows. Without these files a pass looks the same as a failure.
+#[cfg(windows)]
+fn symbol_faces() -> Vec<(&'static str, FontData)> {
+    let root = std::env::var("WINDIR").unwrap_or_else(|_| "C:/Windows".into());
+    [("symbols", "seguisym.ttf"), ("korean", "malgun.ttf")]
+        .into_iter()
+        .filter_map(|(name, file)| {
+            let bytes = std::fs::read(format!("{root}/Fonts/{file}")).ok()?;
+            Some((name, FontData::from_owned(bytes)))
+        })
+        .collect()
+}
+#[cfg(not(windows))]
+fn symbol_faces() -> Vec<(&'static str, FontData)> {
+    Vec::new()
+}
+
 pub fn setup_fonts(ctx: &Context) {
     let mut f = FontDefinitions::default();
     let mut normal = Vec::new();
@@ -165,6 +183,14 @@ pub fn setup_fonts(ctx: &Context) {
         bold.push("bold-cjk".into());
     }
     normal.extend(f.families[&FontFamily::Proportional].clone());
+    for (name, data) in symbol_faces() {
+        f.font_data.insert(name.into(), data.into());
+        normal.push(name.into());
+        f.families
+            .entry(FontFamily::Monospace)
+            .or_default()
+            .push(name.into());
+    }
     bold.extend(normal.clone());
     f.families.insert(FontFamily::Proportional, normal);
     f.families.insert(FontFamily::Name("heading".into()), bold);

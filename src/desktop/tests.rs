@@ -118,6 +118,19 @@ fn mac_system_fonts_cover_chinese_ui_and_code() {
     });
 }
 
+#[cfg(windows)]
+#[test]
+fn windows_fonts_cover_symbols_in_replies() {
+    let screen = Screen::new(940., 680.);
+    screen.ctx.fonts_mut(|fonts| {
+        for id in [font(14., false), font(18., true), FontId::monospace(13.)] {
+            for c in "新对话推理强度✓✗✅❌⚠▶⇒∀→≤•🚀한국어".chars() {
+                assert!(fonts.has_glyph(&id, c), "{c} {id:?}");
+            }
+        }
+    });
+}
+
 #[test]
 fn onboarding_and_selecting_models_do_not_spend() {
     let mut screen = Screen::new(1140., 788.);

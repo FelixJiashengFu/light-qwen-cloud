@@ -10,6 +10,7 @@ mod session;
 #[cfg(test)]
 mod tests;
 mod transcript;
+pub mod window;
 
 use anyhow::Context as _;
 use eframe::egui::{self, *};
@@ -56,6 +57,7 @@ pub struct Desktop {
     rail_visible: bool,
     draft: String,
     drafts: drafts::Drafts,
+    window: window::Memory,
     filter: String,
     quick_file_query: String,
     /// Files matching the query they were listed for.
@@ -101,10 +103,13 @@ impl Desktop {
             ColorImage::from_rgba_unmultiplied([128, 128], &crate::mark::rgba(128)),
             TextureOptions::LINEAR,
         );
-        let drafts = if smoke {
+        let (drafts, window) = if smoke {
             Default::default()
         } else {
-            drafts::Drafts::load(&app.store.root)
+            (
+                drafts::Drafts::load(&app.store.root),
+                window::Memory::load(&app.store.root),
+            )
         };
         let mut desktop = Self {
             app,
@@ -114,6 +119,7 @@ impl Desktop {
             rail_visible: true,
             draft: String::new(),
             drafts,
+            window,
             filter: String::new(),
             quick_file_query: String::new(),
             quick_files: None,
@@ -545,6 +551,13 @@ impl Desktop {
             Some(left) => ctx.request_repaint_after(left),
             None => {}
         }
+        let zoom = ctx.zoom_factor();
+        ctx.input(|i| self.window.watch(i.viewport(), zoom));
+        match self.window.due() {
+            Some(left) if left.is_zero() => self.window.save(),
+            Some(left) => ctx.request_repaint_after(left),
+            None => {}
+        }
         // A hidden window and the second pass of a frame get no new input.
         let time = ctx.input(|i| i.time);
         if time == self.clock {
@@ -675,6 +688,7 @@ impl Desktop {
 impl Drop for Desktop {
     fn drop(&mut self) {
         self.save_drafts();
+        self.window.save();
         self.secret.zeroize();
     }
 }
