@@ -316,6 +316,16 @@ impl Desktop {
                 p.command_timeout_secs = timeout;
                 let _ = self.app.settings(p);
             }
+            let mut retry = self.app.prefs.auto_retry;
+            if ui
+                .checkbox(&mut retry, "繁忙时自动重试")
+                .on_hover_text("仅在服务拒绝开始处理时重发（限流、繁忙或无法连接），最多 3 次。回复中断后不会重发。")
+                .changed()
+            {
+                let mut p = self.app.prefs.clone();
+                p.auto_retry = retry;
+                let _ = self.app.settings(p);
+            }
             let mut load_inst = self.app.prefs.load_project_instructions;
             if ui.checkbox(&mut load_inst, "自动加载项目规则").changed() {
                 let mut p = self.app.prefs.clone();
@@ -1044,9 +1054,22 @@ impl Desktop {
         if std::mem::take(&mut self.focus_filter) {
             res.request_focus();
         }
-        let files =
-            light_qwen_cloud::actions::list_project_files(&root, &self.quick_file_query, 120)
-                .unwrap_or_default();
+        // Walk the project once per query, not once per frame.
+        if self
+            .quick_files
+            .as_ref()
+            .is_none_or(|(query, _)| query != &self.quick_file_query)
+        {
+            let found =
+                light_qwen_cloud::actions::list_project_files(&root, &self.quick_file_query, 120)
+                    .unwrap_or_default();
+            self.quick_files = Some((self.quick_file_query.clone(), found));
+        }
+        let files = self
+            .quick_files
+            .as_ref()
+            .map(|(_, files)| files.clone())
+            .unwrap_or_default();
         info(ui, c, format!("匹配 {} 个项目文件", files.len()));
         let mut chosen = None;
         ScrollArea::vertical()
@@ -1060,6 +1083,7 @@ impl Desktop {
                 }
             });
         if let Some(full) = chosen {
+            self.quick_files = None;
             self.preview_file(&full);
         }
     }

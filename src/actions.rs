@@ -2,6 +2,7 @@
 //! the same path, content and write-time checks.
 use crate::{
     access::{has_plan_key, redact},
+    git,
     model::{Approval, Mode, short},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -10,6 +11,7 @@ use std::{
     fs,
     io::{Read, Write},
     path::{Component, Path, PathBuf},
+    time::{Duration, Instant},
 };
 use uuid::Uuid;
 
@@ -67,7 +69,7 @@ pub fn schemas(mode: Mode, has_project: bool) -> Vec<Value> {
         ),
         tool(
             "read_file",
-            "Read a range of lines in a project text file. Lines start at 1.",
+            "Read a range of lines in a project text file. Lines start at 1. The last row tells where to continue.",
             json!({"path":path,"start":{"type":"integer","minimum":1},"lines":{"type":"integer","minimum":1,"maximum":500}}),
             &["path"],
         ),
@@ -107,7 +109,7 @@ pub fn schemas(mode: Mode, has_project: bool) -> Vec<Value> {
                     }
                 }),
                 &["path","edits"]),
-            tool("run_command",if cfg!(windows){"Run one PowerShell command in the project under the active permission mode. No interactive input. Do not use for file edits."}else{"Run a /bin/sh command in the project under the active permission mode. No interactive input. Do not use for file edits."},
+            tool("run_command",if cfg!(windows){"Run one Windows PowerShell 5.1 command in the project under the active permission mode. Separate commands with ; because && and || are not available. No interactive input. Background processes end with the command. Do not use for file edits."}else{"Run a /bin/sh command in the project under the active permission mode. No interactive input. Background processes end with the command. Do not use for file edits."},
                 json!({"command":arg("Full command. No hidden or encoded instructions.")}),&["command"]),
         ]);
     }
@@ -116,7 +118,7 @@ pub fn schemas(mode: Mode, has_project: bool) -> Vec<Value> {
         [
             tool(
                 "find_files",
-                "Recursively list project files matching an optional glob (*, ?) or substring pattern.",
+                "Recursively list project files matching an optional glob (*, ?, **, {a,b}) or substring pattern. Results are project-relative.",
                 json!({"pattern":arg("Optional glob or substring"),"path":arg("Directory relative to project, default ."),"max_results":{"type":"integer","minimum":1,"maximum":200}}),
                 &[],
             ),
@@ -134,11 +136,11 @@ pub fn schemas(mode: Mode, has_project: bool) -> Vec<Value> {
         .find(|t| t["function"]["name"] == "search_text")
     {
         search_tool["function"]["description"] = json!(
-            "Search project text files (literal or regex, optional glob filter and context lines). Bounded search."
+            "Search project text files (literal or regex, optional glob filter and context lines). The path may also be one file. Bounded search."
         );
         search_tool["function"]["parameters"]["properties"] = json!({
             "query":arg("Nonempty search text or regex pattern"),
-            "path":arg("Directory relative to project, default ."),
+            "path":arg("Directory or file relative to project, default ."),
             "regex":{"type":"boolean","description":"Interpret query as a Rust regex (default false)"},
             "case_insensitive":{"type":"boolean","description":"Match case-insensitively (default false)"},
             "file_glob":arg("Optional filename or relative path glob filter, e.g. *.rs"),
@@ -147,52 +149,117 @@ pub fn schemas(mode: Mode, has_project: bool) -> Vec<Value> {
     }
     tools
 }
+/// The same protected names, in the form Git uses to leave paths out.
+pub(crate) fn protected_pathspecs() -> Vec<String> {
+    let names = [".env*", "._*"]
+        .into_iter()
+        .chain(SKIP.iter().copied())
+        .chain(SECRET_FILES.iter().copied())
+        .map(str::to_owned)
+        .chain(SECRET_ENDINGS.iter().map(|end| format!("*{end}")));
+    names
+        .flat_map(|name| {
+            [
+                format!(":(exclude,icase,glob)**/{name}"),
+                format!(":(exclude,icase,glob)**/{name}/**"),
+            ]
+        })
+        .collect()
+}
+const SECRET_ENDINGS: &[&str] = &[".p12", ".pem", ".key", ".pfx", ".kdbx", ".jks"];
+const SECRET_FILES: &[&str] = &[
+    "credentials.json",
+    "secrets.json",
+    "credentials",
+    "auth.json",
+];
 fn blocked(s: &str) -> bool {
     let name = s.to_ascii_lowercase();
     name.starts_with(".env")
         || name.starts_with("._")
         || SKIP.contains(&name.as_str())
-        || [".p12", ".pem", ".key", ".pfx", ".kdbx", ".jks"]
-            .iter()
-            .any(|x| name.ends_with(x))
-        || matches!(
-            name.as_str(),
-            "credentials.json" | "secrets.json" | "credentials" | "auth.json"
-        )
+        || SECRET_ENDINGS.iter().any(|x| name.ends_with(x))
+        || SECRET_FILES.contains(&name.as_str())
 }
 
-fn resolve_path(base: &Path, relative: &str, create: bool) -> Result<PathBuf> {
-    let path = Path::new(relative);
+/// Windows reserves COM1 to COM9 and LPT1 to LPT9, not every four-letter
+/// name that starts like them: `comp.py` is an ordinary file.
+#[cfg(any(windows, test))]
+fn device_name(s: &str) -> bool {
+    let stem = s
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end()
+        .to_ascii_lowercase();
+    matches!(
+        stem.as_str(),
+        "con" | "nul" | "prn" | "aux" | "conin$" | "conout$"
+    ) || ["com", "lpt"].iter().any(|port| {
+        stem.strip_prefix(port)
+            .and_then(|n| n.parse::<char>().ok())
+            .is_some_and(|n| matches!(n, '0'..='9' | '¹' | '²' | '³'))
+    })
+}
+
+fn check_component(s: &str) -> Result<()> {
+    ensure!(
+        !blocked(s) && !s.ends_with([' ', '.']) && !s.chars().any(char::is_control),
+        "已阻止读取敏感文件或特殊路径。"
+    );
+    #[cfg(windows)]
+    ensure!(!device_name(s), "不支持设备路径。");
+    Ok(())
+}
+
+fn check_shape(relative: &str) -> Result<()> {
     ensure!(
         !relative.is_empty()
             && relative.len() <= 1024
             && !relative.contains(['\0', ':'])
-            && !path.is_absolute(),
+            && !Path::new(relative).is_absolute(),
         "必须使用项目内的相对路径。"
     );
+    Ok(())
+}
+
+/// Check a name without requiring the file to exist, for deleted files.
+pub(crate) fn check_name(relative: &str) -> Result<()> {
+    check_shape(relative)?;
+    for part in Path::new(relative).components() {
+        match part {
+            Component::CurDir => {}
+            Component::Normal(name) => {
+                check_component(name.to_str().context("文件名不是 UTF-8。")?)?
+            }
+            _ => bail!("路径必须位于所选项目内。"),
+        }
+    }
+    Ok(())
+}
+
+/// Resolve links and Windows short names (`GIT~1`), then check again.
+fn check_real(base: &Path, path: &Path) -> Result<()> {
+    let real = dunce::canonicalize(path)?;
+    let inside = real.strip_prefix(base).ok().context("路径超出项目。")?;
+    ensure!(
+        !inside
+            .components()
+            .any(|c| blocked(&c.as_os_str().to_string_lossy())),
+        "已阻止读取敏感文件或特殊路径。"
+    );
+    Ok(())
+}
+
+fn resolve_path(base: &Path, relative: &str, create: bool) -> Result<PathBuf> {
+    check_shape(relative)?;
     let mut out = base.to_owned();
-    let mut parts = path.components().peekable();
+    let mut parts = Path::new(relative).components().peekable();
     while let Some(part) = parts.next() {
         match part {
             Component::CurDir => continue,
             Component::Normal(name) => {
-                let s = name.to_str().context("文件名不是 UTF-8。")?;
-                ensure!(
-                    !blocked(s) && !s.ends_with([' ', '.']) && !s.chars().any(char::is_control),
-                    "已阻止读取敏感文件或特殊路径。"
-                );
-                #[cfg(windows)]
-                {
-                    let stem = s.split('.').next().unwrap_or("").to_ascii_lowercase();
-                    ensure!(
-                        !matches!(
-                            stem.as_str(),
-                            "con" | "nul" | "prn" | "aux" | "conin$" | "conout$"
-                        ) && !((stem.starts_with("lpt") || stem.starts_with("com"))
-                            && stem.len() == 4),
-                        "不支持设备路径。"
-                    );
-                }
+                check_component(name.to_str().context("文件名不是 UTF-8。")?)?;
                 out.push(name);
             }
             _ => bail!("路径必须位于所选项目内。"),
@@ -216,10 +283,8 @@ fn resolve_path(base: &Path, relative: &str, create: bool) -> Result<PathBuf> {
                             "不跟随目录联接或重解析点。"
                         );
                     }
-                    ensure!(
-                        meta.is_dir() && dunce::canonicalize(&out)?.starts_with(base),
-                        "父路径无效或超出项目。"
-                    );
+                    ensure!(meta.is_dir(), "父路径不是文件夹。");
+                    check_real(base, &out)?;
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(e).context("项目路径不存在。"),
@@ -236,10 +301,7 @@ fn resolve_path(base: &Path, relative: &str, create: bool) -> Result<PathBuf> {
                 "不跟随目录联接或重解析点。"
             );
         }
-        ensure!(
-            dunce::canonicalize(&out)?.starts_with(base),
-            "路径超出项目。"
-        );
+        check_real(base, &out)?;
     }
     if create {
         ensure!(out != base, "请指定文件名。")
@@ -318,8 +380,38 @@ fn glob_match(pattern: &str, text: &str) -> bool {
     pi == p.len()
 }
 
+/// Expand one or more `{a,b}` groups. Models often write `*.{ts,tsx}`.
+fn alternatives(pattern: &str) -> Vec<String> {
+    let mut done = Vec::new();
+    let mut open = vec![pattern.to_owned()];
+    while let Some(p) = open.pop() {
+        let group = p
+            .find('{')
+            .and_then(|a| p[a..].find('}').map(|n| (a, a + n)))
+            .filter(|(a, b)| p[*a..*b].contains(','));
+        match group {
+            Some((a, b)) if open.len() + done.len() < 32 => {
+                for part in p[a + 1..b].split(',') {
+                    open.push(format!("{}{}{}", &p[..a], part.trim(), &p[b + 1..]));
+                }
+            }
+            _ => done.push(p),
+        }
+    }
+    done
+}
+
 fn matches_pattern(pattern: &str, rel: &str) -> bool {
     if pattern.is_empty() {
+        return true;
+    }
+    if pattern.contains('{') {
+        return alternatives(pattern)
+            .iter()
+            .any(|p| !p.contains('{') && matches_pattern(p, rel));
+    }
+    // `src/**/x.rs` also covers `src/x.rs`.
+    if pattern.contains("**/") && matches_pattern(&pattern.replace("**/", ""), rel) {
         return true;
     }
     if pattern.contains(['*', '?']) {
@@ -333,116 +425,97 @@ fn matches_pattern(pattern: &str, rel: &str) -> bool {
     }
 }
 
-pub fn list_project_files(root: &Path, query: &str, limit: usize) -> Result<Vec<String>> {
-    let base = dunce::canonicalize(root).context("找不到项目文件夹。")?;
-    let cap = limit.clamp(1, 500);
-    let mut stack = vec![(base.clone(), 0usize)];
-    let mut scanned = 0usize;
+/// Bounds for one recursive walk. Large dependency folders are skipped by
+/// name; the clock also covers slow network drives.
+const MAX_SCAN: usize = 20_000;
+const MAX_DEPTH: usize = 24;
+const SCAN_TIME: Duration = Duration::from_secs(4);
+
+struct Walk {
+    base: PathBuf,
+    stack: Vec<(PathBuf, usize)>,
+    queue: std::vec::IntoIter<(String, bool)>,
+    folder: PathBuf,
+    depth: usize,
+    scanned: usize,
+    until: Instant,
+    /// Some files were not visited.
+    partial: bool,
+}
+impl Walk {
+    fn new(base: &Path, dir: &Path) -> Self {
+        Self {
+            base: base.to_owned(),
+            stack: vec![(dir.to_owned(), 0)],
+            queue: Vec::new().into_iter(),
+            folder: dir.to_owned(),
+            depth: 0,
+            scanned: 0,
+            until: Instant::now() + SCAN_TIME,
+            partial: false,
+        }
+    }
+}
+impl Iterator for Walk {
+    /// Full path and the `/`-separated path relative to the project.
+    type Item = (PathBuf, String);
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            for (name, is_dir) in self.queue.by_ref() {
+                self.scanned += 1;
+                let path = self.folder.join(&name);
+                if is_dir {
+                    if self.depth < MAX_DEPTH {
+                        self.stack.push((path, self.depth + 1));
+                    } else {
+                        self.partial = true;
+                    }
+                    continue;
+                }
+                if let Ok(rel) = path.strip_prefix(&self.base) {
+                    let rel = rel.to_string_lossy().replace('\\', "/");
+                    return Some((path, rel));
+                }
+            }
+            if self.stack.is_empty() {
+                return None;
+            }
+            if self.scanned >= MAX_SCAN || Instant::now() > self.until {
+                self.partial = true;
+                return None;
+            }
+            let (folder, depth) = self.stack.pop()?;
+            let rel = folder.strip_prefix(&self.base).ok().and_then(Path::to_str);
+            if !rel.is_some_and(|r| r.is_empty() || resolve_path(&self.base, r, false).is_ok()) {
+                continue;
+            }
+            self.queue = files_in(&folder).unwrap_or_default().into_iter();
+            (self.folder, self.depth) = (folder, depth);
+        }
+    }
+}
+
+/// Matching files below `dir`, relative to the project, and whether more exist.
+fn find_files(base: &Path, dir: &Path, query: &str, limit: usize) -> (Vec<String>, bool) {
+    let mut walk = Walk::new(base, dir);
     let mut out = Vec::new();
-    let q = query.trim();
-    while let Some((folder, depth)) = stack.pop() {
-        if depth > 16 || scanned >= 4000 || out.len() >= cap {
-            break;
-        }
-        let Some(rel_dir) = folder.strip_prefix(&base).ok().and_then(|p| p.to_str()) else {
-            continue;
-        };
-        if !rel_dir.is_empty() && resolve_path(&base, rel_dir, false).is_err() {
-            continue;
-        }
-        for (name, is_dir) in files_in(&folder).unwrap_or_default() {
-            scanned += 1;
-            if scanned >= 4000 || out.len() >= cap {
+    let mut more = false;
+    for (_, rel) in walk.by_ref() {
+        if matches_pattern(query, &rel) {
+            if out.len() == limit {
+                more = true;
                 break;
             }
-            let p = folder.join(&name);
-            if is_dir {
-                stack.push((p, depth + 1));
-                continue;
-            }
-            let Ok(rel) = p.strip_prefix(&base) else {
-                continue;
-            };
-            let rel_s = rel.to_string_lossy().replace('\\', "/");
-            if matches_pattern(q, &rel_s) {
-                out.push(rel_s);
-            }
+            out.push(rel);
         }
     }
     out.sort();
-    Ok(out)
+    (out, more || walk.partial)
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct GitSummary {
-    pub branch: String,
-    pub dirty: bool,
-    pub staged: usize,
-    pub unstaged: usize,
-    pub untracked: usize,
-    pub changed_files: Vec<String>,
-}
-
-fn parse_git_status(output: &str) -> GitSummary {
-    let mut branch = String::new();
-    let (mut staged, mut unstaged, mut untracked) = (0usize, 0usize, 0usize);
-    let mut changed_files = Vec::new();
-    for line in output.lines() {
-        if let Some(rest) = line.strip_prefix("## ") {
-            branch = rest.split("...").next().unwrap_or(rest).trim().to_owned();
-            continue;
-        }
-        if line.len() < 3 {
-            continue;
-        }
-        let bytes = line.as_bytes();
-        let (x, y) = (bytes[0], bytes[1]);
-        if x == b'?' && y == b'?' {
-            untracked += 1;
-        } else {
-            if x != b' ' {
-                staged += 1;
-            }
-            if y != b' ' {
-                unstaged += 1;
-            }
-        }
-        let path = line[3..].trim();
-        if !path.is_empty() && changed_files.len() < 80 {
-            changed_files.push(path.to_owned());
-        }
-    }
-    let dirty = staged > 0 || unstaged > 0 || untracked > 0;
-    GitSummary {
-        branch,
-        dirty,
-        staged,
-        unstaged,
-        untracked,
-        changed_files,
-    }
-}
-
-pub fn git_summary(root: &Path) -> Option<GitSummary> {
-    use std::process::{Command, Stdio};
-    let mut cmd = Command::new("git");
-    cmd.current_dir(root)
-        .args(["status", "--short", "--branch", "--porcelain=v1"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
-    let output = cmd.output().ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
-    Some(parse_git_status(&text))
+pub fn list_project_files(root: &Path, query: &str, limit: usize) -> Result<Vec<String>> {
+    let base = dunce::canonicalize(root).context("找不到项目文件夹。")?;
+    Ok(find_files(&base, &base, query.trim(), limit.clamp(1, 500)).0)
 }
 
 #[derive(Clone)]
@@ -465,98 +538,95 @@ fn search(base: &Path, dir: &Path, opts: &SearchOpts) -> Result<String> {
         .case_insensitive(opts.case_insensitive)
         .build()
         .context("搜索表达式无效或过于复杂。")?;
-    let mut stack = vec![dir.to_owned()];
-    let mut remaining = 2000;
-    let mut budget = 32 * 1024 * 1024u64;
+    let mut budget = 64 * 1024 * 1024u64;
     let mut hits = Vec::new();
     let mut returned = 0;
-    while let Some(folder) = stack.pop() {
-        let Some(rel) = folder.strip_prefix(base)?.to_str() else {
-            continue;
+    let mut scan = |path: &Path, rel: &str| -> bool {
+        let size = match fs::symlink_metadata(path) {
+            Ok(m) if m.is_file() && m.len() <= MAX_FILE => m.len(),
+            _ => return true,
         };
-        if !rel.is_empty() && resolve_path(base, rel, false).is_err() {
-            continue;
-        }
-        for (name, is_dir) in files_in(&folder).unwrap_or_default() {
-            if remaining == 0 || budget == 0 || hits.len() >= 100 || returned > MAX_VIEW {
-                hits.push("（达到本机搜索限制，结果可能不完整）".into());
-                return Ok(hits.join("\n"));
-            }
-            remaining -= 1;
-            let p = folder.join(&name);
-            if is_dir {
-                stack.push(p);
+        budget = budget.saturating_sub(size);
+        let Ok(body) = read(path) else { return true };
+        let lines: Vec<&str> = body.lines().collect();
+        for (i, line) in lines.iter().enumerate() {
+            if !matcher.is_match(line) {
                 continue;
             }
-            let Ok(rel_file) = p.strip_prefix(base) else {
-                continue;
+            let hit = if opts.context_lines == 0 {
+                format!("{rel}:{}: {}", i + 1, short(line, 300))
+            } else {
+                let lo = i.saturating_sub(opts.context_lines);
+                let hi = (i + opts.context_lines + 1).min(lines.len());
+                let ctx = (lo..hi)
+                    .map(|j| {
+                        let sep = if j == i { ":" } else { "-" };
+                        format!("{rel}{sep}{}{sep} {}", j + 1, short(lines[j], 260))
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                format!("{ctx}\n--")
             };
-            let rel_s = rel_file.to_string_lossy().replace('\\', "/");
-            if !opts.file_glob.is_empty() && !matches_pattern(&opts.file_glob, &rel_s) {
-                continue;
+            returned += hit.chars().count() + 1;
+            if hits.len() >= 100 || returned > MAX_VIEW {
+                return false;
             }
-            let Ok(m) = fs::symlink_metadata(&p) else {
-                continue;
-            };
-            if !m.is_file() || m.len() > MAX_FILE {
-                continue;
-            }
-            budget = budget.saturating_sub(m.len());
-            let Ok(body) = read(&p) else { continue };
-            let lines: Vec<&str> = body.lines().collect();
-            for (i, line) in lines.iter().enumerate() {
-                if matcher.is_match(line) {
-                    let hit = if opts.context_lines == 0 {
-                        format!("{rel_s}:{}: {}", i + 1, short(line, 300))
-                    } else {
-                        let lo = i.saturating_sub(opts.context_lines);
-                        let hi = (i + opts.context_lines + 1).min(lines.len());
-                        let ctx = (lo..hi)
-                            .map(|j| {
-                                let sep = if j == i { ":" } else { "-" };
-                                format!("{rel_s}{sep}{}: {}", j + 1, short(lines[j], 260))
-                            })
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        format!("{ctx}\n--")
-                    };
-                    returned += hit.len();
-                    hits.push(hit);
-                    if hits.len() >= 100 || returned > MAX_VIEW {
-                        break;
-                    }
-                }
-            }
+            hits.push(hit);
         }
-    }
-    if hits.is_empty() {
-        Ok("未在扫描范围内找到匹配项。".into())
+        budget > 0
+    };
+    let complete = if dir.is_file() {
+        let rel = dir.strip_prefix(base)?.to_string_lossy().replace('\\', "/");
+        scan(dir, &rel)
     } else {
-        Ok(hits.join("\n"))
+        let mut walk = Walk::new(base, dir);
+        let all = walk.by_ref().all(|(path, rel)| {
+            (!opts.file_glob.is_empty() && !matches_pattern(&opts.file_glob, &rel))
+                || scan(&path, &rel)
+        });
+        all && !walk.partial
+    };
+    if hits.is_empty() && complete {
+        return Ok("未找到匹配项。".into());
     }
+    if !complete {
+        hits.push("（达到本机搜索限制，结果不完整。请缩小 path 或 file_glob 后再搜索）".into());
+    }
+    Ok(hits.join("\n"))
 }
 
-pub fn git_diff_text(root: &Path, path: Option<&str>, staged: bool) -> Result<String> {
-    let mut args = vec!["diff"];
-    if staged {
-        args.push("--cached");
+/// Numbered lines, and where to continue when the file goes on.
+fn read_lines(text: &str, start: usize, count: usize) -> String {
+    let total = text.lines().count();
+    if total == 0 {
+        return "（空文件）".into();
     }
-    let checked_path = if let Some(rel) = path.filter(|s| !s.trim().is_empty() && *s != ".") {
-        let _ = resolve_path(root, rel, false)?;
-        Some(rel.to_owned())
-    } else {
-        None
-    };
-    if let Some(ref p) = checked_path {
-        args.push("--");
-        args.push(p.as_str());
+    if start > total {
+        return format!("（文件共 {total} 行，起始行 {start} 超出范围）");
     }
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    let out = rt.block_on(crate::command::run_program(root, "git", &args, 15))?;
-    Ok(short(&redact(&out), MAX_TOOL_RESULT))
+    let mut out = String::new();
+    let mut size = 0;
+    let mut last = start - 1;
+    for (i, line) in text.lines().enumerate().skip(start - 1).take(count) {
+        let row = format!("{}  {}\n", i + 1, short(line, 4000));
+        size += row.chars().count();
+        if size > MAX_VIEW - 200 && last >= start {
+            break;
+        }
+        out.push_str(&row);
+        last = i + 1;
+    }
+    if last < total {
+        out.push_str(&format!(
+            "（第 {start}–{last} 行，共 {total} 行。继续读取请用 start={}）",
+            last + 1
+        ));
+    } else if start > 1 {
+        out.push_str(&format!("（第 {start}–{last} 行，已到文件末尾）"));
+    }
+    out.trim_end().to_owned()
 }
+
 // Keep only the latest reversible replacement in the active controller.
 // Full file contents are never serializable and never part of a model reply.
 pub struct LastEdit {
@@ -652,7 +722,7 @@ enum Operation {
     Read(usize, usize),
     Search(SearchOpts),
     GitInspect {
-        kind: String,
+        kind: git::Kind,
         path: Option<String>,
         staged: bool,
         limit: u32,
@@ -665,6 +735,13 @@ enum Operation {
     },
     Command(String),
     Question,
+}
+
+pub(crate) struct Outcome {
+    pub text: String,
+    /// Shown next to the title, for example a nonzero exit code.
+    pub remark: Option<String>,
+    pub undo: Option<LastEdit>,
 }
 
 pub struct Proposal {
@@ -714,7 +791,12 @@ impl Proposal {
             !invisible(path) && !has_plan_key(args),
             "已阻止包含密钥或隐藏字符的操作。"
         );
-        let target = resolve_path(base, path, name == "create_file")?;
+        let target = if name == "git_inspect" {
+            check_name(path)?;
+            base.join(path)
+        } else {
+            resolve_path(base, path, name == "create_file")?
+        };
         let (label, preview, action) = match name {
             "list_directory" => (
                 format!("列出目录 · {path}"),
@@ -744,19 +826,16 @@ impl Proposal {
                 )
             }
             "git_inspect" => {
-                let kind = field("kind")?.to_owned();
-                ensure!(
-                    matches!(kind.as_str(), "status" | "diff" | "log"),
-                    "git_inspect 仅支持 status、diff 或 log。"
-                );
+                let kind = git::Kind::parse(field("kind")?)?;
                 let staged = v["staged"].as_bool().unwrap_or(false);
                 let limit = v["limit"].as_u64().unwrap_or(15).clamp(1, 30) as u32;
                 let rel_path = (path != ".").then(|| path.to_owned());
                 (
-                    format!("Git {kind} · {path}"),
+                    format!("Git {} · {path}", kind.name()),
                     format!(
-                        "只读查看 Git {kind}{}{}",
-                        if staged && kind == "diff" {
+                        "只读查看 Git {}{}{}",
+                        kind.name(),
+                        if staged && kind == git::Kind::Diff {
                             "（已暂存）"
                         } else {
                             ""
@@ -969,28 +1048,24 @@ impl Proposal {
     }
 
     pub async fn run(self, answer: &str) -> Result<String> {
-        Ok(self.execute(answer).await?.0)
+        Ok(self.execute(answer, 120).await?.text)
     }
 
-    pub(crate) async fn execute(self, answer: &str) -> Result<(String, Option<LastEdit>)> {
-        self.execute_with_timeout(answer, 120).await
-    }
-
-    pub(crate) async fn execute_with_timeout(
-        self,
-        answer: &str,
-        command_timeout_secs: u32,
-    ) -> Result<(String, Option<LastEdit>)> {
+    pub(crate) async fn execute(self, answer: &str, command_timeout_secs: u32) -> Result<Outcome> {
         let mut undo = None;
+        let mut remark = None;
         ensure!(
             dunce::canonicalize(&self.base)? == self.base,
             "工作区已改变。"
         );
-        let dest = resolve_path(
-            &self.base,
-            &self.path,
-            matches!(self.action, Operation::Create(_)),
-        )?;
+        let dest = match self.action {
+            Operation::GitInspect { .. } => {
+                check_name(&self.path)?;
+                self.base.join(&self.path)
+            }
+            Operation::Create(_) => resolve_path(&self.base, &self.path, true)?,
+            _ => resolve_path(&self.base, &self.path, false)?,
+        };
         let result = match self.action {
             Operation::List => {
                 let entries = files_in(&dest)?;
@@ -1007,12 +1082,15 @@ impl Proposal {
                 pattern,
                 max_results,
             } => {
-                let files = list_project_files(&dest, &pattern, max_results)?;
-                if files.is_empty() {
-                    "未找到匹配文件。".into()
-                } else {
-                    files.join("\n")
+                ensure!(dest.is_dir(), "需要一个文件夹。");
+                let (mut files, more) = find_files(&self.base, &dest, &pattern, max_results);
+                if files.is_empty() && !more {
+                    files.push("未找到匹配文件。".into());
                 }
+                if more {
+                    files.push("（还有未列出的文件，请缩小 path 或 pattern）".into());
+                }
+                files.join("\n")
             }
             Operation::GitInspect {
                 kind,
@@ -1020,32 +1098,10 @@ impl Proposal {
                 staged,
                 limit,
             } => {
-                let limit_s = format!("-n{limit}");
-                let mut args: Vec<&str> = match kind.as_str() {
-                    "status" => vec!["status", "--short", "--branch"],
-                    "log" => vec!["log", "--oneline", limit_s.as_str()],
-                    _ => {
-                        if staged {
-                            vec!["diff", "--cached"]
-                        } else {
-                            vec!["diff"]
-                        }
-                    }
-                };
-                if let Some(ref p) = path {
-                    args.push("--");
-                    args.push(p.as_str());
-                }
-                crate::command::run_program(&self.base, "git", &args, 15).await?
+                let text = git::inspect(&self.base, kind, path.as_deref(), staged, limit).await?;
+                crate::command::clip(&redact(&text), MAX_TOOL_RESULT)
             }
-            Operation::Read(start, n) => read(&dest)?
-                .lines()
-                .enumerate()
-                .skip(start - 1)
-                .take(n)
-                .map(|(i, x)| format!("{}  {}", i + 1, short(x, 4000)))
-                .collect::<Vec<_>>()
-                .join("\n"),
+            Operation::Read(start, n) => read_lines(&read(&dest)?, start, n),
             Operation::Search(opts) => search(&self.base, &dest, &opts)?,
             Operation::Create(text) => {
                 let parent = dest.parent().context("缺少目录")?;
@@ -1082,7 +1138,10 @@ impl Proposal {
                 format!("已更新 {}。", self.path)
             }
             Operation::Command(cmd) => {
-                crate::command::run_with_timeout(&self.base, &cmd, command_timeout_secs).await?
+                let report =
+                    crate::command::run_shell(&self.base, &cmd, command_timeout_secs).await?;
+                remark = report.remark;
+                report.text
             }
             Operation::Question => {
                 ensure!(
@@ -1092,7 +1151,11 @@ impl Proposal {
                 answer.trim().to_owned()
             }
         };
-        Ok((short(&redact(&result), MAX_TOOL_RESULT), undo))
+        Ok(Outcome {
+            text: short(&redact(&result), MAX_TOOL_RESULT),
+            remark,
+            undo,
+        })
     }
 }
 
@@ -1195,7 +1258,7 @@ mod tests {
             &json!({"path":"src/deep/demo.rs","edits":[{"before":"alpha = 1","after":"alpha = 10"},{"before":"gamma = 3","after":"gamma = 30"}]}).to_string(),
         )?;
         assert!(!multi.is_read_only());
-        let (_, receipt) = multi.execute("").await?;
+        let receipt = multi.execute("", 60).await?.undo;
         assert_eq!(
             read(&base.join("src/deep/demo.rs"))?,
             "alpha = 10\nbeta = 2\ngamma = 30\n"
@@ -1213,18 +1276,95 @@ mod tests {
             &json!({"kind":"status"}).to_string(),
         )?;
         assert!(git.is_read_only());
-        let parsed =
-            parse_git_status("## main...origin/main\nM  src/a.rs\n M src/b.rs\n?? new.txt\n");
-        assert_eq!(parsed.branch, "main");
-        assert_eq!(
-            (
-                parsed.staged,
-                parsed.unstaged,
-                parsed.untracked,
-                parsed.dirty
-            ),
-            (1, 1, 1, true)
-        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn results_are_project_relative_and_say_when_they_are_partial() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let base = dunce::canonicalize(d.path())?;
+        fs::create_dir_all(base.join("web/src/ui"))?;
+        for name in ["a.ts", "b.tsx", "c.css"] {
+            fs::write(base.join("web/src/ui").join(name), "needle\n")?;
+        }
+        fs::write(base.join("web/src/main.ts"), "first\nneedle\n")?;
+        let long = (1..=450).map(|i| format!("row {i}\n")).collect::<String>();
+        fs::write(base.join("long.txt"), long)?;
+        let run = async |name: &str, args: Value| {
+            Proposal::new(Mode::AutoRead, &base, name, &args.to_string())?
+                .run("")
+                .await
+        };
+        // Paths can be passed straight to read_file.
+        let found = run(
+            "find_files",
+            json!({"path":"web/src","pattern":"**/*.{ts,tsx}"}),
+        )
+        .await?;
+        assert_eq!(found, "web/src/main.ts\nweb/src/ui/a.ts\nweb/src/ui/b.tsx");
+        let some = run("find_files", json!({"pattern":"web/","max_results":2})).await?;
+        assert!(some.lines().count() == 3 && some.contains("未列出"));
+        let one = run(
+            "search_text",
+            json!({"path":"web/src/main.ts","query":"needle"}),
+        )
+        .await?;
+        assert_eq!(one, "web/src/main.ts:2: needle");
+        let glob = run("search_text", json!({"query":"needle","file_glob":"*.css"})).await?;
+        assert_eq!(glob, "web/src/ui/c.css:1: needle");
+        let page = run("read_file", json!({"path":"long.txt"})).await?;
+        assert!(page.starts_with("1  row 1\n") && page.contains("共 450 行"));
+        assert!(page.ends_with("start=181）"));
+        let end = run("read_file", json!({"path":"long.txt","start":449})).await?;
+        assert!(end.contains("450  row 450") && end.contains("末尾"));
+        let past = run("read_file", json!({"path":"long.txt","start":900})).await?;
+        assert!(past.contains("共 450 行") && past.contains("超出范围"));
+        Ok(())
+    }
+
+    #[test]
+    fn wide_lines_page_instead_of_being_cut() {
+        let text = (1..=40)
+            .map(|i| format!("{i}:{}\n", "宽".repeat(1500)))
+            .collect::<String>();
+        let page = read_lines(&text, 1, 500);
+        assert!(page.chars().count() <= MAX_TOOL_RESULT);
+        let next = page.rsplit("start=").next().unwrap();
+        let next: usize = next.trim_end_matches('）').parse().unwrap();
+        assert!(next > 2 && read_lines(&text, next, 500).contains(&format!("{next}  {next}:")));
+    }
+
+    #[test]
+    fn only_real_device_names_are_reserved() {
+        for name in ["com1", "COM9.txt", "lpt3", "nul", "Aux.c", "con"] {
+            assert!(device_name(name), "{name}");
+        }
+        for name in [
+            "comp.py",
+            "comm.rs",
+            "command",
+            "lpta",
+            "console.log",
+            "com10",
+        ] {
+            assert!(!device_name(name), "{name}");
+        }
+    }
+
+    /// `.git` may also be reachable as `GIT~1`.
+    #[test]
+    fn links_and_short_names_cannot_reach_protected_files() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let base = dunce::canonicalize(d.path())?;
+        fs::create_dir(base.join(".git"))?;
+        fs::write(base.join(".git/config"), "x")?;
+        assert!(check_real(&base, &base.join(".git/config")).is_err());
+        assert!(check_real(&base, &base).is_ok());
+        assert!(check_real(&base.join(".git"), &base).is_err());
+        #[cfg(windows)]
+        if base.join("GIT~1").exists() {
+            assert!(resolve_path(&base, "GIT~1/config", false).is_err());
+        }
         Ok(())
     }
 }

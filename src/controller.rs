@@ -27,6 +27,8 @@ pub struct Controller {
     pub revision: u64,
     pub warning: Option<String>,
     edit_history: Vec<crate::actions::LastEdit>,
+    git: crate::git::Watch,
+    git_seen: u64,
     active_turn: Option<(Instant, TurnReport)>,
     running: Option<Running>,
     streaming: bool,
@@ -71,6 +73,8 @@ impl Controller {
             revision: 1,
             warning,
             edit_history: Vec::new(),
+            git: Default::default(),
+            git_seen: 0,
             active_turn: None,
             running: None,
             streaming: false,
@@ -282,8 +286,41 @@ impl Controller {
             !has_plan_key(text),
             "请在密钥设置中输入专属密钥，不能发送到对话。"
         );
+        let prompt = redact(text);
+        let mut chat = self.chat.clone();
+        chat.heading(&prompt);
+        chat.messages.push(Message::new(Role::User, prompt));
+        self.begin(chat)
+    }
+
+    /// Ask the last question again without touching anything being drafted.
+    /// If the failed turn left only notices, they are replaced; otherwise the
+    /// partial reply and finished operations stay and the question is repeated.
+    pub fn retry_last(&mut self) -> Result<()> {
+        self.idle()?;
+        let mut chat = self.chat.clone();
+        let at = chat
+            .messages
+            .iter()
+            .rposition(Message::is_question)
+            .context("没有可重试的消息。")?;
+        let nothing_done = chat.messages[at + 1..].iter().all(|m| {
+            m.role == Role::Notice || m.role == Role::Assistant && m.text.trim().is_empty()
+        });
+        if nothing_done {
+            chat.messages.truncate(at + 1);
+            chat.messages[at].at = now();
+        } else {
+            let text = chat.messages[at].text.clone();
+            chat.messages.push(Message::new(Role::User, text));
+        }
+        self.begin(chat)
+    }
+
+    /// Start a turn. The last message of `chat` is the question to send.
+    fn begin(&mut self, mut chat: Conversation) -> Result<()> {
         self.prefs.validate()?;
-        guard(&self.prefs, self.chat.usage)?;
+        guard(&self.prefs, chat.usage)?;
         let secret = self.access.credential()?;
         if self.prefs.mode != Mode::Chat {
             let project = self
@@ -296,11 +333,9 @@ impl Controller {
                 "原项目目录已变化，请重新选择。"
             );
         }
-        let prompt = redact(text);
-        self.chat.context_info(self.chat.scope).check(&prompt)?;
-        let mut chat = self.chat.clone();
-        chat.heading(&prompt);
-        chat.messages.push(Message::new(Role::User, prompt));
+        let question = chat.messages.pop().context("请输入任务。")?;
+        chat.context_info(chat.scope).check(&question.text)?;
+        chat.messages.push(question);
         chat.model.clone_from(&self.prefs.model);
         chat.last_turn = None;
         chat.updated = now();
@@ -326,12 +361,15 @@ impl Controller {
     pub fn decide(&mut self, id: Uuid, allow: bool, answer: &str) -> Result<()> {
         let pending = self.approval.as_ref().context("当前没有待审批操作。")?;
         ensure!(id == pending.id && !self.stopping, "审批已过期。");
-        if pending.question && allow {
-            ensure!(
-                !answer.trim().is_empty() && answer.len() <= 8192 && !has_plan_key(answer),
-                "请填写简短回复，不要包含密钥。"
-            );
-        }
+        // A rejection may carry a reason, which the model receives.
+        ensure!(
+            answer.len() <= 8192 && !has_plan_key(answer),
+            "请填写简短回复，不要包含密钥。"
+        );
+        ensure!(
+            !pending.question || !allow || !answer.trim().is_empty(),
+            "请填写简短回复，不要包含密钥。"
+        );
         self.running
             .as_ref()
             .context("本轮已结束。")?
@@ -358,7 +396,7 @@ impl Controller {
             .messages
             .iter()
             .rev()
-            .find(|m| m.role == Role::User && !m.text.trim().is_empty())
+            .find(|m| m.is_question())
             .map(|m| m.text.as_str())
     }
 
@@ -369,11 +407,13 @@ impl Controller {
             .and_then(crate::instructions::discover)
     }
 
-    pub fn git_summary(&self) -> Option<crate::actions::GitSummary> {
-        self.chat
-            .project
-            .as_deref()
-            .and_then(crate::actions::git_summary)
+    /// The latest known state. Never waits for Git; a newer answer raises
+    /// `revision` at the next poll.
+    pub fn git_summary(&self) -> Option<crate::git::GitSummary> {
+        self.git.read(self.chat.project.as_deref()?)
+    }
+    pub fn git_loading(&self) -> bool {
+        self.git.loading()
     }
 
     pub fn set_template(&mut self, id: Option<&str>, name: &str, text: &str) -> Result<()> {
@@ -426,6 +466,7 @@ impl Controller {
         edit.restore(project)?;
         let label = format!("已{}", edit.preview.label);
         self.edit_history.pop();
+        self.git.expire();
         self.chat.messages.push(Message::new(Role::Tool, label));
         if let Err(err) = self.persist() {
             self.warning = Some(scrub_error(&err));
@@ -525,6 +566,7 @@ impl Controller {
                     self.chat.last_turn = Some(report);
                 }
                 self.finish_text();
+                self.git.expire();
                 self.running = None;
                 self.status = "就绪".into();
                 self.approval = None;
@@ -542,6 +584,11 @@ impl Controller {
     }
 
     pub fn poll(&mut self) {
+        let seen = self.git.changes();
+        if self.git_seen != seen {
+            self.git_seen = seen;
+            self.touch();
+        }
         for _ in 0..512 {
             let Some(task) = &self.running else { break };
             match task.events.try_recv() {
@@ -651,7 +698,7 @@ mod tests {
         let proposal = apply()?;
         assert!(proposal.approval.preview.contains("第 2 行，第 6 列起"));
         assert!(!proposal.approval.preview.contains("unchanged content"));
-        let (_, receipt) = proposal.execute("").await?;
+        let receipt = proposal.execute("", 60).await?.undo;
         let receipt = receipt.unwrap();
         assert!(!format!("{receipt:?}").contains("27.2"));
         app.handle(Event::Edited(Box::new(receipt)));
@@ -672,7 +719,7 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(fs::metadata(&file)?.permissions().mode() & 0o777, 0o750);
         }
-        let (_, receipt) = apply()?.execute("").await?;
+        let receipt = apply()?.execute("", 60).await?.undo;
         app.handle(Event::Edited(Box::new(receipt.unwrap())));
         let id = app.undo_preview().unwrap().id;
         fs::write(&file, "user changed the file")?;
@@ -697,7 +744,7 @@ mod tests {
         fs::write(&file, "other line\ncurrent\n")?;
         let args = json!({"path":"example.txt","before":"current","after":"updated"});
         let change = Proposal::new(Mode::Review, &root, "replace_text", &args.to_string())?;
-        let (_, receipt) = change.execute("").await?;
+        let receipt = change.execute("", 60).await?.undo;
         app.handle(Event::Edited(Box::new(receipt.unwrap())));
         let mut panel = Panel::new(app);
         let state = panel.handle(&json!({"action":"state"}))?;

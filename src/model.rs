@@ -131,6 +131,8 @@ pub struct Preferences {
     pub max_output: u32,
     pub token_stop: u64,
     pub command_timeout_secs: u32,
+    /// Resend only what the service refused to start (429, 503, no connection).
+    pub auto_retry: bool,
     pub load_project_instructions: bool,
     pub custom_instructions: String,
     pub templates: Vec<PromptTemplate>,
@@ -153,6 +155,7 @@ impl Default for Preferences {
             max_output: 8192,
             token_stop: 0,
             command_timeout_secs: 120,
+            auto_retry: true,
             load_project_instructions: true,
             custom_instructions: String::new(),
             templates: Vec::new(),
@@ -345,6 +348,9 @@ pub struct Message {
     pub detail: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub reasoning: String,
+    /// The user's answer to a question asked during a turn.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reply: bool,
     pub at: i64,
 }
 impl Message {
@@ -354,6 +360,7 @@ impl Message {
             text: text.into(),
             detail: String::new(),
             reasoning: String::new(),
+            reply: false,
             at: now(),
         }
     }

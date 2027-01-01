@@ -33,7 +33,29 @@ pub fn checked(value: &str) -> Result<Secret> {
 static KEY_LIKE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?:sk-(?:spd?-|ws-)[a-z0-9._~+/=-]+|\bsk-[a-z0-9._~+/=-]{8,})").unwrap()
 });
+/// Credentials of other services that project files and command output often
+/// contain. Patterns match documented, distinctive formats only.
+static OTHER_SECRETS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"\bgh[pousr]_[A-Za-z0-9]{30,}",
+        r"|\bgithub_pat_[A-Za-z0-9_]{30,}",
+        r"|\bglpat-[A-Za-z0-9_-]{20,}",
+        r"|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b",
+        r"|\bxox[abeoprs]-[A-Za-z0-9-]{10,}",
+        r"|\bAIza[A-Za-z0-9_-]{35}",
+        r"|\bnpm_[A-Za-z0-9]{36}",
+        r"|\bhf_[A-Za-z0-9]{30,}",
+        r"|\bLTAI[A-Za-z0-9]{12,}",
+        r"|-----BEGIN [A-Z ]*PRIVATE KEY-----(?s:.*?)(?:-----END [A-Z ]*PRIVATE KEY-----|\z)",
+    ))
+    .unwrap()
+});
 pub fn redact(s: &str) -> String {
+    OTHER_SECRETS
+        .replace_all(&redact_plan_keys(s), "[密钥已隐藏]")
+        .into_owned()
+}
+fn redact_plan_keys(s: &str) -> String {
     if s.chars().any(crate::plan_key::invisible) {
         let clean = Zeroizing::new(
             s.chars()
@@ -300,6 +322,32 @@ mod tests {
             assert_eq!(redact(&text), "密钥[密钥已隐藏] end");
         }
         assert_eq!(redact("task-description"), "task-description");
+    }
+    #[test]
+    fn redaction_covers_common_credentials_but_not_ordinary_code() {
+        let body = "a1B2".repeat(10);
+        for value in [
+            format!("ghp_{body}"),
+            format!("github_pat_{body}"),
+            format!("glpat-{body}"),
+            format!("AKIA{}", "A1".repeat(8)),
+            format!("xoxb-{body}"),
+            format!("npm_{}", &body[..36]),
+            format!("hf_{body}"),
+            format!("-----BEGIN RSA PRIVATE KEY-----\n{body}\n-----END RSA PRIVATE KEY-----"),
+            format!("-----BEGIN PRIVATE KEY-----\n{body}"),
+        ] {
+            assert_eq!(redact(&format!("x = {value}")), "x = [密钥已隐藏]");
+        }
+        for code in [
+            "npm_config_cache=/tmp",
+            "let hf_model = load();",
+            "-----BEGIN CERTIFICATE-----",
+            "AKIA is a prefix",
+            "const ghp_token_name = 1;",
+        ] {
+            assert_eq!(redact(code), code);
+        }
     }
     #[test]
     fn ephemeral_does_not_write() {

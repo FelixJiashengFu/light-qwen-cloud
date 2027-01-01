@@ -159,10 +159,20 @@ fn visible_text(row: &Value, layout: Layout) -> Option<(Role, String)> {
     {
         return None;
     }
+    // Qwen Code before 0.22 did not record where a message came from.
+    let unmarked = row["provenance"].is_null()
+        && row["subtype"].is_null()
+        && !row["message"]["parts"]
+            .as_array()
+            .is_some_and(|parts| parts.iter().any(|p| p.get("functionResponse").is_some()));
     let msg = &row["message"];
     let who = match (row["type"].as_str()?, msg["role"].as_str()?, layout) {
-        ("user", "user", Layout::Stable) if row["provenance"] == "real_user" => Role::User,
-        ("assistant", "model", Layout::Stable) if row["provenance"] == "assistant_output" => {
+        ("user", "user", Layout::Stable) if unmarked || row["provenance"] == "real_user" => {
+            Role::User
+        }
+        ("assistant", "model", Layout::Stable)
+            if unmarked || row["provenance"] == "assistant_output" =>
+        {
             Role::Assistant
         }
         ("user", "user", Layout::Preview) if row["origin"]["kind"] == "human" => Role::User,
@@ -219,11 +229,17 @@ fn parse(bytes: &[u8], source: &Transcript, project: &Path, modified: i64) -> Re
     let mut latest = None;
     let mut explicit = None;
     let mut total = 0;
+    let mut torn = false;
     let lines = std::str::from_utf8(bytes)?
         .trim_start_matches('\u{feff}')
         .lines();
     for line in lines.filter(|s| !s.trim().is_empty()) {
-        let row: Value = serde_json::from_str(line).context("记录包含未完成的行，请稍后刷新。")?;
+        // A session that was killed while writing ends in a torn line. Qwen
+        // Code skips such lines as well.
+        let Ok(row) = serde_json::from_str::<Value>(line) else {
+            torn = true;
+            continue;
+        };
         if let Some(sid) = row["sessionId"].as_str() {
             ensure!(Uuid::parse_str(sid)? == source.id, "记录编号不一致。")
         }
@@ -270,6 +286,7 @@ fn parse(bytes: &[u8], source: &Transcript, project: &Path, modified: i64) -> Re
                 at: timestamp,
                 detail: String::new(),
                 reasoning: String::new(),
+                reply: false,
             })
         } else {
             None
@@ -282,7 +299,13 @@ fn parse(bytes: &[u8], source: &Transcript, project: &Path, modified: i64) -> Re
     }
     let mut cursor = explicit.unwrap_or(latest);
     let mut messages = Vec::new();
+    let mut visited = HashSet::new();
     while let Some(id) = cursor {
+        // Keep what follows a lost line; a loop is never valid.
+        if torn && !visited.contains(&id) && !chain.contains_key(&id) {
+            break;
+        }
+        visited.insert(id);
         let node = chain
             .remove(&id)
             .context("当前分支缺少父消息或存在循环。")?;
@@ -652,6 +675,70 @@ mod tests {
         fs::remove_file(&p)?;
         write_rows(&p.with_file_name("not-a-session.jsonl"), &[valid])?;
         assert!(discover_in(&project, vec![profile])?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn older_and_interrupted_sessions_are_listed() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let project = dunce::canonicalize(d.path())?;
+        let profile = project.join("profile");
+        let sid = Uuid::new_v4();
+        let p = layout(&profile, &project, sid, Layout::Stable)?;
+        let [a, b, c, d] = [(); 4].map(|_| Uuid::new_v4());
+        let mut user = stable_user(&project, sid, a);
+        user.as_object_mut().unwrap().remove("provenance");
+        let body = |role: &str, parts: Value| json!({"message":{"role":role,"parts":parts}});
+        let rows = [
+            user,
+            row(
+                &project,
+                sid,
+                b,
+                Some(a),
+                "assistant",
+                body("model", json!([{"text":"旧版回复"}])),
+            ),
+            row(
+                &project,
+                sid,
+                c,
+                Some(b),
+                "user",
+                body(
+                    "user",
+                    json!([{"functionResponse":{"name":"edit"}},{"text":"private"}]),
+                ),
+            ),
+            row(
+                &project,
+                sid,
+                d,
+                Some(c),
+                "user",
+                body("user", json!([{"text":"继续"}])),
+            ),
+        ];
+        write_rows(&p, &rows)?;
+        let text = |items: &[Candidate]| -> Result<Vec<String>> {
+            Ok(load(&project, &items[0], "auto")?
+                .messages
+                .into_iter()
+                .map(|m| m.text)
+                .collect())
+        };
+        let items = discover_in(&project, vec![profile.clone()])?;
+        assert_eq!(text(&items)?[1..], ["旧版回复", "继续"]);
+        // A torn last line, and then a torn line in the middle of the chain.
+        let mut raw = rows.iter().map(|r| format!("{r}\n")).collect::<String>();
+        raw.push_str("{\"type\":\"assistant\",\"uu");
+        fs::write(&p, &raw)?;
+        assert_eq!(
+            text(&discover_in(&project, vec![profile.clone()])?)?.len(),
+            3
+        );
+        fs::write(&p, raw.replacen("\"parts\":[{\"functionResponse", "x", 1))?;
+        assert_eq!(text(&discover_in(&project, vec![profile])?)?, ["继续"]);
         Ok(())
     }
 

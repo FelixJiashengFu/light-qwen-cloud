@@ -63,11 +63,8 @@ impl Completion {
             return Ok(());
         }
         let obj: Value = serde_json::from_str(raw).context("套餐服务返回的数据无法解析。")?;
-        if let Some(err) = obj.get("error").filter(|v| !v.is_null()) {
-            return Err(remote_error(
-                StatusCode::OK,
-                err["code"].as_str().unwrap_or(""),
-            ));
+        if obj.get("error").is_some_and(|v| !v.is_null()) {
+            return Err(remote_error(StatusCode::OK, code_of(&obj), detail_of(&obj)));
         }
         if let Some(u) = obj.get("usage").filter(|v| v.is_object()) {
             self.usage.input = u["prompt_tokens"].as_u64().unwrap_or(0);
@@ -81,7 +78,8 @@ impl Completion {
         let Some(choice) = obj["choices"].get(0) else {
             return Ok(());
         };
-        if let Some(f) = choice["finish_reason"].as_str() {
+        // Some gateways send "" on every chunk that is not the last one.
+        if let Some(f) = choice["finish_reason"].as_str().filter(|f| !f.is_empty()) {
             self.finish = f.to_owned()
         }
         let delta = &choice["delta"];
@@ -194,6 +192,39 @@ impl Completion {
     }
 }
 
+/// Refused before any part of a reply was produced. Only these requests may
+/// be sent again; an interrupted stream may already have been billed.
+#[derive(Debug)]
+struct Busy {
+    reason: &'static str,
+    message: String,
+    after: Option<Duration>,
+    tries: usize,
+}
+impl std::fmt::Display for Busy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+impl std::error::Error for Busy {}
+
+const PAUSES: [u64; 3] = [2, 6, 15];
+/// A longer wait is the user's decision, not ours.
+const LONGEST_PAUSE: Duration = Duration::from_secs(60);
+
+fn retry_after(value: Option<&reqwest::header::HeaderValue>) -> Option<Duration> {
+    let text = value?.to_str().ok()?.trim();
+    if let Ok(n) = text.parse() {
+        return Some(Duration::from_secs(n));
+    }
+    let at = chrono::DateTime::parse_from_rfc2822(text).ok()?;
+    Some(
+        (at.to_utc() - chrono::Utc::now())
+            .to_std()
+            .unwrap_or_default(),
+    )
+}
+
 // If a successful stream is cancelled, the server may still account for
 // it. Do not claim a known zero or let a local usage ceiling silently reset.
 struct PendingUsage<'a>(Option<&'a Sender<Event>>);
@@ -236,6 +267,43 @@ impl Cloud {
         }
         format!("{BASE}/chat/completions")
     }
+    /// Wait and resend a request that the service refused to start. Dropping
+    /// the future, as the stop button does, also ends the wait.
+    pub async fn complete_patiently(
+        &self,
+        body: &Value,
+        tx: &Sender<Event>,
+        retry: bool,
+    ) -> Result<Completion> {
+        let mut attempt = 0;
+        loop {
+            let err = match self.complete(body, tx).await {
+                Ok(reply) => return Ok(reply),
+                Err(err) => err,
+            };
+            let wait = match err.downcast_ref::<Busy>() {
+                Some(busy) if retry && attempt < busy.tries => busy
+                    .after
+                    .unwrap_or(Duration::from_secs(PAUSES[attempt]))
+                    .min(LONGEST_PAUSE + Duration::from_secs(1)),
+                _ => return Err(err),
+            };
+            if wait > LONGEST_PAUSE {
+                return Err(err);
+            }
+            let (reason, tries) = err
+                .downcast_ref::<Busy>()
+                .map_or(("", 0), |b| (b.reason, b.tries));
+            attempt += 1;
+            for left in (1..=wait.as_secs()).rev() {
+                let _ = tx.send(Event::Status(format!(
+                    "{reason}，{left} 秒后重试（{attempt}/{tries}）"
+                )));
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            let _ = tx.send(Event::Status("正在重试".into()));
+        }
+    }
     pub async fn complete(&self, body: &Value, tx: &Sender<Event>) -> Result<Completion> {
         #[cfg(test)]
         ensure!(self.loopback.is_some(), "单元测试只允许本机模拟连接。");
@@ -247,9 +315,22 @@ impl Cloud {
             .json(body)
             .send()
             .await
-            .map_err(network_error)?;
+            .map_err(|e| {
+                // The connection was never made, so nothing reached the service.
+                if e.is_connect() && !e.is_timeout() {
+                    anyhow::Error::new(Busy {
+                        reason: "无法连接",
+                        message: network_error(e).to_string(),
+                        after: None,
+                        tries: 2,
+                    })
+                } else {
+                    network_error(e)
+                }
+            })?;
         let status = response.status();
         if !status.is_success() {
+            let after = retry_after(response.headers().get("retry-after"));
             let mut bytes = Vec::new();
             while let Ok(Some(chunk)) = response.chunk().await {
                 if bytes.len() + chunk.len() > 32768 {
@@ -258,11 +339,20 @@ impl Cloud {
                 bytes.extend_from_slice(&chunk);
             }
             let payload: Value = serde_json::from_slice(&bytes).unwrap_or_default();
-            let code = payload["error"]["code"]
-                .as_str()
-                .or(payload["code"].as_str())
-                .unwrap_or("");
-            return Err(remote_error(status, code));
+            let code = code_of(&payload);
+            let error = remote_error(status, code, detail_of(&payload));
+            let reason = match status.as_u16() {
+                429 if !out_of_credit(code) => "请求受限",
+                503 => "服务繁忙",
+                _ => return Err(error),
+            };
+            return Err(Busy {
+                reason,
+                message: error.to_string(),
+                after,
+                tries: PAUSES.len(),
+            }
+            .into());
         }
         let mut pending = PendingUsage(Some(tx));
         let mut reply = Completion {
@@ -307,13 +397,29 @@ fn network_error(err: reqwest::Error) -> anyhow::Error {
         anyhow!("连接已中断，未自动重发。")
     }
 }
-fn remote_error(status: StatusCode, code: &str) -> anyhow::Error {
+fn code_of(payload: &Value) -> &str {
+    let error = &payload["error"];
+    [&error["code"], &payload["code"], &error["type"]]
+        .into_iter()
+        .find_map(|v| v.as_str().filter(|s| !s.is_empty()))
+        .unwrap_or("")
+}
+fn detail_of(payload: &Value) -> &str {
+    payload["error"]["message"]
+        .as_str()
+        .or(payload["message"].as_str())
+        .unwrap_or("")
+}
+fn out_of_credit(code: &str) -> bool {
+    matches!(code, "insufficient_quota" | "quota_exceeded")
+}
+fn remote_error(status: StatusCode, code: &str, detail: &str) -> anyhow::Error {
     let msg = match (status.as_u16(), code) {
         (401, _) | (_, "invalid_api_key") => {
             "密钥无效或已过期，请检查新加坡区域的 Token Plan 专属密钥。"
         }
         (403, _) => "当前套餐或密钥没有该模型的权限，请检查订阅或切换到 Auto。",
-        (_, "insufficient_quota" | "quota_exceeded") => {
+        (_, code) if out_of_credit(code) => {
             "套餐额度已用尽。请到官方用量页核对剩余额度与重置时间。"
         }
         (429, _) => "请求过于频繁，稍后再试。若仍受限，请查看官方用量页。",
@@ -324,10 +430,20 @@ fn remote_error(status: StatusCode, code: &str) -> anyhow::Error {
         (500..=599, _) => "QwenCloud 暂时不可用，请稍后重试。",
         _ => "套餐服务返回错误，请核对密钥、额度和模型权限。",
     };
-    if status.is_success() {
-        anyhow!("{msg}")
+    // A rejected request needs the service's own explanation.
+    let detail = detail.split_whitespace().collect::<Vec<_>>().join(" ");
+    let note = if detail.is_empty() || !matches!(status.as_u16(), 200 | 400 | 404 | 422) {
+        String::new()
     } else {
-        anyhow!("HTTP {} · {msg}", status.as_u16())
+        format!(
+            "（服务说明：{}）",
+            redact(&crate::model::short(&detail, 240))
+        )
+    };
+    if status.is_success() {
+        anyhow!("{msg}{note}")
+    } else {
+        anyhow!("HTTP {} · {msg}{note}", status.as_u16())
     }
 }
 
@@ -406,6 +522,40 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn empty_finish_reason_does_not_hide_the_real_one() -> Result<()> {
+        let (tx, _) = std::sync::mpsc::channel();
+        let mut c = Completion::default();
+        for p in [
+            json!({"choices":[{"delta":{"content":"ok"},"finish_reason":""}]}),
+            json!({"choices":[{"delta":{},"finish_reason":"stop"}]}),
+            json!({"choices":[{"delta":{"content":""},"finish_reason":""}],"usage":{"prompt_tokens":1,"completion_tokens":1}}),
+        ] {
+            c.feed(format!("data: {p}\n\n").as_bytes(), &tx)?;
+        }
+        c.feed(b"data: [DONE]\n\n", &tx)?;
+        c.validate()
+    }
+    #[test]
+    fn rejected_requests_carry_a_short_redacted_explanation() {
+        let payload = json!({"error":{"code":null,"type":"invalid_request_error",
+            "message":format!("bad field\n sk-sp-synthetic-key {}", "x".repeat(900))}});
+        assert_eq!(code_of(&payload), "invalid_request_error");
+        let text = remote_error(StatusCode::BAD_REQUEST, "", detail_of(&payload)).to_string();
+        assert!(text.contains("bad field") && !text.contains("synthetic"));
+        assert!(text.chars().count() < 400);
+        let hidden = remote_error(StatusCode::UNAUTHORIZED, "", detail_of(&payload)).to_string();
+        assert!(!hidden.contains("bad field"));
+    }
+    #[test]
+    fn retry_after_accepts_seconds_and_dates() {
+        let parse = |s: &str| retry_after(Some(&s.parse().unwrap()));
+        assert_eq!(parse("7"), Some(Duration::from_secs(7)));
+        let past = "Wed, 21 Oct 2015 07:28:00 GMT";
+        assert_eq!(parse(past), Some(Duration::ZERO));
+        assert_eq!(parse("soon"), None);
+        assert_eq!(retry_after(None), None);
+    }
+    #[test]
     fn interrupted_stream_cannot_authorize_tools() {
         let (tx, _) = std::sync::mpsc::channel();
         let mut c = Completion::default();
@@ -415,12 +565,12 @@ mod tests {
     #[test]
     fn quota_and_throttling_are_distinct() {
         assert!(
-            remote_error(StatusCode::TOO_MANY_REQUESTS, "insufficient_quota")
+            remote_error(StatusCode::TOO_MANY_REQUESTS, "insufficient_quota", "")
                 .to_string()
                 .contains("已用尽")
         );
         assert!(
-            remote_error(StatusCode::TOO_MANY_REQUESTS, "rate_limit_exceeded")
+            remote_error(StatusCode::TOO_MANY_REQUESTS, "rate_limit_exceeded", "")
                 .to_string()
                 .contains("频繁")
         );

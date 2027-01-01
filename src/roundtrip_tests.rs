@@ -350,6 +350,7 @@ async fn halt_case(reason: Halt) -> Result<()> {
         } else {
             3
         },
+        auto_retry: false,
         ..Default::default()
     };
     let (tx, events) = mpsc::channel();
@@ -454,6 +455,130 @@ async fn quota_rate_and_redirect_do_not_retry_or_leak_keys() -> Result<()> {
     for case in [Halt::Quota, Halt::Rate, Halt::Redirect] {
         halt_case(case).await?
     }
+    Ok(())
+}
+
+async fn refuse(mut stream: TcpStream, status: &str, code: &str, after: &str) -> Result<()> {
+    let body = json!({"error":{"code":code,"message":"try later"}}).to_string();
+    stream
+        .write_all(
+            format!(
+                "HTTP/1.1 {status}\r\n{after}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .await?;
+    stream.shutdown().await?;
+    Ok(())
+}
+
+/// A busy service in the middle of a tool loop must not lose the finished
+/// operations, run them twice or count refused requests.
+#[tokio::test]
+async fn busy_service_is_retried_without_repeating_operations() -> Result<()> {
+    let (api, listener) = fixture().await?;
+    let tmp = tempfile::tempdir()?;
+    let root = dunce::canonicalize(tmp.path())?;
+    let mut chat = Conversation::new(Some(root.clone()), "auto");
+    chat.messages.push(Message::new(Role::User, "创建文件"));
+    let prefs = Preferences {
+        mode: Mode::Yolo,
+        ..Default::default()
+    };
+    let (tx, events) = mpsc::channel();
+    let (_decide, replies) = unbounded_channel();
+    let server = async {
+        let (stream, _) = request(&listener).await?;
+        refuse(
+            stream,
+            "503 Service Unavailable",
+            "overloaded",
+            "Retry-After: 0\r\n",
+        )
+        .await?;
+        let (stream, _) = request(&listener).await?;
+        sse(
+            stream,
+            vec![json!({"tool_calls":[{"index":0,"id":"c","type":"function","function":{
+                "name":"create_file","arguments":json!({"path":"a.txt","content":"x"}).to_string()}}]})],
+            "tool_calls",
+            true,
+            true,
+        )
+        .await?;
+        let (stream, first) = request(&listener).await?;
+        refuse(
+            stream,
+            "429 Too Many Requests",
+            "rate_limit_exceeded",
+            "Retry-After: 1\r\n",
+        )
+        .await?;
+        let (stream, again) = request(&listener).await?;
+        assert_eq!(first, again);
+        assert!(again.to_string().contains("已创建 a.txt"));
+        sse(stream, vec![json!({"content":"完成"})], "stop", true, true).await
+    };
+    timeout(DEADLINE, async {
+        tokio::try_join!(turn(&api, &prefs, &chat, &tx, replies), server)
+    })
+    .await??;
+    let seen: Vec<_> = events.try_iter().collect();
+    let requests: u64 = seen
+        .iter()
+        .filter_map(|e| match e {
+            Event::Usage(u) => Some(u.requests),
+            _ => None,
+        })
+        .sum();
+    assert_eq!(requests, 2);
+    let tools = seen.iter().filter(|e| matches!(e, Event::Tool { .. }));
+    assert_eq!(tools.count(), 1);
+    assert!(
+        seen.iter()
+            .any(|e| matches!(e, Event::Status(s) if s.contains("后重试（1/3）")))
+    );
+    Ok(())
+}
+
+/// The final request asks for a summary, so the turn ends with an answer.
+#[tokio::test]
+async fn last_request_asks_for_a_summary() -> Result<()> {
+    let (api, listener) = fixture().await?;
+    let tmp = tempfile::tempdir()?;
+    let root = dunce::canonicalize(tmp.path())?;
+    std::fs::write(root.join("a.txt"), "x")?;
+    let mut chat = Conversation::new(Some(root), "auto");
+    chat.messages.push(Message::new(Role::User, "查看"));
+    let prefs = Preferences {
+        mode: Mode::AutoRead,
+        max_rounds: 2,
+        ..Default::default()
+    };
+    let (tx, _events) = mpsc::channel();
+    let (_decide, replies) = unbounded_channel();
+    let server = async {
+        let (stream, body) = request(&listener).await?;
+        assert!(!body.to_string().contains("last request of this turn"));
+        let call = json!({"tool_calls":[{"index":0,"id":"r","type":"function","function":{
+            "name":"read_file","arguments":"{\"path\":\"a.txt\"}"}}]});
+        sse(stream, vec![call], "tool_calls", true, true).await?;
+        let (stream, body) = request(&listener).await?;
+        let last = body["messages"].as_array().unwrap().last().unwrap();
+        assert_eq!(last["role"], "user");
+        assert!(
+            last["content"]
+                .as_str()
+                .unwrap()
+                .contains("last request of this turn")
+        );
+        sse(stream, vec![json!({"content":"小结"})], "stop", true, true).await
+    };
+    timeout(DEADLINE, async {
+        tokio::try_join!(turn(&api, &prefs, &chat, &tx, replies), server)
+    })
+    .await??;
     Ok(())
 }
 

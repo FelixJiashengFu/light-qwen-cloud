@@ -1,11 +1,19 @@
 //! Reviewed and YOLO commands execute with the current user's privileges.
 //! No credential is copied into the environment. A process group/job owns
 //! descendants and is dropped on timeout, cancellation or normal completion.
+use crate::access::redact;
 use anyhow::{Context, Result};
-use std::{path::Path, process::Stdio, time::Duration};
+use std::{
+    collections::VecDeque,
+    path::Path,
+    process::{ExitStatus, Stdio},
+    sync::Mutex,
+    time::Duration,
+};
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
     process::Command,
+    time::Instant,
 };
 
 #[cfg(windows)]
@@ -68,45 +76,144 @@ impl Drop for Group {
     }
 }
 
-async fn drain(mut stream: impl AsyncRead + Unpin) -> std::io::Result<String> {
-    const HEAD_MAX: usize = 12_000;
-    const TAIL_MAX: usize = 24_000;
-    let mut head = Vec::new();
-    let mut tail = std::collections::VecDeque::new();
-    let mut dropped = 0usize;
+const HEAD_MAX: usize = 12_000;
+const TAIL_MAX: usize = 24_000;
+/// Characters of combined output returned for one command. Stays below the
+/// tool result limit so that nothing is cut from the end a second time.
+const REPORT_MAX: usize = 22_000;
+/// How long to keep reading after the command itself has ended.
+const LINGER: Duration = Duration::from_secs(2);
+
+/// The start and the end of one output stream. Shared with the reader, so
+/// whatever arrived before a timeout is still available afterwards.
+#[derive(Default)]
+struct Capture {
+    head: Vec<u8>,
+    tail: VecDeque<u8>,
+    dropped: usize,
+}
+impl Capture {
+    fn push(&mut self, mut bytes: &[u8]) {
+        if self.head.len() < HEAD_MAX {
+            let take = bytes.len().min(HEAD_MAX - self.head.len());
+            self.head.extend_from_slice(&bytes[..take]);
+            bytes = &bytes[take..];
+        }
+        self.tail.extend(bytes);
+        let extra = self.tail.len().saturating_sub(TAIL_MAX);
+        self.tail.drain(..extra);
+        self.dropped += extra;
+    }
+    fn text(&self) -> String {
+        let mut head = self.head.clone();
+        let tail: Vec<u8> = self.tail.iter().copied().collect();
+        if self.dropped == 0 {
+            head.extend(tail);
+            return String::from_utf8_lossy(&head).into_owned();
+        }
+        // Cut at line breaks. Half a line could hold half a credential,
+        // which the redaction patterns would no longer recognize.
+        let head_end = head.iter().rposition(|&b| b == b'\n').unwrap_or(head.len());
+        let tail_start = tail.iter().position(|&b| b == b'\n').map_or(0, |i| i + 1);
+        let tail_start = if tail_start < tail.len() {
+            tail_start
+        } else {
+            0
+        };
+        let dropped = self.dropped + (head.len() - head_end) + tail_start;
+        format!(
+            "{}\n… [中间省略 {dropped} 字节，已保留首尾输出] …\n{}",
+            String::from_utf8_lossy(&head[..head_end]),
+            String::from_utf8_lossy(&tail[tail_start..])
+        )
+    }
+}
+
+async fn drain(mut stream: impl AsyncRead + Unpin, out: &Mutex<Capture>) -> std::io::Result<()> {
     let mut buf = [0u8; 8192];
     loop {
         let n = stream.read(&mut buf).await?;
         if n == 0 {
-            break;
+            return Ok(());
         }
-        let mut slice = &buf[..n];
-        if head.len() < HEAD_MAX {
-            let take = slice.len().min(HEAD_MAX - head.len());
-            head.extend_from_slice(&slice[..take]);
-            slice = &slice[take..];
-        }
-        if !slice.is_empty() {
-            for &b in slice {
-                if tail.len() == TAIL_MAX {
-                    tail.pop_front();
-                    dropped += 1;
-                }
-                tail.push_back(b);
-            }
-        }
+        out.lock().unwrap().push(&buf[..n]);
     }
-    if dropped == 0 {
-        head.extend(tail);
-        return Ok(String::from_utf8_lossy(&head).into_owned());
+}
+
+/// Shorten the middle and keep both ends. Compilers and test runners print
+/// their verdict last, so the end gets the larger share.
+pub(crate) fn clip(text: &str, max: usize) -> String {
+    let total = text.chars().count();
+    if total <= max {
+        return text.to_owned();
     }
-    let tail_bytes: Vec<u8> = tail.into_iter().collect();
-    Ok(format!(
-        "{}\n… [中间省略 {} 字节，已保留首尾输出] …\n{}",
-        String::from_utf8_lossy(&head),
-        dropped,
-        String::from_utf8_lossy(&tail_bytes)
-    ))
+    let at = |n: usize| text.char_indices().nth(n).map_or(text.len(), |(i, _)| i);
+    let head = &text[..at(max / 3)];
+    let tail = &text[at(total - (max - max / 3))..];
+    let head = head.rfind('\n').map_or(head, |i| &head[..i]);
+    let tail = match tail.find('\n') {
+        Some(i) if i + 1 < tail.len() => &tail[i + 1..],
+        _ => tail,
+    };
+    let omitted = total - head.chars().count() - tail.chars().count();
+    format!("{head}\n… [中间省略 {omitted} 个字符] …\n{tail}")
+}
+
+pub(crate) struct Finished {
+    /// None when the time limit stopped the command.
+    pub status: Option<ExitStatus>,
+    pub stdout: String,
+    pub stderr: String,
+    /// A background child still held the output when the command ended.
+    lingering: bool,
+}
+impl Finished {
+    pub fn success(&self) -> bool {
+        self.status.is_some_and(|s| s.success())
+    }
+}
+
+/// Text for the model, and a short remark for the operation title when the
+/// command did not succeed.
+pub(crate) struct Report {
+    pub text: String,
+    pub remark: Option<String>,
+}
+
+fn report(run: Finished, timeout_secs: u32) -> Report {
+    let (first, remark) = match run.status {
+        None => (
+            format!("命令超过 {timeout_secs} 秒，已停止。以下是停止前的输出，结果可能不完整。"),
+            Some("已超时".to_owned()),
+        ),
+        Some(s) => match s.code() {
+            Some(0) => ("退出码 0".to_owned(), None),
+            Some(n) => (format!("退出码 {n}"), Some(format!("退出码 {n}"))),
+            None => (format!("命令被系统终止：{s}"), Some("被终止".to_owned())),
+        },
+    };
+    let out = redact(run.stdout.trim_end());
+    let err = redact(run.stderr.trim_end());
+    let (o, e) = (out.chars().count(), err.chars().count());
+    let half = REPORT_MAX / 2;
+    let out = clip(&out, half.max(REPORT_MAX.saturating_sub(e)));
+    let err = clip(&err, half.max(REPORT_MAX.saturating_sub(o)));
+    let mut text = first;
+    if !out.is_empty() {
+        text.push('\n');
+        text.push_str(&out);
+    }
+    if !err.is_empty() {
+        text.push_str("\n[stderr]\n");
+        text.push_str(&err);
+    }
+    if out.is_empty() && err.is_empty() {
+        text.push_str("\n（没有输出）");
+    }
+    if run.lingering {
+        text.push_str("\n[命令启动的后台进程已随本次命令结束]");
+    }
+    Report { text, remark }
 }
 
 // Finder-started apps often inherit only the system PATH. Append common
@@ -142,77 +249,124 @@ fn mac_path(path: &std::ffi::OsStr, home: Option<&Path>) -> Result<std::ffi::OsS
     Ok(std::env::join_paths(paths)?)
 }
 
-pub async fn run_with_timeout(root: &Path, command: &str, timeout_secs: u32) -> Result<String> {
+/// Windows PowerShell reports 1 for every failed native program. Return the
+/// program's own code. Redirected stderr text alone is not a failure.
+#[cfg(windows)]
+const PS_EXIT: &str = "if($?){exit 0};if($LASTEXITCODE){exit $LASTEXITCODE};if($null -ne $LASTEXITCODE -and $Error.Count -and \"$($Error[0].FullyQualifiedErrorId)\" -like 'NativeCommandError*'){exit 0};exit 1";
+
+pub(crate) async fn run_shell(root: &Path, command: &str, timeout_secs: u32) -> Result<Report> {
+    let timeout_secs = timeout_secs.clamp(30, 600);
+    let run = collect(
+        root,
+        shell(command)?,
+        Duration::from_secs(timeout_secs as u64),
+    )
+    .await?;
+    Ok(report(run, timeout_secs))
+}
+
+fn shell(command: &str) -> Result<Command> {
     #[cfg(windows)]
-    let process = {
+    {
         let sys = std::env::var_os("SystemRoot").context("Windows 系统路径不可用。")?;
         let mut p =
             Command::new(Path::new(&sys).join(r"System32\WindowsPowerShell\v1.0\powershell.exe"));
-        p.creation_flags(0x08000000);
         p.args([
             "-NoLogo",
             "-NoProfile",
             "-NonInteractive",
+            "-OutputFormat",
+            "Text",
             "-Command",
             &format!(
-                "[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false);\n{command}"
+                "[Console]::OutputEncoding=$OutputEncoding=[System.Text.UTF8Encoding]::new($false);$ProgressPreference='SilentlyContinue';\n{command}\n{PS_EXIT}"
             ),
         ]);
-        p
-    };
+        Ok(p)
+    }
     #[cfg(unix)]
-    let process = {
+    {
         let mut p = Command::new("/bin/sh");
-        p.process_group(0);
         p.args(["-c", command]);
-        p
-    };
-    collect(root, process, timeout_secs.clamp(30, 600)).await
+        Ok(p)
+    }
 }
 
+/// Run one program directly, without a shell.
 pub(crate) async fn run_program(
     root: &Path,
     program: &str,
-    args: &[&str],
-    timeout_secs: u32,
-) -> Result<String> {
+    args: &[String],
+    env: &[(&str, &str)],
+    limit: Duration,
+) -> Result<Finished> {
     let mut p = Command::new(program);
-    #[cfg(windows)]
-    p.creation_flags(0x08000000);
-    #[cfg(unix)]
-    p.process_group(0);
     p.args(args);
-    collect(root, p, timeout_secs.clamp(1, 60)).await
+    inherit_env(&mut p)?;
+    for (k, v) in env {
+        p.env(k, v);
+    }
+    spawn(root, p, limit).await
 }
 
-async fn collect(root: &Path, mut process: Command, timeout_secs: u32) -> Result<String> {
+/// Only these variables reach a command. Anything that looks like a token,
+/// proxy login or cloud profile stays in this process.
+const ENV_NAMES: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TZ",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "USERPROFILE",
+    "USERNAME",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "PUBLIC",
+    "ALLUSERSPROFILE",
+    "SYSTEMDRIVE",
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PROGRAMDATA",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "PROGRAMW6432",
+    "COMMONPROGRAMFILES",
+    "COMMONPROGRAMFILES(X86)",
+    "COMMONPROGRAMW6432",
+    "NUMBER_OF_PROCESSORS",
+    "PROCESSOR_ARCHITECTURE",
+    "OS",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "RUSTUP_TOOLCHAIN",
+    "JAVA_HOME",
+    "GOPATH",
+    "GOROOT",
+    "VIRTUAL_ENV",
+    "CONDA_PREFIX",
+    "DOTNET_ROOT",
+    "ANDROID_HOME",
+    "NVM_HOME",
+    "NVM_SYMLINK",
+    "NVM_DIR",
+    "PNPM_HOME",
+    "VCPKG_ROOT",
+];
+
+fn inherit_env(process: &mut Command) -> Result<()> {
     process.env_clear();
-    for name in [
-        "PATH",
-        "HOME",
-        "USERPROFILE",
-        "USER",
-        "USERNAME",
-        "LANG",
-        "LC_ALL",
-        "TEMP",
-        "TMP",
-        "TMPDIR",
-        "SYSTEMROOT",
-        "WINDIR",
-        "COMSPEC",
-        "PATHEXT",
-        "APPDATA",
-        "LOCALAPPDATA",
-        "PROGRAMFILES",
-        "PROGRAMFILES(X86)",
-        "PROGRAMDATA",
-        "NUMBER_OF_PROCESSORS",
-        "PROCESSOR_ARCHITECTURE",
-        "OS",
-        "CARGO_HOME",
-        "RUSTUP_HOME",
-    ] {
+    for name in ENV_NAMES {
         if let Some(v) = std::env::var_os(name) {
             process.env(name, v);
         }
@@ -225,6 +379,20 @@ async fn collect(root: &Path, mut process: Command, timeout_secs: u32) -> Result
             std::env::var_os("HOME").as_deref().map(Path::new),
         )?,
     );
+    Ok(())
+}
+
+async fn collect(root: &Path, mut process: Command, limit: Duration) -> Result<Finished> {
+    inherit_env(&mut process)?;
+    spawn(root, process, limit).await
+}
+
+async fn spawn(root: &Path, mut process: Command, limit: Duration) -> Result<Finished> {
+    #[cfg(windows)]
+    process.creation_flags(0x08000000);
+    #[cfg(unix)]
+    process.process_group(0);
+    let deadline = Instant::now() + limit;
     let mut child = process
         .current_dir(root)
         .stdin(Stdio::null())
@@ -234,25 +402,48 @@ async fn collect(root: &Path, mut process: Command, timeout_secs: u32) -> Result
         .spawn()
         .context("无法启动本机命令。")?;
     #[cfg(windows)]
-    let _job = windows_job::Job::new(&child).context("无法建立命令进程组，已停止。")?;
+    let group = windows_job::Job::new(&child).context("无法建立命令进程组，已停止。")?;
     #[cfg(unix)]
-    let _group = Group(child.id().context("无法读取进程号。")? as i32);
+    let group = Group(child.id().context("无法读取进程号。")? as i32);
     let stdout = child.stdout.take().context("标准输出不可用")?;
     let stderr = child.stderr.take().context("错误输出不可用")?;
-    let (status, out, err) =
-        tokio::time::timeout(Duration::from_secs(timeout_secs as u64), async {
-            tokio::try_join!(child.wait(), drain(stdout), drain(stderr))
-        })
-        .await
-        .with_context(|| format!("命令超过 {timeout_secs} 秒，已停止。"))??;
-    Ok(format!(
-        "退出状态 {status}\n{out}{}",
-        if err.is_empty() {
-            String::new()
-        } else {
-            format!("\n[stderr]\n{err}")
+    let (out, err) = (
+        Mutex::new(Capture::default()),
+        Mutex::new(Capture::default()),
+    );
+    let mut lingering = false;
+    let status = {
+        let readers = async { tokio::try_join!(drain(stdout, &out), drain(stderr, &err)) };
+        tokio::pin!(readers);
+        let mut closed = false;
+        let status = loop {
+            tokio::select! {
+                status = child.wait() => break Some(status?),
+                read = &mut readers, if !closed => {
+                    read?;
+                    closed = true;
+                }
+                _ = tokio::time::sleep_until(deadline) => break None,
+            }
+        };
+        if !closed {
+            // A server or watcher left in the background keeps the pipes open.
+            // Do not wait for it until the time limit.
+            let wait = LINGER.min(deadline.saturating_duration_since(Instant::now()));
+            lingering = status.is_some() && tokio::time::timeout(wait, &mut readers).await.is_err();
+            if status.is_none() || lingering {
+                drop(group);
+                let _ = tokio::time::timeout(Duration::from_millis(500), &mut readers).await;
+            }
         }
-    ))
+        status
+    };
+    Ok(Finished {
+        status,
+        stdout: out.into_inner().unwrap().text(),
+        stderr: err.into_inner().unwrap().text(),
+        lingering,
+    })
 }
 
 #[cfg(test)]
@@ -288,16 +479,50 @@ mod tests {
         Ok(())
     }
     #[tokio::test]
-    async fn drain_preserves_head_and_tail_on_large_output() -> Result<()> {
+    async fn large_output_keeps_its_head_and_its_verdict() -> Result<()> {
         let mut raw = Vec::with_capacity(50_000);
         raw.extend_from_slice(b"HEAD_MARKER_START\n");
         raw.extend(std::iter::repeat_n(b'x', 49_000));
         raw.extend_from_slice(b"\nTAIL_MARKER_ERROR");
-        let text = drain(std::io::Cursor::new(raw)).await?;
+        let out = Mutex::new(Capture::default());
+        drain(std::io::Cursor::new(raw), &out).await?;
+        let text = out.into_inner().unwrap().text();
         assert!(text.starts_with("HEAD_MARKER_START\n"));
         assert!(text.ends_with("\nTAIL_MARKER_ERROR"));
         assert!(text.contains("中间省略"));
         Ok(())
+    }
+    #[test]
+    fn report_never_drops_the_end_or_stderr() {
+        let run = |stdout: String, stderr: String| {
+            let text = report(
+                Finished {
+                    status: None,
+                    stdout,
+                    stderr,
+                    lingering: false,
+                },
+                30,
+            )
+            .text;
+            assert!(text.chars().count() < crate::actions::MAX_TOOL_RESULT);
+            text
+        };
+        let long = (0..4000)
+            .map(|i| format!("第 {i} 行\n"))
+            .collect::<String>();
+        let text = run(
+            format!("{long}test result: FAILED"),
+            "error: 测试失败".into(),
+        );
+        assert!(text.contains("第 0 行") && text.contains("test result: FAILED"));
+        assert!(text.ends_with("[stderr]\nerror: 测试失败"));
+        let text = run(format!("{long}OUT_END"), format!("{long}ERR_END"));
+        assert!(text.contains("OUT_END") && text.ends_with("ERR_END"));
+        let text = run("ok".into(), format!("{long}ERR_END"));
+        assert!(text.contains("\nok\n") && text.ends_with("ERR_END"));
+        let text = run("a sk-sp-synthetic-output b".into(), String::new());
+        assert!(!text.contains("synthetic"));
     }
     /// Exercise job setup and both pipes independently of PowerShell startup.
     #[cfg(windows)]
@@ -306,13 +531,11 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let root = std::env::var_os("SystemRoot").context("no system directory")?;
         let mut cmd = Command::new(Path::new(&root).join(r"System32\cmd.exe"));
-        cmd.creation_flags(0x08000000)
-            .args(["/D", "/C"])
+        cmd.args(["/D", "/C"])
             .raw_arg("echo test-stdout & echo test-stderr 1>&2");
-        let out = collect(dir.path(), cmd, 30).await?;
-        assert!(
-            out.contains("test-stdout") && out.contains("[stderr]") && out.contains("test-stderr")
-        );
+        let out = collect(dir.path(), cmd, Duration::from_secs(30)).await?;
+        assert!(out.success());
+        assert!(out.stdout.contains("test-stdout") && out.stderr.contains("test-stderr"));
         Ok(())
     }
 
@@ -324,8 +547,75 @@ mod tests {
         } else {
             "echo test_中; echo example >&2"
         };
-        let v = run_with_timeout(d.path(), cmd, 120).await?;
-        assert!(v.contains("test_中") && v.contains("example"));
+        let v = run_shell(d.path(), cmd, 120).await?;
+        assert!(v.remark.is_none() && v.text.starts_with("退出码 0\n"));
+        assert!(v.text.contains("test_中") && v.text.contains("example"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn native_exit_codes_reach_the_report() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let cases: &[(&str, i32)] = if cfg!(windows) {
+            &[
+                ("cmd /c exit 7", 7),
+                ("cmd /c exit 7 # trailing comment", 7),
+                ("cmd /c exit 3; Write-Output ok", 0),
+                ("Get-Item .\\missing-file", 1),
+                ("cmd /c 'echo notice 1>&2' 2>&1", 0),
+                ("exit 5", 5),
+            ]
+        } else {
+            &[
+                ("exit 7", 7),
+                ("false; echo ok", 0),
+                ("cat missing-file", 1),
+            ]
+        };
+        for (cmd, code) in cases {
+            let v = run_shell(d.path(), cmd, 60).await?;
+            assert!(
+                v.text.starts_with(&format!("退出码 {code}\n")),
+                "{cmd} returned {}",
+                v.text
+            );
+            assert_eq!(v.remark.is_none(), *code == 0);
+            assert!(!v.text.contains("CLIXML"));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_timeout_keeps_partial_output_and_ends_the_process_tree() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let cmd = if cfg!(windows) {
+            "Write-Output 'BEFORE_TIMEOUT'; cmd /c 'ping -n 30 127.0.0.1 >nul & echo late>late.txt'"
+        } else {
+            "echo BEFORE_TIMEOUT; (sleep 30; echo late > late.txt)"
+        };
+        let start = std::time::Instant::now();
+        let run = collect(d.path(), shell(cmd)?, Duration::from_secs(6)).await?;
+        assert!(run.status.is_none() && start.elapsed() < Duration::from_secs(12));
+        let v = report(run, 6);
+        assert!(v.text.contains("BEFORE_TIMEOUT") && v.text.contains("已停止"));
+        assert_eq!(v.remark.as_deref(), Some("已超时"));
+        assert!(!d.path().join("late.txt").exists());
+        Ok(())
+    }
+
+    /// A dev server left behind must not hold the turn until the time limit.
+    #[tokio::test]
+    async fn background_children_do_not_stall_a_finished_command() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let cmd = if cfg!(windows) {
+            "Write-Output 'STARTED'; Start-Process -NoNewWindow ping -ArgumentList '-n','40','127.0.0.1'"
+        } else {
+            "echo STARTED; sleep 40 &"
+        };
+        let start = std::time::Instant::now();
+        let run = collect(d.path(), shell(cmd)?, Duration::from_secs(35)).await?;
+        assert!(start.elapsed() < Duration::from_secs(20));
+        assert!(run.success() && run.stdout.contains("STARTED"));
         Ok(())
     }
 }

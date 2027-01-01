@@ -56,6 +56,8 @@ pub struct Desktop {
     drafts: std::collections::HashMap<Uuid, String>,
     filter: String,
     quick_file_query: String,
+    /// Files matching the query they were listed for.
+    quick_files: Option<(String, Vec<String>)>,
     navigation: transcript::Navigation,
     search: session::Search,
     selection: Option<excerpt::Selection>,
@@ -104,6 +106,7 @@ impl Desktop {
             drafts: Default::default(),
             filter: String::new(),
             quick_file_query: String::new(),
+            quick_files: None,
             navigation: Default::default(),
             search: Default::default(),
             selection: None,
@@ -176,6 +179,7 @@ impl Desktop {
         }
         if kind == Overlay::QuickFile {
             self.quick_file_query.clear();
+            self.quick_files = None;
         }
         if kind == Overlay::Context {
             self.scope_edit = self.app.chat.scope;

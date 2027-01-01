@@ -2,7 +2,8 @@
 //! socket. The main chat can only propose a draft, never submit a turn.
 use crate::{
     access::{has_plan_key, redact},
-    actions::{excerpt::Excerpt, git_diff_text, list_project_files},
+    actions::{excerpt::Excerpt, list_project_files},
+    cloud::scrub_error,
     controller::Controller,
     model::{HistoryScope, MODELS, Mode, Role, Thinking, now, short},
 };
@@ -146,6 +147,7 @@ impl Panel {
                 "commandTimeoutSecs".into(),
                 json!(app.prefs.command_timeout_secs),
             );
+            map.insert("autoRetry".into(), json!(app.prefs.auto_retry));
             map.insert("maxRounds".into(), json!(app.prefs.max_rounds));
             map.insert("maxOutput".into(), json!(app.prefs.max_output));
             map.insert("tokenStop".into(), json!(app.prefs.token_stop));
@@ -385,11 +387,12 @@ impl Panel {
                     .project
                     .as_deref()
                     .context("请先选择项目文件夹。")?;
-                let git = crate::actions::git_summary(project);
+                let git = crate::git::summary(project);
                 let diff_path = v["path"].as_str();
                 let staged = v["staged"].as_bool().unwrap_or(false);
                 let diff = if git.is_some() {
-                    git_diff_text(project, diff_path, staged).unwrap_or_default()
+                    crate::git::diff_text(project, diff_path, staged)
+                        .unwrap_or_else(|e| format!("（{}）", scrub_error(&e)))
                 } else {
                     String::new()
                 };
@@ -439,6 +442,9 @@ impl Panel {
                 if let Some(n) = v.get("commandTimeoutSecs").and_then(Value::as_u64) {
                     p.command_timeout_secs = n.min(u32::MAX as u64) as u32;
                 }
+                if let Some(b) = v.get("autoRetry").and_then(Value::as_bool) {
+                    p.auto_retry = b;
+                }
                 if let Some(b) = v.get("loadProjectInstructions").and_then(Value::as_bool) {
                     p.load_project_instructions = b;
                 }
@@ -485,7 +491,7 @@ impl Panel {
                     .resume(Uuid::parse_str(get("conversationId")?)?)?;
                 self.clear_sharing();
             }
-            "send" => {
+            "send" | "retry" => {
                 // A second window may have changed permissions on the same chat.
                 let mode = self.controller.prefs.mode;
                 if let Some(scope) = v.get("expectedScope") {
@@ -506,8 +512,12 @@ impl Panel {
                         "对话或设置已更新，请核对模型与当前消息后再发送。"
                     );
                 }
-                self.controller.send(get("text")?)?;
-                self.editor_drafts.remove(&self.controller.chat.id);
+                if action == "retry" {
+                    self.controller.retry_last()?;
+                } else {
+                    self.controller.send(get("text")?)?;
+                    self.editor_drafts.remove(&self.controller.chat.id);
+                }
             }
             "undo_edit" => {
                 ensure!(v["confirmed"] == true, "请确认撤销这次修改。");
@@ -886,14 +896,13 @@ mod tests {
         })))?;
         assert_eq!(cfg["snapshot"]["mode"], "AutoRead");
         assert_eq!(cfg["snapshot"]["commandTimeoutSecs"], 240);
-        // Key persistence rejected when Access cannot persist.
-        assert!(
-            panel
-                .handle(&bind(
-                    json!({"action":"key","value":"sk-sp-test-only-1234","save":true})
-                ))
-                .is_err()
-        );
+        // Saving is refused only where the system offers no protected storage.
+        let can_persist = panel.controller.access.can_persist();
+        let saved = panel.handle(&bind(
+            json!({"action":"key","value":"sk-sp-test-only-1234","save":true}),
+        ));
+        assert_eq!(saved.is_ok(), can_persist);
+        panel.handle(&bind(json!({"action":"key","value":"","save":false})))?;
         // File browse / preview / excerpt.
         let files = panel.handle(&bind(json!({"action":"browse_files","query":"*.rs"})))?;
         assert!(
@@ -946,14 +955,14 @@ mod tests {
             "replace_text",
             &json!({"path":"sample.rs","before":"fn a()","after":"fn a1()"}).to_string(),
         )?;
-        let (_, r1) = p1.execute("").await?;
+        let r1 = p1.execute("", 60).await?.undo;
         let p2 = Proposal::new(
             Mode::Review,
             &root,
             "replace_text",
             &json!({"path":"sample.rs","before":"fn b()","after":"fn b1()"}).to_string(),
         )?;
-        let (_, r2) = p2.execute("").await?;
+        let r2 = p2.execute("", 60).await?.undo;
         let r1 = r1.unwrap();
         let r2 = r2.unwrap();
         let id1 = r1.preview.id;

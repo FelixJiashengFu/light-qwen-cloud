@@ -132,8 +132,13 @@ impl Desktop {
                 true,
                 c.ink,
             );
-            let sub_meta = if let Some(git) =
-                path.and_then(|p| light_qwen_cloud::actions::git_summary(p))
+            // Read from a background query. Starting Git here would block
+            // every frame.
+            let git = self.app.git_summary();
+            if self.app.git_loading() {
+                ui.ctx().request_repaint_after(Duration::from_millis(150));
+            }
+            let sub_meta = if let Some(git) = git
                 && !git.branch.is_empty()
             {
                 let dirty_mark = if git.dirty { " *" } else { "" };

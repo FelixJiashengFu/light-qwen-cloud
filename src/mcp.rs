@@ -17,10 +17,9 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
-use std::{
-    path::{Path, PathBuf},
-    process::{Command, Stdio},
-};
+use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
+use std::process::{Command, Stdio};
 
 pub const APP_URI: &str = "ui://light-qwen-cloud/app.html";
 pub const APP_MIME: &str = "text/html;profile=mcp-app";
@@ -402,7 +401,7 @@ impl McpServer {
                     .and_then(Path::to_str)
                     .unwrap_or("")
                     .to_owned();
-                let git = app.git_summary();
+                let git = app.chat.project.as_deref().and_then(crate::git::summary);
                 let sc = json!({
                     "project": project,
                     "configured": app.access.configured(),
