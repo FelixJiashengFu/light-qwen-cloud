@@ -201,6 +201,49 @@ pub(super) fn configure(app: &mut Desktop, ctx: &Context) {
                 can_run: !question,
             });
         }
+        if name.starts_with("template") {
+            for (title, text) in [
+                (
+                    "代码审查",
+                    "检查这次改动的正确性、边界情况和测试覆盖，按严重程度列出问题。",
+                ),
+                ("补充测试", "为当前模块补充最小的单元测试，说明如何运行。"),
+                (
+                    "整理提交说明",
+                    "根据当前 Git 改动写一段提交说明，第一行不超过 60 个字符。",
+                ),
+            ] {
+                app.app.set_template(None, title, text).unwrap();
+            }
+            app.draft = "先看 src/energy.rs 里的换算。".into();
+            app.open(Overlay::Templates);
+            if name.contains("edit") {
+                app.edit_first_template();
+            }
+        }
+        if name.starts_with("quick") {
+            let root = dunce::canonicalize(&app.app.store.root).unwrap();
+            for file in [
+                "Cargo.toml",
+                "README.md",
+                "src/main.rs",
+                "src/energy.rs",
+                "src/energy/export.rs",
+                "src/energy/units.rs",
+                "src/orbital/basis.rs",
+                "tests/energy.rs",
+                "scripts/plot_energy.py",
+            ] {
+                let file = root.join("project").join(file);
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(file, "\n").unwrap();
+            }
+            let root = root.join("project");
+            app.app.chat.project = Some(root.clone());
+            app.finder.start(&root, ctx);
+            app.open(Overlay::QuickFile);
+            app.finder.demo("energy");
+        }
         if name.starts_with("link") {
             app.app.chat.messages.push(Message::new(
                 light_qwen_cloud::model::Role::Assistant,

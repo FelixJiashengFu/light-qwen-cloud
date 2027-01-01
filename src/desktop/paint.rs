@@ -332,6 +332,7 @@ pub enum Glyph {
     Clock,
     Refresh,
     Branch,
+    Template,
 }
 pub fn symbol(p: &Painter, g: Glyph, at: Pos2, size: f32, col: Color32) {
     let k = size / 24.;
@@ -557,6 +558,12 @@ pub fn symbol(p: &Painter, g: Glyph, at: Pos2, size: f32, col: Color32) {
             square(2., 4., 20., 16.);
             path(&[(6., 9.), (9., 12.), (6., 15.)]);
             path(&[(12., 15.), (17., 15.)])
+        }
+        Template => {
+            square(4., 3., 16., 18.);
+            path(&[(8., 8.), (16., 8.)]);
+            path(&[(8., 12.), (16., 12.)]);
+            path(&[(8., 16.), (13., 16.)])
         }
         Book => path(&[
             (12., 6.),

@@ -10,21 +10,15 @@ pub(super) struct Selection {
 
 impl Desktop {
     pub(super) fn choose_file(&mut self) {
-        let Some(project) = self.app.chat.project.as_ref() else {
+        if self.app.chat.project.is_none() {
             self.hint("请先选择项目文件夹。");
             return;
-        };
+        }
         if self.app.prefs.mode == Mode::Chat || self.busy() {
             self.hint("请在空闲时选择支持项目文件的模式。");
             return;
         }
-        if let Some(file) = rfd::FileDialog::new()
-            .set_title("引用项目内的文本文件")
-            .set_directory(project)
-            .pick_file()
-        {
-            self.preview_file(&file);
-        }
+        self.ask_path(picker::Ask::File);
     }
 
     pub(super) fn preview_file(&mut self, file: &Path) {

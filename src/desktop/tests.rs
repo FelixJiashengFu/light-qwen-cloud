@@ -360,6 +360,13 @@ impl Screen {
             .find(|(s, _)| s == label)
             .map(|(_, p)| *p)
     }
+    fn trust(&mut self, name: &str) -> std::path::PathBuf {
+        let path = self.temp.path().join(name);
+        std::fs::create_dir_all(&path).unwrap();
+        self.app.select_project(&path);
+        self.frames();
+        self.app.app.chat.project.clone().unwrap()
+    }
     fn scroll(&mut self, at: Pos2, by: f32) {
         self.frame(vec![
             GuiEvent::PointerMoved(at),
@@ -1076,4 +1083,216 @@ fn a_screen_reader_finds_the_controls_by_name() {
     screen.app.problem(Topic::Other, "测试错误");
     screen.frames();
     assert!(screen.node(Role::Alert, "测试错误").is_some());
+}
+
+#[test]
+fn file_dialogs_answer_to_the_conversation_that_asked() {
+    use light_qwen_cloud::model::Role;
+    let mut screen = Screen::new(1140., 788.);
+    let first = screen.temp.path().join("第一个项目");
+    std::fs::create_dir(&first).unwrap();
+    std::fs::write(first.join("说明.txt"), "一\n二\n").unwrap();
+    screen.focus_draft();
+    screen.write("先写一句");
+    screen.shortcut(Key::O);
+    assert!(screen.app.picker_wanted());
+    // A second request waits for the first one.
+    screen.app.pick_project();
+    screen.frames();
+    assert!(screen.shown("请先完成已打开的文件选择窗口。"));
+    screen.app.answer_picker(&first);
+    screen.frames();
+    let root = screen.app.app.chat.project.clone().unwrap();
+    assert_eq!(screen.app.draft, "先写一句");
+
+    screen.app.choose_file();
+    screen.app.answer_picker(&root.join("说明.txt"));
+    screen.frames();
+    assert!(screen.app.overlay == Some(Overlay::File) && screen.shown("说明.txt"));
+    screen.app.close();
+    // The conversation changed while the dialog was open.
+    screen.app.choose_file();
+    screen.app.change(Controller::new_chat);
+    screen.app.answer_picker(&root.join("说明.txt"));
+    screen.frames();
+    assert!(screen.app.overlay.is_none());
+    assert!(screen.shown("对话已切换，请重新选择要引用的文件。"));
+
+    // Exporting works during a turn and writes what was asked for.
+    screen.say(Role::User, "导出这一句");
+    screen.app.staged = Some(Vec::new());
+    screen.app.export(screen.app.app.chat.id);
+    screen.say(Role::Assistant, "之后的回复");
+    let file = screen.temp.path().join("记录.md");
+    std::fs::write(&file, "旧内容").unwrap();
+    screen.app.answer_picker(&file);
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(text.contains("导出这一句") && !text.contains("之后的回复"));
+    assert!(!text.contains("旧内容"));
+    screen.app.staged = None;
+
+    // YOLO still asks after the project was chosen.
+    screen.app.change(Controller::detach_project);
+    screen.app.open(Overlay::Yolo(screen.app.app.chat.id));
+    screen.frames();
+    screen.click("选择项目文件夹");
+    screen.app.answer_picker(&root);
+    screen.frames();
+    assert!(screen.app.overlay == Some(Overlay::Yolo(screen.app.app.chat.id)));
+    assert!(screen.app.app.prefs.mode != Mode::Yolo);
+}
+
+#[test]
+fn quick_open_lists_once_and_is_driven_from_the_keyboard() {
+    let mut screen = Screen::new(1140., 788.);
+    let root = screen.trust("项目");
+    std::fs::create_dir_all(root.join("src/energy")).unwrap();
+    for file in [
+        "src/energy/notes.md",
+        "src/lib.rs",
+        "docs-energy.md",
+        "energy.rs",
+    ] {
+        std::fs::write(root.join(file), "内容\n").unwrap();
+    }
+    for n in 0..60 {
+        std::fs::write(root.join(format!("z{n:02}.csv")), "1\n").unwrap();
+    }
+    let ready = |screen: &mut Screen| {
+        for _ in 0..500 {
+            if screen.app.finder.ready() {
+                screen.frames();
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            screen.frame(vec![]);
+        }
+        panic!("the project was not listed");
+    };
+    screen.shortcut(Key::P);
+    ready(&mut screen);
+    assert!(screen.shown("匹配 64 个，共 64 个文件"));
+    // Enter opens the selected file, which starts with the best name match.
+    screen.write("energy");
+    screen.frames();
+    assert!(screen.shown("匹配 3 个，共 64 个文件"));
+    screen.press(Key::Enter, Modifiers::NONE);
+    assert!(screen.app.overlay == Some(Overlay::File) && screen.shown("energy.rs"));
+    screen.app.close();
+    screen.frames();
+    // The arrow keys move the selection and keep it in view.
+    screen.shortcut(Key::P);
+    screen.write("*.csv");
+    for _ in 0..40 {
+        screen.press(Key::ArrowDown, Modifiers::NONE);
+    }
+    assert!(screen.shown("z40.csv") && !screen.shown("z00.csv"));
+    // Enter that confirms an input method does not open anything.
+    screen.frame(vec![GuiEvent::Ime(ImeEvent::Preedit {
+        text: "ce".into(),
+        active_range_chars: None,
+    })]);
+    let enter = |pressed| GuiEvent::Key {
+        key: Key::Enter,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    screen.frame(vec![
+        GuiEvent::Ime(ImeEvent::Commit(String::new())),
+        enter(true),
+    ]);
+    screen.frame(vec![enter(false)]);
+    assert!(screen.app.overlay == Some(Overlay::QuickFile));
+    screen.press(Key::Enter, Modifiers::NONE);
+    assert!(screen.app.overlay == Some(Overlay::File) && screen.shown("z40.csv"));
+    screen.app.close();
+    // A folder that went away is reported, not shown as an empty project.
+    std::fs::remove_dir_all(&root).unwrap();
+    screen.shortcut(Key::P);
+    ready(&mut screen);
+    assert!(screen.has_text("未能读取项目文件。"));
+}
+
+#[test]
+fn unsaved_settings_survive_escape() {
+    let mut screen = Screen::new(1140., 788.);
+    let show = |screen: &mut Screen| {
+        screen.app.open(Overlay::Settings);
+        screen.frames();
+        screen.scroll(pos2(570., 400.), -2000.);
+    };
+    show(&mut screen);
+    screen.click("例如：优先使用简洁中文回复，改动后说明验证命令。");
+    screen.write("先运行测试");
+    screen.press(Key::Escape, Modifiers::NONE);
+    screen.press(Key::Escape, Modifiers::NONE);
+    assert!(screen.app.overlay.is_none());
+    assert!(screen.has_text("自定义指令还没有保存"));
+    assert!(screen.app.app.prefs.custom_instructions.is_empty());
+    show(&mut screen);
+    assert!(screen.shown("先运行测试") && screen.shown("有未保存的修改"));
+    screen.click("保存自定义指令");
+    assert_eq!(screen.app.app.prefs.custom_instructions, "先运行测试");
+    // The timeout is stored once, when the value is settled.
+    screen.app.open(Overlay::Settings);
+    screen.frames();
+    let file = screen.temp.path().join("app/settings.json");
+    let before = std::fs::read(&file).unwrap();
+    screen.frames();
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+    screen.app.prefs.command_timeout_secs = 90;
+    screen.app.close();
+    assert_eq!(screen.app.app.prefs.command_timeout_secs, 90);
+    assert_ne!(std::fs::read(&file).unwrap(), before);
+}
+
+#[test]
+fn templates_are_managed_here_and_only_change_the_draft() {
+    let mut screen = Screen::new(1140., 788.);
+    screen.focus_draft();
+    screen.write("检查 energy.rs");
+    screen.shortcut(Key::T);
+    screen.click("把当前草稿存为模板");
+    screen.click("保存模板");
+    assert!(screen.shown("模板名称和内容不能为空。"));
+    screen.click("名称，例如：代码审查");
+    screen.write("审查");
+    // Esc keeps what was written.
+    screen.press(Key::Escape, Modifiers::NONE);
+    screen.press(Key::Escape, Modifiers::NONE);
+    assert!(screen.app.overlay.is_none() && screen.app.app.prefs.templates.is_empty());
+    screen.shortcut(Key::T);
+    screen.frames();
+    assert!(screen.shown("审查"));
+    screen.click("保存模板");
+    let saved = screen.app.app.prefs.templates.clone();
+    assert_eq!(
+        (saved[0].name.as_str(), saved[0].text.as_str()),
+        ("审查", "检查 energy.rs")
+    );
+    screen.app.close();
+    screen.app.draft = "上文".into();
+    screen.shortcut(Key::T);
+    screen.click("审查");
+    assert!(screen.app.overlay.is_none());
+    assert_eq!(screen.app.draft, "上文\n\n检查 energy.rs");
+    assert!(screen.app.app.chat.messages.is_empty());
+    // Typing continues after the inserted text.
+    screen.write("。");
+    assert!(screen.app.draft.contains('。'));
+    // Deleting asks first.
+    let mut restarted = screen.restart();
+    let screen = &mut restarted;
+    screen.app.templates_remove(&saved[0].id);
+    screen.app.open(Overlay::Templates);
+    screen.app.templates_remove(&saved[0].id);
+    screen.frames();
+    screen.click("保留");
+    assert_eq!(screen.app.app.prefs.templates.len(), 1);
+    screen.app.templates_remove(&saved[0].id);
+    screen.frames();
+    screen.click("删除");
+    assert!(screen.app.app.prefs.templates.is_empty());
 }
