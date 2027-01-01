@@ -37,7 +37,7 @@
 | browse_files | 可选 `query`（256 字节内）、`limit`（1 到 500） | 按文件名或通配符列出项目内的文本文件，返回 `files`。 |
 | file_preview | `path`，可选 `first`、`last` | 预览一段原文，至多 500 行，返回 `path`、`totalLines`、`first`、`last`、`content`。 |
 | file_excerpt | `path`，可选 `first`、`last`、`draft` | 生成带文件名和行号的引用文本，返回 `text`。不会发送任务。 |
-| git_status | 可选 `path`、`staged` | 返回 `git` 摘要与 `diff` 文本。不在仓库中时 `git` 为 null。 |
+| git_status | 可选 `path`、`staged` | 返回 `git` 摘要与 `diff` 文本。不在仓库中或 Git 查询失败时 `git` 为 null。 |
 | save_draft | `text`（64 KiB 内） | 按会话在助手内存中保存未发送的草稿，只返回 `{"ok":true}`，不改变版本。空文本清除，含密钥时不保存。发送成功后自动清除，助手退出后失效。 |
 | template_save / template_delete | `name`、`text`（8 KiB 内）、可选 `id` / `id` | 新增、修改或删除提示模板。 |
 | new | 无 | 当前项目新建会话。 |
@@ -62,7 +62,7 @@ v0.4.0 快照新增字段：`projects`、`canPersistKey`、`thinkingByModel`、`
 
 v0.5.0 快照新增 `autoRetry`。Harness 侧栏开始使用上述字段和对应动作。`savedDraft` 是当前会话保存的草稿，仅在侧栏首次打开该会话时填入输入框。`git` 来自后台查询，任务进行中为 null。`lastPrompt` 为最近一条问题，至多 4,000 个字符，可供 retry 前核对。
 
-宿主只把固定名单内的环境变量交给助手，其中包括 `HTTPS_PROXY`、`HTTP_PROXY`、`ALL_PROXY`、`NO_PROXY` 及其小写形式。助手运行的命令使用单独的名单，不会得到代理设置和密钥。
+宿主只把固定名单内的环境变量交给助手，其中包括 `HTTPS_PROXY`、`HTTP_PROXY`、`ALL_PROXY`、`NO_PROXY` 及其小写形式，以及导入 Qwen Code 会话时使用的 `QWEN_HOME`。助手运行的命令使用单独的名单，不会得到代理设置和密钥。
 
 成功响应示例（省略宿主配对用的数字 id）。`revision` 递增，轮询时忽略过期响应。空字符串指无内容。模型列表由助手进程提供。mode 可选 Chat、Read、Review。只有单独调用 enable_yolo 后才会出现 Yolo。thinking 使用快照 thinkingOptions 中当前模型允许的 value。候选有 Default、On、Off、Low、Medium、High、XHigh 和 Max。thinkingHint 解释当前模型的限制，切换模型会恢复上次选择。问题 approval.question 为 true 时需用户填非空 answer。普通决定 answer 可省略。
 
