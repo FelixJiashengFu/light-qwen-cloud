@@ -66,7 +66,18 @@ cargo run --locked --manifest-path harness/pack/Cargo.toml -- --macos
 - **设置**　单项损坏不再重置全部设置。Windows 上文件被占用时重试写入。
 - **发布**　Windows 程序静态链接 C 运行库。GitHub Actions 在 Windows 和 macOS 上运行检查并构建全部安装包。
 
-VERIFICATION
+- **桌面**　新增提示词模板、按文件名快速引用、每个对话单独保存的草稿。连续出现的审批各需一次新的决定，长命令须滚动到末尾才能允许。
+- **侧栏与 Antigravity**　Harness 侧栏补齐重试、删除、导出、导入、文件引用、Git 差异和模板。Antigravity 页面断开后可以重新连接。
+
+### 验证范围
+
+2027-01-01 在 Windows 11 x64 上完成。
+
+- 四个 Cargo 项目的单元测试、Clippy 和格式检查。网络部分使用本机模拟服务，覆盖流式分片、截断、断线、限流和错误码。
+- Antigravity 页面在真实浏览器中连接真实的 `light-qwen-mcp`，走通发送、审批、设置和重连。
+- 三个 Windows 安装包从源码构建。打包器启动桌面窗口，离线运行两个插件程序，并回读 ZIP 与源文件比对。`agy plugin validate --strict` 通过。
+
+没有使用真实密钥发起付费请求，也没有在 Antigravity、DeepSeek Harness 的正式会话或真实 Mac 上手动操作。
 
 ## v0.4.0 引擎强化与 Antigravity 原生适配
 
