@@ -216,7 +216,9 @@ pub(super) fn address(raw: &str) -> Address {
             refused: Some("这不是完整的网页地址，只能复制。"),
         };
     };
-    let refused = if has_plan_key(raw) || has_plan_key(url.as_str()) {
+    // What is opened is what is shown, so a hidden part cannot be opened.
+    let full = redact(url.as_str());
+    let refused = if has_plan_key(raw) || full != url.as_str() {
         Some("地址中含有疑似密钥，不能打开。")
     } else if !url.username().is_empty() || url.password().is_some() {
         Some("地址中带有用户名，容易与其他网站混淆，只能复制。")
@@ -226,7 +228,7 @@ pub(super) fn address(raw: &str) -> Address {
         None
     };
     Address {
-        full: redact(url.as_str()),
+        full,
         host: url.host_str().unwrap_or_default().to_owned(),
         query: url.query().is_some(),
         refused,
@@ -378,6 +380,12 @@ mod tests {
         let secret = format!("https://a.example/?k=sk-sp-{}", "a1B2c3D4".repeat(5));
         let secret = address(&secret);
         assert!(secret.refused.is_some() && !secret.full.contains("a1B2c3D4"));
+        // Also for keys of other services, which are hidden in the same way.
+        let other = address(&format!(
+            "https://a.example/?t=ghp_{}",
+            "a1B2c3D4".repeat(5)
+        ));
+        assert!(other.refused.is_some() && !other.full.contains("a1B2c3D4"));
         assert_eq!(address("a\u{202e}b").full, "ab");
     }
 }
