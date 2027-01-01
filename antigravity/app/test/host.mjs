@@ -51,6 +51,7 @@ function startMcp(dataDir, home, deadEnd) {
   const exited = new Promise((done) => child.once('exit', done));
   let nextId = 0;
   const waiting = new Map();
+  const open = new Set();
   createInterface({ input: child.stdout }).on('line', (line) => {
     const reply = JSON.parse(line);
     waiting.get(reply.id)?.(reply);
@@ -63,9 +64,14 @@ function startMcp(dataDir, home, deadEnd) {
   child.once('error', fail);
   child.once('exit', (code) => fail(`light-qwen-mcp exited with ${code}`));
   return {
+    /** Requests without an answer yet, for the message of a failed wait. */
+    unanswered: () => [...open].map(({ what, from }) => `${what} for ${Date.now() - from} ms`),
     async request(method, params = {}) {
       const id = ++nextId;
       const reply = new Promise((resolve) => waiting.set(id, resolve));
+      const call = { what: params.arguments?.action ?? method, from: Date.now() };
+      open.add(call);
+      reply.then(() => open.delete(call));
       child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
       const { result, error } = await reply;
       if (error) throw new Error(`${method}: ${error.message}`);
@@ -159,6 +165,7 @@ export async function startHost(dataDir, home) {
     calls,
     answers,
     view,
+    unanswered: mcp.unanswered,
     /** What the main chat does. */
     tool: (name, args = {}) => mcp.request('tools/call', { name, arguments: args }),
     /** What the panel does, without the page. */

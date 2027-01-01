@@ -64,7 +64,10 @@ test('panel app', {
   /** Show the next simulated state and wait until the page has drawn it. */
   const next = async () => {
     host.view.step += 1;
-    await until(async () => (await text('.lqc-status-line')).includes(`步骤 ${host.view.step}`), `step ${host.view.step}`);
+    await until(async () => (await text('.lqc-status-line')).includes(`步骤 ${host.view.step}`), `step ${host.view.step}`)
+      .catch((error) => {
+        throw new Error(`${error.message}; the server owes: ${host.unanswered().join(', ') || 'nothing'}`);
+      });
   };
 
   await t.test('starts without a key and identifies itself with the page token', async () => {

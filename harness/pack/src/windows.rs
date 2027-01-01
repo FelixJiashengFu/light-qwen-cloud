@@ -23,6 +23,7 @@ const DOCUMENTS: &[&str] = &[
     "docs/images/effort.png",
     "docs/images/yolo.png",
     "docs/images/approval.png",
+    "docs/images/templates.png",
     "harness/package/README.md",
 ];
 
