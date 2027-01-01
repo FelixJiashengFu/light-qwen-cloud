@@ -81,7 +81,13 @@ impl Finder {
     }
 
     fn search(&mut self) {
+        // The list uses `/`. On Windows people type and paste `\` as well.
         let query = self.query.trim();
+        let query = &if cfg!(windows) {
+            query.replace('\\', "/")
+        } else {
+            query.to_owned()
+        };
         if self.found.as_ref().is_some_and(|(q, _)| q == query) {
             return;
         }

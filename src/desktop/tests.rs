@@ -1326,6 +1326,19 @@ fn quick_open_lists_once_and_is_driven_from_the_keyboard() {
     assert!(screen.app.overlay == Some(Overlay::File) && screen.shown("energy.rs"));
     screen.app.close();
     screen.frames();
+    // Windows paths are typed with a backslash and lead into subfolders.
+    #[cfg(windows)]
+    {
+        screen.shortcut(Key::P);
+        screen.listed();
+        screen.write(r"src\energy\");
+        assert!(screen.shown("匹配 1 个，共 64 个文件"));
+        screen.press(Key::Enter, Modifiers::NONE);
+        assert!(screen.app.overlay == Some(Overlay::File));
+        assert!(screen.shown("src/energy/notes.md"));
+        screen.app.close();
+        screen.frames();
+    }
     // The arrow keys move the selection and keep it in view.
     screen.shortcut(Key::P);
     screen.listed();
@@ -1355,6 +1368,14 @@ fn quick_open_lists_once_and_is_driven_from_the_keyboard() {
     screen.press(Key::Enter, Modifiers::NONE);
     assert!(screen.app.overlay == Some(Overlay::File) && screen.shown("z40.csv"));
     screen.app.close();
+    // Folders that are nested too deeply are left out, which is said.
+    assert!(!screen.has_text("这里只列出了一部分"));
+    std::fs::create_dir_all(root.join("d/".repeat(26))).unwrap();
+    screen.shortcut(Key::P);
+    screen.listed();
+    assert!(screen.has_text("这里只列出了一部分"));
+    screen.app.close();
+    screen.frames();
     // A folder that went away is reported, not shown as an empty project.
     std::fs::remove_dir_all(&root).unwrap();
     screen.shortcut(Key::P);
