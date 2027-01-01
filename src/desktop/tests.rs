@@ -367,6 +367,18 @@ impl Screen {
         self.frames();
         self.app.app.chat.project.clone().unwrap()
     }
+    /// Wait until the project files were read on the other thread.
+    fn listed(&mut self) {
+        for _ in 0..1000 {
+            if self.app.finder.ready() {
+                self.frames();
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            self.frame(vec![]);
+        }
+        panic!("the project was not listed");
+    }
     fn scroll(&mut self, at: Pos2, by: f32) {
         self.frame(vec![
             GuiEvent::PointerMoved(at),
@@ -565,6 +577,7 @@ fn v04_desktop_autoread_recent8_quickfile_and_reasoning() {
     screen.click("应用到本对话");
     assert_eq!(screen.app.app.chat.scope, HistoryScope::Recent8);
     screen.shortcut(Key::P);
+    screen.listed();
     assert!(screen.shown("alpha.rs"));
     screen.click("alpha.rs");
     assert!(screen.shown("加入草稿"));
@@ -1146,19 +1159,8 @@ fn quick_open_lists_once_and_is_driven_from_the_keyboard() {
     for n in 0..60 {
         std::fs::write(root.join(format!("z{n:02}.csv")), "1\n").unwrap();
     }
-    let ready = |screen: &mut Screen| {
-        for _ in 0..500 {
-            if screen.app.finder.ready() {
-                screen.frames();
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-            screen.frame(vec![]);
-        }
-        panic!("the project was not listed");
-    };
     screen.shortcut(Key::P);
-    ready(&mut screen);
+    screen.listed();
     assert!(screen.shown("匹配 64 个，共 64 个文件"));
     // Enter opens the selected file, which starts with the best name match.
     screen.write("energy");
@@ -1170,6 +1172,7 @@ fn quick_open_lists_once_and_is_driven_from_the_keyboard() {
     screen.frames();
     // The arrow keys move the selection and keep it in view.
     screen.shortcut(Key::P);
+    screen.listed();
     screen.write("*.csv");
     for _ in 0..40 {
         screen.press(Key::ArrowDown, Modifiers::NONE);
@@ -1199,7 +1202,7 @@ fn quick_open_lists_once_and_is_driven_from_the_keyboard() {
     // A folder that went away is reported, not shown as an empty project.
     std::fs::remove_dir_all(&root).unwrap();
     screen.shortcut(Key::P);
-    ready(&mut screen);
+    screen.listed();
     assert!(screen.has_text("未能读取项目文件。"));
 }
 

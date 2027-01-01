@@ -35,6 +35,8 @@ impl Finder {
                 ..Default::default()
             };
         }
+        // A list that arrived after the dialog was closed may be old by now.
+        self.poll();
         self.query.clear();
         self.found = None;
         self.cursor = 0;
