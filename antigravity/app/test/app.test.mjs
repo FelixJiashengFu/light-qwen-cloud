@@ -350,6 +350,17 @@ test('panel app', {
     await until(async () => (await state()).project === dir.second, 'the new project');
   });
 
+  await t.test('connects again after the host refused the first time', async () => {
+    await page.run((doc) => {
+      window.refuseOnce = true;
+      doc.defaultView.location.reload();
+    });
+    await until(async () => /连接宿主失败/.test(await page.run((doc) => doc.body?.innerText ?? '')), 'the refusal');
+    await page.click(act('reconnect'));
+    await page.shown('.lqc-body');
+    assert.equal(await page.run((doc) => doc.body.innerText.includes('连接宿主失败')), false);
+  });
+
   await t.test('runs without errors in the page', async () => {
     await sleep(300);
     assert.deepEqual(page.problems, []);

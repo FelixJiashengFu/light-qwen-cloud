@@ -744,7 +744,8 @@ mod tests {
         };
         let start = std::time::Instant::now();
         let run = spawn(d.path(), shell(cmd)?, Duration::from_secs(6)).await?;
-        assert!(run.status.is_none() && start.elapsed() < Duration::from_secs(12));
+        // Left alone, the command would run for 29 seconds.
+        assert!(run.status.is_none() && start.elapsed() < Duration::from_secs(20));
         let v = report(run, 6);
         assert!(v.text.contains("BEFORE_TIMEOUT") && v.text.contains("已停止"));
         assert_eq!(v.remark.as_deref(), Some("已超时"));

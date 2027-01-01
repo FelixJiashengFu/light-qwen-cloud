@@ -966,7 +966,9 @@ class QwenApp {
         this.render();
         break;
       case 'reconnect':
-        await this.act({ action: 'reconnect' });
+        // Without a host there is nobody to pass the request on.
+        if (this.bridge.isConnected()) await this.act({ action: 'reconnect' });
+        else await this.start();
         break;
       case 'dismiss-error':
         this.dismissedWarning = this.problem() === s?.warning ? s.warning : this.dismissedWarning;

@@ -85,7 +85,10 @@ const PAGE = `<!doctype html><meta charset="utf-8"><style>html,body{margin:0;hei
 addEventListener('message', async ({ data, source }) => {
   if (source !== document.querySelector('iframe').contentWindow || data?.id === undefined || !data.method) return;
   const reply = (body) => source.postMessage({ jsonrpc: '2.0', id: data.id, ...body }, '*');
-  if (data.method === 'ui/initialize') {
+  if (data.method === 'ui/initialize' && window.refuseOnce) {
+    window.refuseOnce = false;
+    reply({ error: { code: -32000, message: 'The host is not ready' } });
+  } else if (data.method === 'ui/initialize') {
     reply({ result: {
       protocolVersion: data.params.protocolVersion,
       hostInfo: { name: 'test-host', version: '1' },

@@ -197,6 +197,10 @@ export class HostBridge {
     if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
   }
 
+  isConnected(): boolean {
+    return this.connected;
+  }
+
   getCaps() {
     return this.connected ? (this.app.getHostCapabilities() ?? {}) : {};
   }

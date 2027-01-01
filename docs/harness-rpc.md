@@ -38,12 +38,12 @@
 | file_preview | `path`，可选 `first`、`last` | 预览一段原文，至多 500 行，返回 `path`、`totalLines`、`first`、`last`、`content`。 |
 | file_excerpt | `path`，可选 `first`、`last`、`draft` | 生成带文件名和行号的引用文本，返回 `text`。不会发送任务。 |
 | git_status | 可选 `path`、`staged` | 返回 `git` 摘要与 `diff` 文本，无法生成差异时返回 `diffError`。不在仓库中时 `git` 为 null。 |
-| save_draft | `text`（64 KiB 内） | 按会话在助手内存中保存未发送的草稿，只返回 `{"ok":true}`，不改变版本。空文本清除，含密钥时不保存。发送成功后自动清除，助手退出后失效。 |
+| save_draft | `text`（64 KiB 内） | 按会话在助手内存中保存未发送的草稿，只返回 `{"ok":true}`，不改变版本。空文本清除，含密钥时不保存。新对话尚无消息时，草稿按项目保存，留给同一项目的下一个新对话。发送成功后自动清除，助手退出后失效。 |
 | template_save / template_delete | `name`、`text`（8 KiB 内）、可选 `id` / `id` | 新增、修改或删除提示模板。 |
 | new | 无 | 当前项目新建会话。 |
 | resume | conversationId 字符串 | 选择当前项目的本机记录。 |
 | enable_yolo | confirmed 必须为 true | 先核对项目并确认风险。要求非空的绑定会话，授权仅限当前对话。 |
-| send | `text`、`expectedMode`、`expectedScope`、`expectedVersion` | 新客户端提交时携带可见的权限、历史范围和版本。任一不符即拒绝，禁止自动重发。旧客户端可省略范围和版本，YOLO 必须携带权限。 |
+| send | `text`、`expectedMode`、`expectedScope`、`expectedVersion` | 新客户端提交时携带可见的权限、历史范围和版本。任一不符即拒绝，禁止自动重发。只有 Git 摘要更新时，原来的版本仍然有效。旧客户端可省略范围和版本，YOLO 必须携带权限。 |
 | interrupt | 无 | 停止。 |
 | acknowledge_usage | 无 | 用户已核对缺少用量的请求。会话设有阈值时，确认后才能继续。 |
 | decide | approvalId 字符串、allow 布尔值、可选 answer（8 KiB 内） | 允许一次、回复提问或拒绝。拒绝时 answer 作为原因告知模型。 |
