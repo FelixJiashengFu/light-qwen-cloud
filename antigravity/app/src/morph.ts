@@ -33,7 +33,9 @@ function update(from: Node, to: Node) {
   for (const { name } of Array.from(from.attributes)) {
     if (!to.hasAttribute(name) && !keepAttribute(from, name)) from.removeAttribute(name);
   }
-  morphChildren(from, to);
+  // The value below is enough for a text box. New text inside its tags makes the
+  // browser fill the box again, which moves the cursor to the end.
+  if (!(from instanceof HTMLTextAreaElement)) morphChildren(from, to);
   if (from instanceof HTMLInputElement && to instanceof HTMLInputElement) {
     if (from.checked !== to.checked) from.checked = to.checked;
     if (from.value !== to.value) from.value = to.value;

@@ -124,6 +124,18 @@ test('panel app', {
     assert.equal(after.same, true);
   });
 
+  await t.test('the cursor stays where the user is typing', async () => {
+    await page.type(DRAFT, '前面后面');
+    await page.run((doc, s) => doc.querySelector(s).setSelectionRange(2, 2), DRAFT);
+    await next();
+    await next();
+    const at = await page.run((doc, s) => {
+      const box = doc.querySelector(s);
+      return [box.value, box.selectionStart, box.selectionEnd, doc.activeElement === box];
+    }, DRAFT);
+    assert.deepEqual(at, ['前面后面', 2, 2, true]);
+  });
+
   await t.test('a click that spans a redraw still stops the turn', async () => {
     host.answers.interrupt = () => ({ ok: true });
     const at = await page.locate(`.lqc-composer ${act('stop')}`);
