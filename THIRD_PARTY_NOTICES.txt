@@ -12,6 +12,10 @@ Where upstream provides alternative terms the applicable permissive option
 may be used. Notices supplied by upstream are grouped by their original text.
 
 accesskit 0.25.2  |  MIT OR Apache-2.0  |  https://github.com/AccessKit/accesskit
+accesskit_consumer 0.39.3  |  MIT OR Apache-2.0  |  https://github.com/AccessKit/accesskit
+accesskit_macos 0.27.3  |  MIT OR Apache-2.0  |  https://github.com/AccessKit/accesskit
+accesskit_windows 0.35.3  |  MIT OR Apache-2.0  |  https://github.com/AccessKit/accesskit
+accesskit_winit 0.34.3  |  Apache-2.0  |  https://github.com/AccessKit/accesskit
 adler2 2.0.1  |  0BSD OR MIT OR Apache-2.0  |  https://github.com/oyvindln/adler2
 ahash 0.8.17  |  MIT OR Apache-2.0  |  https://github.com/tkaitchuck/ahash
 aho-corasick 1.1.5  |  Unlicense OR MIT  |  https://github.com/BurntSushi/aho-corasick
@@ -239,8 +243,15 @@ wasm-bindgen-shared 0.2.130  |  MIT OR Apache-2.0  |  https://github.com/wasm-bi
 web-sys 0.3.107  |  MIT OR Apache-2.0  |  https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/web-sys
 web-time 1.1.0  |  MIT OR Apache-2.0  |  https://github.com/daxpedda/web-time
 weezl 0.1.12  |  MIT OR Apache-2.0  |  https://github.com/image-rs/weezl
+windows 0.62.2  |  MIT OR Apache-2.0  |  https://github.com/microsoft/windows-rs
+windows-collections 0.3.2  |  MIT OR Apache-2.0  |  https://github.com/microsoft/windows-rs
+windows-core 0.62.2  |  MIT OR Apache-2.0  |  https://github.com/microsoft/windows-rs
+windows-future 0.3.2  |  MIT OR Apache-2.0  |  https://github.com/microsoft/windows-rs
+windows-implement 0.60.2  |  MIT OR Apache-2.0  |  https://github.com/microsoft/windows-rs
+windows-interface 0.59.3  |  MIT OR Apache-2.0  |  https://github.com/microsoft/windows-rs
 windows-link 0.101.0  |  MIT OR Apache-2.0  |  https://github.com/microsoft/windows-rs
 windows-link 0.2.1  |  MIT OR Apache-2.0  |  https://github.com/microsoft/windows-rs
+windows-numerics 0.3.1  |  MIT OR Apache-2.0  |  https://github.com/microsoft/windows-rs
 windows-registry 0.6.1  |  MIT OR Apache-2.0  |  https://github.com/microsoft/windows-rs
 windows-result 0.4.1  |  MIT OR Apache-2.0  |  https://github.com/microsoft/windows-rs
 windows-strings 0.5.1  |  MIT OR Apache-2.0  |  https://github.com/microsoft/windows-rs
@@ -248,6 +259,7 @@ windows-sys 0.101.0  |  MIT OR Apache-2.0  |  https://github.com/microsoft/windo
 windows-sys 0.61.2  |  MIT OR Apache-2.0  |  https://github.com/microsoft/windows-rs
 windows-sys 0.52.0  |  MIT OR Apache-2.0  |  https://github.com/microsoft/windows-rs
 windows-targets 0.52.6  |  MIT OR Apache-2.0  |  https://github.com/microsoft/windows-rs
+windows-threading 0.2.1  |  MIT OR Apache-2.0  |  https://github.com/microsoft/windows-rs
 windows_x86_64_msvc 0.52.6  |  MIT OR Apache-2.0  |  https://github.com/microsoft/windows-rs
 winit 0.30.13  |  Apache-2.0  |  https://github.com/rust-windowing/winit
 winnow 1.0.5  |  MIT  |  https://github.com/winnow-rs/winnow
@@ -9186,8 +9198,15 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ============================================================================
+windows 0.62.2 (license-apache-2.0)
+windows-collections 0.3.2 (license-apache-2.0)
+windows-core 0.62.2 (license-apache-2.0)
+windows-future 0.3.2 (license-apache-2.0)
+windows-implement 0.60.2 (license-apache-2.0)
+windows-interface 0.59.3 (license-apache-2.0)
 windows-link 0.101.0 (license-apache-2.0)
 windows-link 0.2.1 (license-apache-2.0)
+windows-numerics 0.3.1 (license-apache-2.0)
 windows-registry 0.6.1 (license-apache-2.0)
 windows-result 0.4.1 (license-apache-2.0)
 windows-strings 0.5.1 (license-apache-2.0)
@@ -9195,6 +9214,7 @@ windows-sys 0.101.0 (license-apache-2.0)
 windows-sys 0.61.2 (license-apache-2.0)
 windows-sys 0.52.0 (license-apache-2.0)
 windows-targets 0.52.6 (license-apache-2.0)
+windows-threading 0.2.1 (license-apache-2.0)
 windows_x86_64_msvc 0.52.6 (license-apache-2.0)
 
 Apache License
@@ -9400,8 +9420,15 @@ Apache License
    limitations under the License.
 
 ============================================================================
+windows 0.62.2 (license-mit)
+windows-collections 0.3.2 (license-mit)
+windows-core 0.62.2 (license-mit)
+windows-future 0.3.2 (license-mit)
+windows-implement 0.60.2 (license-mit)
+windows-interface 0.59.3 (license-mit)
 windows-link 0.101.0 (license-mit)
 windows-link 0.2.1 (license-mit)
+windows-numerics 0.3.1 (license-mit)
 windows-registry 0.6.1 (license-mit)
 windows-result 0.4.1 (license-mit)
 windows-strings 0.5.1 (license-mit)
@@ -9409,6 +9436,7 @@ windows-sys 0.101.0 (license-mit)
 windows-sys 0.61.2 (license-mit)
 windows-sys 0.52.0 (license-mit)
 windows-targets 0.52.6 (license-mit)
+windows-threading 0.2.1 (license-mit)
 windows_x86_64_msvc 0.52.6 (license-mit)
 
 MIT License
