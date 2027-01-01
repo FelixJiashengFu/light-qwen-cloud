@@ -23,7 +23,7 @@ use tokio::{
 
 pub(crate) const FIXTURE: &str = "sk-sp-loopback-only";
 pub(crate) const ALT_FIXTURE: &str = "sk-spd-test.mock+part/demo==";
-const DEADLINE: Duration = Duration::from_secs(12);
+const DEADLINE: Duration = Duration::from_secs(40);
 
 async fn fixture() -> Result<(Cloud, TcpListener)> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;

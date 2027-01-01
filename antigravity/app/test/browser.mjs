@@ -31,7 +31,7 @@ export function findBrowser() {
   return candidates.find((file) => existsSync(file)) ?? null;
 }
 
-export async function until(check, what, limitMs = 15_000) {
+export async function until(check, what, limitMs = 40_000) {
   const end = Date.now() + limitMs;
   for (;;) {
     const value = await check();

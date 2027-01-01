@@ -252,11 +252,17 @@ fn mac_path(path: &std::ffi::OsStr, home: Option<&Path>) -> Result<std::ffi::OsS
 /// The command travels in an environment variable. Written after this text
 /// on the command line, a syntax error would stop PowerShell before it
 /// switches to UTF-8, and files written with `>` would be UTF-16.
+///
+/// The two core modules are loaded by path. Otherwise the first `Test-Path`
+/// makes PowerShell read the exports of every installed module, which takes
+/// many seconds next to something like the AWS module. It saves the result
+/// only after the process has run for a while, so each command would pay.
 #[cfg(windows)]
 const PS_COMMAND: &str = "LIGHT_COMMAND";
 #[cfg(windows)]
 const PS_START: &str = "[Console]::OutputEncoding=$OutputEncoding=[Text.UTF8Encoding]::new($false);\
 $ProgressPreference='SilentlyContinue';\
+foreach($m in 'Management','Utility'){Import-Module \"$PSHOME\\Modules\\Microsoft.PowerShell.$m\"};\
 foreach($c in 'Out-File','Set-Content','Add-Content'){$PSDefaultParameterValues[\"${c}:Encoding\"]='utf8'};\
 try{$c=[ScriptBlock]::Create($env:LIGHT_COMMAND)}catch{[Console]::Error.WriteLine($_.Exception.InnerException.Message);exit 1};\
 $env:LIGHT_COMMAND=$null;";
@@ -684,6 +690,15 @@ mod tests {
             "{}",
             v.text
         );
+        // Both core modules are there before the command asks for one of them.
+        let v = run_shell(d.path(), "(Get-Module).Name", 60).await?;
+        for name in ["Management", "Utility"] {
+            assert!(
+                v.text.contains(&format!("Microsoft.PowerShell.{name}")),
+                "{}",
+                v.text
+            );
+        }
         for name in ["a.txt", "b.txt"] {
             let text = std::fs::read_to_string(d.path().join(name))?;
             assert_eq!(text.trim_start_matches('\u{feff}').trim(), "内容");
@@ -738,15 +753,16 @@ mod tests {
     async fn a_timeout_keeps_partial_output_and_ends_the_process_tree() -> Result<()> {
         let d = tempfile::tempdir()?;
         let cmd = if cfg!(windows) {
-            "Write-Output 'BEFORE_TIMEOUT'; cmd /c 'ping -n 30 127.0.0.1 >nul & echo late>late.txt'"
+            "Write-Output 'BEFORE_TIMEOUT'; cmd /c 'ping -n 45 127.0.0.1 >nul & echo late>late.txt'"
         } else {
-            "echo BEFORE_TIMEOUT; (sleep 30; echo late > late.txt)"
+            "echo BEFORE_TIMEOUT; (sleep 45; echo late > late.txt)"
         };
         let start = std::time::Instant::now();
-        let run = spawn(d.path(), shell(cmd)?, Duration::from_secs(6)).await?;
-        // Left alone, the command would run for 29 seconds.
-        assert!(run.status.is_none() && start.elapsed() < Duration::from_secs(20));
-        let v = report(run, 6);
+        // PowerShell needs part of this time to start on a busy machine.
+        let run = spawn(d.path(), shell(cmd)?, Duration::from_secs(8)).await?;
+        // Left alone, the command would run for 44 seconds.
+        assert!(run.status.is_none() && start.elapsed() < Duration::from_secs(35));
+        let v = report(run, 8);
         assert!(v.text.contains("BEFORE_TIMEOUT") && v.text.contains("已停止"));
         assert_eq!(v.remark.as_deref(), Some("已超时"));
         assert!(!d.path().join("late.txt").exists());
