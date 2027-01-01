@@ -5,6 +5,8 @@ use super::*;
 #[derive(Default)]
 pub(super) struct Review {
     id: Option<Uuid>,
+    /// Input time when this card appeared.
+    since: f64,
     /// The end of the preview has been on screen.
     read: bool,
     offset: f32,
@@ -78,6 +80,7 @@ fn preview(ui: &mut Ui, c: Palette, card: &Approval, state: &mut Review, height:
     if state.id != Some(card.id) {
         *state = Review {
             id: Some(card.id),
+            since: ui.input(|i| i.time),
             ..Default::default()
         };
     }
@@ -151,6 +154,9 @@ impl Desktop {
         }
         let height = Self::preview_height(ui.ctx(), if card.question { 408. } else { 426. });
         preview(ui, c, &card, &mut self.review, height);
+        // The next card can take the place of the last one within a frame. The
+        // second half of a double click is not a decision about it.
+        let seen = self.clock - self.review.since >= 0.5;
         let mut decision = None;
         if card.question {
             let submit = !self.composing()
@@ -217,7 +223,7 @@ impl Desktop {
         ) {
             decision = Some(false);
         }
-        let ready = !card.can_run || self.review.read;
+        let ready = seen && (!card.can_run || self.review.read);
         if button_if(
             ui,
             c,
@@ -245,7 +251,7 @@ impl Desktop {
             self.stop();
             return;
         }
-        if let Some(allow) = decision {
+        if let Some(allow) = decision.filter(|_| seen) {
             // The text belongs to the answer or to the rejection, never to
             // the button it was not written for.
             let text = if card.question == allow {

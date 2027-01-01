@@ -418,6 +418,18 @@ impl Screen {
     fn decisions(&self) -> Vec<(bool, String)> {
         self.app.staged.clone().unwrap_or_default()
     }
+    /// One half of a click, without the frames that `click` waits for.
+    fn pointer(&mut self, pos: Pos2, pressed: bool) {
+        self.frame(vec![
+            GuiEvent::PointerMoved(pos),
+            GuiEvent::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                modifiers: Modifiers::NONE,
+                pressed,
+            },
+        ]);
+    }
     fn focus_draft(&mut self) {
         self.app.set_focus = true;
         self.frames();
@@ -747,6 +759,107 @@ fn approval_waits_for_a_pause_and_gives_the_focus_back() {
     screen.write("。");
     assert_eq!(screen.app.draft, "下一步先继续。");
     assert_eq!(screen.decisions()[1], (false, String::new()));
+}
+
+#[test]
+fn the_next_approval_needs_its_own_decision() {
+    // Local operations of one reply follow each other within milliseconds.
+    let mut screen = Screen::new(1140., 788.);
+    screen.ask("写入 a.rs", false, false);
+    screen.wait(0.5);
+    let allow = screen.place_of("仅允许这次").unwrap();
+    let reject = screen.place_of("拒绝").unwrap();
+    for (button, next) in [(allow, "删除 b.rs"), (reject, "删除 c.rs")] {
+        let before = screen.decisions().len();
+        screen.wait(1.);
+        for pressed in [true, false] {
+            screen.pointer(button, pressed);
+        }
+        assert_eq!(screen.decisions().len(), before + 1);
+        // The second half of a double click meets the next card.
+        screen.ask(next, false, false);
+        for pressed in [true, false] {
+            screen.pointer(button, pressed);
+        }
+        assert!(screen.app.overlay == Some(Overlay::Approval));
+        assert_eq!(screen.decisions().len(), before + 1);
+    }
+    // The same with the keyboard: Enter on the button that was chosen before.
+    let enter = |repeat| {
+        vec![GuiEvent::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat,
+            modifiers: Modifiers::NONE,
+        }]
+    };
+    let reach = |screen: &mut Screen, button: Pos2| {
+        for _ in 0..9 {
+            let id = screen.ctx.memory(|m| m.focused());
+            let res = id.and_then(|id| screen.ctx.read_response(id));
+            if res.is_some_and(|r| r.rect.contains(button)) {
+                return;
+            }
+            screen.press(Key::Tab, Modifiers::NONE);
+        }
+        panic!("the button cannot be reached with Tab");
+    };
+    for (button, choice, next) in [(allow, true, "删除 d.rs"), (reject, false, "删除 e.rs")] {
+        let before = screen.decisions().len();
+        reach(&mut screen, button);
+        screen.frame(enter(false));
+        assert_eq!(screen.decisions()[before..], [(choice, String::new())]);
+        screen.ask(next, false, false);
+        for _ in 0..10 {
+            screen.frame(enter(true));
+        }
+        assert!(screen.app.overlay == Some(Overlay::Approval));
+        assert_eq!(screen.decisions().len(), before + 1);
+    }
+    screen.click("仅允许这次");
+    assert_eq!(screen.decisions().len(), 5);
+}
+
+#[test]
+fn a_question_does_not_take_what_is_typed_elsewhere() {
+    use light_qwen_cloud::model::Role;
+    let mut screen = Screen::new(1140., 788.);
+    let mut old = Conversation::new(Some(screen.trust("项目")), "auto");
+    old.messages.push(Message::new(Role::User, "测试"));
+    screen.app.change(|a| a.import(old));
+    screen.frames();
+    screen.click("搜索标题或摘要");
+    screen.write("能");
+    screen.ask("删除哪一个文件？", true, false);
+    for part in ["量", "换"] {
+        screen.frame(vec![GuiEvent::Text(part.into())]);
+    }
+    screen.press(Key::Enter, Modifiers::NONE);
+    assert_eq!(screen.app.filter, "能量换");
+    assert!(screen.decisions().is_empty());
+    screen.wait(1.5);
+    screen.write("第一个");
+    screen.press(Key::Enter, Modifiers::NONE);
+    assert_eq!(screen.decisions(), [(true, "第一个".to_owned())]);
+}
+
+#[test]
+fn an_approval_opened_by_hand_can_be_put_aside() {
+    let mut screen = Screen::new(1140., 788.);
+    screen.focus_draft();
+    screen.write("下一步");
+    screen.ask("读取 a.rs", false, false);
+    screen.frame(vec![GuiEvent::Text("先".into())]);
+    let status = screen.place_of("等待审批  ·  点击处理").unwrap();
+    for pressed in [true, false] {
+        screen.pointer(status, pressed);
+    }
+    assert!(screen.app.overlay == Some(Overlay::Approval));
+    screen.wait(1.5);
+    screen.press(Key::Escape, Modifiers::NONE);
+    screen.wait(1.5);
+    assert!(screen.app.overlay.is_none() && screen.app.app.approval.is_some());
 }
 
 #[test]

@@ -289,6 +289,9 @@ impl Desktop {
             Overlay::Approval => self.app.approval.as_ref().is_some_and(|a| a.question),
             _ => false,
         };
+        if kind == Overlay::Approval {
+            self.waiting = false;
+        }
         if kind == Overlay::Models {
             self.model_filter.clear();
         }
@@ -654,10 +657,30 @@ impl Desktop {
         if self.overlay.is_none() {
             self.last_focus = ctx.memory(|m| m.focused());
         }
+        // Typing counts in every input box, not only for the draft.
+        let typing = ctx.input(|i| {
+            i.events.iter().any(|e| {
+                matches!(
+                    e,
+                    egui::Event::Text(_)
+                        | egui::Event::Paste(_)
+                        | egui::Event::Ime(ImeEvent::Commit(_))
+                )
+            })
+        });
+        if typing {
+            self.typed = time;
+        }
         // Wait for a pause in typing, and never replace an open dialog.
         if self.waiting && self.overlay.is_none() && !self.composing() {
             if time - self.typed > 1. {
-                self.waiting = false;
+                // The buttons of every card share their ids. A key meant for
+                // the last card must not press one of this card.
+                ctx.memory_mut(|m| {
+                    if let Some(id) = m.focused() {
+                        m.surrender_focus(id);
+                    }
+                });
                 self.open(Overlay::Approval);
             } else {
                 ctx.request_repaint_after(Duration::from_millis(200));
