@@ -362,7 +362,10 @@ pub fn thinking_options(items: &[ThinkingOption]) -> String {
 }
 
 pub fn diff_preview(a: &Approval) -> String {
-    if !matches!(a.tool.as_str(), "replace_text" | "undo_edit") {
+    if !matches!(
+        a.tool.as_str(),
+        "replace_text" | "multi_replace_text" | "undo_edit"
+    ) {
         return esc(&a.preview);
     }
     let mut html = String::new();
@@ -694,6 +697,26 @@ mod tests {
                 && diff.contains("&lt;new&gt;")
                 && !diff.contains("<old>")
         );
+    }
+    #[test]
+    fn every_text_replacement_is_coloured() {
+        for (tool, toned) in [
+            ("replace_text", true),
+            ("multi_replace_text", true),
+            ("undo_edit", true),
+            ("run_command", false),
+        ] {
+            let html = diff_preview(&Approval {
+                tool: tool.into(),
+                preview: "a.rs\n- <old>\n+ new\n\na.rs\n- x\n+ y".into(),
+                ..Default::default()
+            });
+            assert_eq!(
+                html.matches("lqc-diff-removed").count(),
+                if toned { 2 } else { 0 }
+            );
+            assert!(html.contains("&lt;old&gt;") && !html.contains("<old>"));
+        }
     }
     #[test]
     fn highlighted_fences_keep_markup_escaped_while_streaming() {
