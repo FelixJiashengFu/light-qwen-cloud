@@ -112,7 +112,11 @@ impl Desktop {
                 None,
                 Kind::Primary,
             );
-            if go || (res.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !self.ime) {
+            if go
+                || (res.lost_focus()
+                    && ui.input(|i| i.key_pressed(Key::Enter))
+                    && !self.composing())
+            {
                 self.save_key();
             }
             if cfg!(any(windows, target_os = "macos")) {
@@ -238,7 +242,8 @@ impl Desktop {
 
     pub(super) fn composer(&mut self, ui: &mut Ui, c: Palette, r: Rect) {
         let busy = self.app.busy();
-        let draft_id = Id::unique("user-draft");
+        // Undo history belongs to one conversation as well.
+        let draft_id = Id::unique(("user-draft", self.app.chat.id));
         let focused = ui.memory(|m| m.has_focus(draft_id));
         let p = ui.painter().clone();
         let outline = if focused {
@@ -268,12 +273,8 @@ impl Desktop {
             .show(&mut editor, |ui| {
                 let w = ui.available_width();
                 let mut submit = false;
-                if focused && self.overlay.is_none() && !busy && !self.ime {
-                    // Forget the Enter key used to confirm an IME candidate.
-                    submit = ui.input_mut(|i| {
-                        let composition = i.events.iter().any(|e| matches!(e, egui::Event::Ime(_)));
-                        !composition && i.consume_key(Modifiers::NONE, Key::Enter)
-                    });
+                if focused && self.overlay.is_none() && !busy && !self.composing() {
+                    submit = ui.input_mut(take_enter);
                 }
                 let placeholder = if busy {
                     "可以先起草下一条消息…"
@@ -531,6 +532,27 @@ impl Desktop {
             if mode == Mode::Yolo { c.danger } else { c.soft },
         );
     }
+}
+/// Only a plain Enter sends. `consume_key` would also accept Shift + Enter.
+fn take_enter(i: &mut InputState) -> bool {
+    // Forget the Enter key used to confirm an IME candidate.
+    if i.events.iter().any(|e| matches!(e, egui::Event::Ime(_))) {
+        return false;
+    }
+    let before = i.events.len();
+    i.events.retain(|e| {
+        !matches!(
+            e,
+            egui::Event::Key {
+                key: Key::Enter,
+                pressed: true,
+                repeat: false,
+                modifiers,
+                ..
+            } if modifiers.is_none()
+        )
+    });
+    i.events.len() != before
 }
 fn choice(ui: &mut Ui, c: Palette, r: Rect, g: Glyph, label: &str, accent: bool) -> bool {
     let res = hit(ui, r, ("choice", label));

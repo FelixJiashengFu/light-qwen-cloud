@@ -134,7 +134,7 @@ impl Desktop {
             .color(c.hint),
         );
         let mut target = None;
-        if enter && !self.ime {
+        if enter && !self.composing() {
             target = hits.first().map(|entry| entry.0);
         }
         let h = (ui.ctx().content_rect().height() - 260.)
@@ -303,7 +303,8 @@ impl Desktop {
                 Ok(())
             });
             if let Some(value) = draft {
-                self.draft = value;
+                // A branch without history shares the project's unsent draft.
+                self.draft = drafts::join(std::mem::take(&mut self.draft), &value);
                 self.set_focus = true;
                 self.alert("已创建分支。原对话和项目文件保持不变。", false);
             }
@@ -494,7 +495,7 @@ impl Desktop {
             "GLM" => 3,
             _ => 4,
         });
-        let mut selected = if enter && !self.ime && !query.is_empty() {
+        let mut selected = if enter && !self.composing() && !query.is_empty() {
             rows.first().map(|(_, m)| *m)
         } else {
             None

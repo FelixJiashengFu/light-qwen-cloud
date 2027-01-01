@@ -13,8 +13,18 @@ struct Screen {
 }
 impl Screen {
     fn new(w: f32, h: f32) -> Self {
+        Self::open(tempfile::tempdir().unwrap(), vec2(w, h))
+    }
+    /// Close the window and start the app again with the same data.
+    fn restart(self) -> Self {
+        let Self {
+            temp, app, size, ..
+        } = self;
+        drop(app);
+        Self::open(temp, size)
+    }
+    fn open(temp: tempfile::TempDir, size: Vec2) -> Self {
         let ctx = Context::default();
-        let temp = tempfile::tempdir().unwrap();
         let store = Store::at(temp.path().join("app")).unwrap();
         let mut app = Desktop::new(&ctx, store, false).unwrap();
         app.app.access = Access::empty(&app.app.store.root);
@@ -22,7 +32,7 @@ impl Screen {
             ctx,
             temp,
             app,
-            size: vec2(w, h),
+            size,
             labels: Vec::new(),
             time: 0.,
         };
@@ -285,6 +295,26 @@ impl Screen {
         }]);
         self.frames();
     }
+    fn press(&mut self, key: Key, modifiers: Modifiers) {
+        for pressed in [true, false] {
+            self.frame(vec![GuiEvent::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers,
+            }]);
+        }
+        self.frames();
+    }
+    fn write(&mut self, text: &str) {
+        self.frame(vec![GuiEvent::Text(text.into())]);
+        self.frames();
+    }
+    fn focus_draft(&mut self) {
+        self.app.set_focus = true;
+        self.frames();
+    }
     fn shown(&self, label: &str) -> bool {
         self.labels.iter().any(|(s, _)| s == label)
     }
@@ -450,4 +480,118 @@ fn v04_desktop_autoread_recent8_quickfile_and_reasoning() {
     screen.frames();
     assert!(screen.labels.iter().any(|(s, _)| s.contains("思考过程")));
     assert!(!screen.shown("内部思考步骤"));
+}
+
+#[test]
+fn shift_enter_adds_a_line_and_plain_enter_sends() {
+    let mut screen = Screen::new(1140., 788.);
+    screen.focus_draft();
+    screen.write("a");
+    screen.press(Key::Enter, Modifiers::SHIFT);
+    assert_eq!(screen.app.draft, "a\n");
+    assert!(screen.app.overlay.is_none());
+    screen.write("b");
+    // Sending without a key leads to the settings. Nothing reaches the service.
+    screen.press(Key::Enter, Modifiers::NONE);
+    assert!(screen.app.overlay == Some(Overlay::Settings));
+    assert_eq!(screen.app.draft, "a\nb");
+}
+
+#[test]
+fn clicking_away_from_a_composition_keeps_shortcuts_working() {
+    let mut screen = Screen::new(1140., 788.);
+    let compose = |text: &str| {
+        vec![GuiEvent::Ime(ImeEvent::Preedit {
+            text: text.into(),
+            active_range_chars: None,
+        })]
+    };
+    screen.focus_draft();
+    screen.frame(compose("ce"));
+    assert!(screen.app.composing());
+    screen.shortcut(Key::K);
+    assert!(screen.app.overlay.is_none());
+    // Microsoft Pinyin reports nothing when a click ends the composition.
+    screen.click("Token Plan");
+    assert!(screen.app.overlay == Some(Overlay::Usage));
+    assert!(!screen.app.composing());
+    screen.press(Key::Escape, Modifiers::NONE);
+    screen.shortcut(Key::K);
+    assert!(screen.app.overlay == Some(Overlay::Models));
+    screen.press(Key::Escape, Modifiers::NONE);
+    screen.focus_draft();
+    screen.frame(compose("ni"));
+    screen.frame(vec![GuiEvent::WindowFocused(false)]);
+    assert!(!screen.app.composing());
+}
+
+#[test]
+fn unsent_drafts_belong_to_their_conversation_or_project() {
+    use light_qwen_cloud::model::Role;
+    let mut screen = Screen::new(1140., 788.);
+    let dir = |name: &str| {
+        let path = screen.temp.path().join(name);
+        std::fs::create_dir(&path).unwrap();
+        path
+    };
+    let (first, second) = (dir("甲"), dir("乙"));
+    // Written before a project is chosen, then carried into it.
+    screen.app.draft = "整理数据".into();
+    screen.app.select_project(&first);
+    assert_eq!(screen.app.draft, "整理数据");
+    let mut old = Conversation::new(screen.app.app.chat.project.clone(), "auto");
+    old.title = "旧对话".into();
+    old.messages.push(Message::new(Role::User, "测试"));
+    let old_id = old.id;
+    screen.app.change(|a| a.import(old));
+    assert_eq!(screen.app.draft, "");
+    screen.app.draft = "追问".into();
+    screen.frames();
+    screen.click("新对话");
+    assert_eq!(screen.app.draft, "整理数据");
+    screen.click("旧对话");
+    assert_eq!(screen.app.draft, "追问");
+    screen.app.select_project(&second);
+    assert_eq!(screen.app.draft, "");
+    screen.app.draft = "另一个项目".into();
+    let mut screen = screen.restart();
+    assert_eq!(screen.app.draft, "另一个项目");
+    screen.app.select_project(&first);
+    assert_eq!(screen.app.draft, "整理数据");
+    screen.app.change(|a| a.resume(old_id));
+    assert_eq!(screen.app.draft, "追问");
+    // A new conversation has its own undo history.
+    screen.frames();
+    screen.click("新对话");
+    screen.shortcut(Key::Z);
+    assert_eq!(screen.app.draft, "整理数据");
+    let text = "sk-spd-SYNTHETIC-never-stored";
+    screen.app.draft = text.into();
+    let screen = screen.restart();
+    assert_eq!(screen.app.draft, "");
+    let disk = std::fs::read_to_string(screen.temp.path().join("app/drafts.json")).unwrap();
+    assert!(disk.contains("追问") && !disk.contains("SYNTHETIC"));
+}
+
+#[test]
+fn retry_keeps_the_next_draft() {
+    use light_qwen_cloud::model::Role;
+    let mut screen = Screen::new(1140., 788.);
+    screen.app.app.prefs.mode = Mode::Chat;
+    for (role, text) in [(Role::User, "上一个问题"), (Role::Notice, "服务繁忙。")] {
+        screen.app.app.chat.messages.push(Message::new(role, text));
+    }
+    screen.app.draft = "下一条消息".into();
+    screen.frames();
+    screen.click("重试上条");
+    assert!(screen.app.overlay == Some(Overlay::Settings));
+    screen.press(Key::Escape, Modifiers::NONE);
+    // The local usage limit stops the request before it leaves the machine.
+    screen.app.app.key("sk-sp-loopback-only", false).unwrap();
+    screen.app.app.prefs.token_stop = 1;
+    screen.app.app.chat.usage.input = 10;
+    screen.click("重试上条");
+    assert!(!screen.app.app.busy());
+    assert_eq!(screen.app.draft, "下一条消息");
+    assert_eq!(screen.app.app.chat.messages.len(), 2);
 }

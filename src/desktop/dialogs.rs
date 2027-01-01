@@ -206,7 +206,7 @@ impl Desktop {
         if key.changed() {
             self.error.clear();
         }
-        if key.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !self.ime {
+        if key.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !self.composing() {
             self.save_key();
         }
         if cfg!(any(windows, target_os = "macos")) {
@@ -767,7 +767,7 @@ impl Desktop {
                 .frame(field(c)),
         );
         if wide(ui, c, "保存名称", Some(Glyph::Pen), Kind::Primary)
-            || (res.lost_focus() && !self.ime && ui.input(|i| i.key_pressed(Key::Enter)))
+            || (res.lost_focus() && !self.composing() && ui.input(|i| i.key_pressed(Key::Enter)))
         {
             let title = self.title_edit.clone();
             self.change(|a| a.rename(id, &title));
@@ -817,7 +817,9 @@ impl Desktop {
                 140.,
             ) {
                 self.change(|a| a.remove(id));
-                self.drafts.remove(&id);
+                if !self.app.history.iter().any(|h| h.id == id) {
+                    self.drafts.forget(&drafts::Place::Chat(id));
+                }
             }
         });
     }

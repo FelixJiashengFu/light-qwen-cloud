@@ -1,5 +1,6 @@
 mod composer;
 mod dialogs;
+mod drafts;
 mod excerpt;
 mod paint;
 #[cfg(debug_assertions)]
@@ -10,6 +11,7 @@ mod session;
 mod tests;
 mod transcript;
 
+use anyhow::Context as _;
 use eframe::egui::{self, *};
 use light_qwen_cloud::{
     cloud::scrub_error,
@@ -53,7 +55,7 @@ pub struct Desktop {
     overlay: Option<Overlay>,
     rail_visible: bool,
     draft: String,
-    drafts: std::collections::HashMap<Uuid, String>,
+    drafts: drafts::Drafts,
     filter: String,
     quick_file_query: String,
     /// Files matching the query they were listed for.
@@ -76,7 +78,10 @@ pub struct Desktop {
     notice: Option<(String, bool, Instant)>,
     error: String,
     set_focus: bool,
-    ime: bool,
+    /// The widget whose text is being composed in an input method.
+    ime: Option<Id>,
+    /// Input time of the last frame that was handled.
+    clock: f64,
     smoke: u32,
     #[cfg(debug_assertions)]
     capture: Option<preview::Capture>,
@@ -96,14 +101,19 @@ impl Desktop {
             ColorImage::from_rgba_unmultiplied([128, 128], &crate::mark::rgba(128)),
             TextureOptions::LINEAR,
         );
-        let desktop = Self {
+        let drafts = if smoke {
+            Default::default()
+        } else {
+            drafts::Drafts::load(&app.store.root)
+        };
+        let mut desktop = Self {
             app,
             mark,
             prefs,
             overlay: None,
             rail_visible: true,
             draft: String::new(),
-            drafts: Default::default(),
+            drafts,
             filter: String::new(),
             quick_file_query: String::new(),
             quick_files: None,
@@ -124,16 +134,16 @@ impl Desktop {
             notice: None,
             error: String::new(),
             set_focus: false,
-            ime: false,
+            ime: None,
+            clock: -1.,
             smoke: if smoke { 1 } else { 0 },
             #[cfg(debug_assertions)]
             capture: None,
         };
+        desktop.draft = desktop.drafts.get(&desktop.place());
         #[cfg(debug_assertions)]
         if smoke {
-            let mut preview_app = desktop;
-            preview::configure(&mut preview_app, ctx);
-            return Ok(preview_app);
+            preview::configure(&mut desktop, ctx);
         }
         Ok(desktop)
     }
@@ -153,8 +163,26 @@ impl Desktop {
             }
         }
     }
+    fn composing(&self) -> bool {
+        self.ime.is_some()
+    }
+    /// Where the text in the input box belongs.
+    fn place(&self) -> drafts::Place {
+        if self.app.chat.messages.is_empty() {
+            drafts::Place::New(self.app.chat.project.clone())
+        } else {
+            drafts::Place::Chat(self.app.chat.id)
+        }
+    }
+    fn save_drafts(&mut self) {
+        let place = self.place();
+        self.drafts.put(&place, &self.draft);
+        let result = self.drafts.save();
+        self.done(result.context("草稿未能保存到本机，请检查可用磁盘空间。"));
+    }
     fn open(&mut self, kind: Overlay) {
         self.error.clear();
+        self.ime = None;
         self.prefs = self.app.prefs.clone();
         self.used = self
             .prefs
@@ -188,6 +216,7 @@ impl Desktop {
     }
     fn close(&mut self) {
         self.overlay = None;
+        self.ime = None;
         self.selection = None;
         self.error.clear();
         self.secret.zeroize();
@@ -208,17 +237,12 @@ impl Desktop {
     }
     fn change(&mut self, f: impl FnOnce(&mut Controller) -> anyhow::Result<()>) {
         let old = self.app.chat.id;
+        let place = self.place();
+        self.drafts.put(&place, &self.draft);
         let result = f(&mut self.app);
         if self.done(result).is_some() {
             if old != self.app.chat.id {
-                let text = std::mem::take(&mut self.draft);
-                if !text.trim().is_empty()
-                    && self.drafts.len() < 50
-                    && !light_qwen_cloud::access::has_plan_key(&text)
-                {
-                    self.drafts.insert(old, text);
-                }
-                self.draft = self.drafts.remove(&self.app.chat.id).unwrap_or_default();
+                self.draft = self.drafts.get(&self.place());
                 self.filter.clear();
                 self.search = Default::default();
                 self.navigation = Default::default();
@@ -241,16 +265,15 @@ impl Desktop {
         }
     }
     fn select_project(&mut self, path: &Path) {
-        let draft = if self.app.chat.project.is_none() {
-            Some(self.draft.clone())
-        } else {
-            None
-        };
+        // Text written before a project was chosen is meant for that project.
+        let from = self.app.chat.project.is_none().then(|| self.place());
+        let text = self.draft.clone();
         self.change(|a| a.project(path));
-        if let Some(d) = draft
+        if let Some(from) = from
             && self.app.chat.project.is_some()
         {
-            self.draft = d;
+            self.drafts.forget(&from);
+            self.draft = drafts::join(std::mem::take(&mut self.draft), &text);
         }
     }
     fn quote(&mut self, t: &str) {
@@ -309,11 +332,28 @@ impl Desktop {
             self.set_focus = true;
             return;
         }
+        let place = self.place();
         let result = self.app.send(&self.draft);
         if self.done(result).is_some() {
             self.draft.clear();
+            self.drafts.forget(&place);
+            self.save_drafts();
             self.navigation.latest(&self.app.chat);
             self.set_focus = true;
+        }
+    }
+    /// Ask the last question again. The text being drafted stays as it is.
+    fn retry(&mut self) {
+        if self.app.busy() {
+            return;
+        }
+        if !self.app.access.configured() {
+            self.open(Overlay::Settings);
+            return;
+        }
+        let result = self.app.retry_last();
+        if self.done(result).is_some() {
+            self.navigation.latest(&self.app.chat);
         }
     }
     fn import_list(&mut self) {
@@ -454,14 +494,7 @@ impl Desktop {
                         self.open(Overlay::Branch(self.app.chat.id, index));
                     }
                 }
-                transcript::Interaction::RetryLast => {
-                    if !self.app.busy()
-                        && let Some(prev) = self.app.last_user_prompt().map(str::to_owned)
-                    {
-                        self.draft = prev;
-                        self.start();
-                    }
-                }
+                transcript::Interaction::RetryLast => self.retry(),
             }
         }
         self.composer(ui, c, rect(x, y, w, bottom - y));
@@ -505,14 +538,21 @@ impl Desktop {
                 self.close();
             }
         }
-        ctx.input(|i| {
-            for e in &i.events {
-                if let egui::Event::Ime(ime) = e {
-                    self.ime = matches!(ime,ImeEvent::Preedit{text,..} if !text.is_empty());
-                }
-            }
-        });
-        if self.overlay.is_none() && !self.ime {
+        let place = self.place();
+        self.drafts.put(&place, &self.draft);
+        match self.drafts.due() {
+            Some(left) if left.is_zero() => self.save_drafts(),
+            Some(left) => ctx.request_repaint_after(left),
+            None => {}
+        }
+        // A hidden window and the second pass of a frame get no new input.
+        let time = ctx.input(|i| i.time);
+        if time == self.clock {
+            return;
+        }
+        self.clock = time;
+        self.watch_ime(ctx);
+        if self.overlay.is_none() && !self.composing() {
             let dropped = ctx.input(|i| {
                 i.raw
                     .dropped_files
@@ -562,6 +602,31 @@ impl Desktop {
             }
         }
     }
+    /// Some input methods stay silent when a click ends a composition, so
+    /// the state is also dropped with the focus that started it.
+    fn watch_ime(&mut self, ctx: &Context) {
+        let focused = ctx.memory(|m| m.focused());
+        ctx.input(|i| {
+            for e in &i.events {
+                match e {
+                    egui::Event::Ime(ImeEvent::Preedit { text, .. }) => {
+                        self.ime = focused.filter(|_| !text.is_empty());
+                    }
+                    egui::Event::Ime(ImeEvent::Commit(_))
+                    | egui::Event::WindowFocused(false)
+                    | egui::Event::PointerButton {
+                        button: PointerButton::Primary,
+                        pressed: true,
+                        ..
+                    } => self.ime = None,
+                    _ => {}
+                }
+            }
+        });
+        if self.ime != focused {
+            self.ime = None;
+        }
+    }
 }
 
 impl eframe::App for Desktop {
@@ -609,6 +674,7 @@ impl Desktop {
 }
 impl Drop for Desktop {
     fn drop(&mut self) {
+        self.save_drafts();
         self.secret.zeroize();
     }
 }
