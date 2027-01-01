@@ -493,8 +493,8 @@ class QwenApp {
       if (act === 'close-modal' && target.classList.contains('lqc-modal-backdrop') && e.target !== target) {
         return;
       }
-      // Folders are often double-clicked. The second click would land on
-      // whatever the new list shows at the same place.
+      // Folders and the send button are often double-clicked. The second click
+      // would land on what has taken their place: another folder, or "stop".
       if (act && !(e.detail > 1 && target.dataset.once !== undefined)) void this.handleAction(act, target);
     });
 
@@ -1340,7 +1340,7 @@ class QwenApp {
           </select>
           <button type="button" class="lqc-btn sm ghost" data-tab="files" ${!s.project ? 'disabled' : ''} title="引用项目文件">引用</button>
           <button type="button" class="lqc-btn sm ghost" data-act="open-templates" title="快捷模板">模板</button>
-          <button type="button" class="lqc-send-btn ${s.busy ? 'stop' : ''}" data-act="${s.busy ? 'stop' : 'send'}" title="${s.busy ? '停止' : '发送'}">${s.busy ? '■' : '↑'}</button>
+          <button type="button" class="lqc-send-btn ${s.busy ? 'stop' : ''}" data-once data-act="${s.busy ? 'stop' : 'send'}" title="${s.busy ? '停止' : '发送'}">${s.busy ? '■' : '↑'}</button>
         </div>
       </div>
       <div class="lqc-composer-foot">
@@ -1409,7 +1409,7 @@ class QwenApp {
     return `<div class="lqc-center-col">
       <div class="lqc-between">
         <div>
-          <strong>${g ? `分支 ${esc(g.branch || 'HEAD')}` : '未检测到 Git 仓库'}</strong>
+          <strong>${g ? `分支 ${esc(g.branch || 'HEAD')}` : this.gitData.error ? '无法读取 Git 仓库' : '未检测到 Git 仓库'}</strong>
           ${g ? `<span class="lqc-muted" style="margin-left:8px">暂存 ${g.staged} · 未暂存 ${g.unstaged} · 未跟踪 ${g.untracked}</span>` : ''}
         </div>
         <div class="lqc-row">

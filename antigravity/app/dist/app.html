@@ -1112,7 +1112,7 @@ ${i}
           </select>
           <button type="button" class="lqc-btn sm ghost" data-tab="files" ${t.project?"":"disabled"} title="\u5F15\u7528\u9879\u76EE\u6587\u4EF6">\u5F15\u7528</button>
           <button type="button" class="lqc-btn sm ghost" data-act="open-templates" title="\u5FEB\u6377\u6A21\u677F">\u6A21\u677F</button>
-          <button type="button" class="lqc-send-btn ${t.busy?"stop":""}" data-act="${t.busy?"stop":"send"}" title="${t.busy?"\u505C\u6B62":"\u53D1\u9001"}">${t.busy?"\u25A0":"\u2191"}</button>
+          <button type="button" class="lqc-send-btn ${t.busy?"stop":""}" data-once data-act="${t.busy?"stop":"send"}" title="${t.busy?"\u505C\u6B62":"\u53D1\u9001"}">${t.busy?"\u25A0":"\u2191"}</button>
         </div>
       </div>
       <div class="lqc-composer-foot">
@@ -1161,7 +1161,7 @@ ${i}
     </div>`}renderGitTab(t){if(!t.project)return'<div class="lqc-muted">\u8BF7\u5148\u9009\u62E9\u9879\u76EE\u6587\u4EF6\u5939\u3002</div>';let o=this.gitData.git??t.git;return`<div class="lqc-center-col">
       <div class="lqc-between">
         <div>
-          <strong>${o?`\u5206\u652F ${_(o.branch||"HEAD")}`:"\u672A\u68C0\u6D4B\u5230 Git \u4ED3\u5E93"}</strong>
+          <strong>${o?`\u5206\u652F ${_(o.branch||"HEAD")}`:this.gitData.error?"\u65E0\u6CD5\u8BFB\u53D6 Git \u4ED3\u5E93":"\u672A\u68C0\u6D4B\u5230 Git \u4ED3\u5E93"}</strong>
           ${o?`<span class="lqc-muted" style="margin-left:8px">\u6682\u5B58 ${o.staged} \xB7 \u672A\u6682\u5B58 ${o.unstaged} \xB7 \u672A\u8DDF\u8E2A ${o.untracked}</span>`:""}
         </div>
         <div class="lqc-row">

@@ -197,6 +197,46 @@ test('panel app', {
     assert.equal(await value(DRAFT), '未发送的草稿');
   });
 
+  await t.test('text of a new conversation waits for the next one', async () => {
+    await page.click(`.lqc-rail ${act('new-chat')}`);
+    await until(async () => (await value(DRAFT)) === '', 'an empty composer');
+    await page.type(DRAFT, '新对话中未发送的内容');
+    await resume();
+    assert.equal(await value(DRAFT), '未发送的草稿');
+    await page.click(`.lqc-rail ${act('new-chat')}`);
+    await until(async () => (await value(DRAFT)) === '新对话中未发送的内容', 'the unsent text');
+    await resume();
+  });
+
+  await t.test('a double click sends once, and the sent text is no draft any more', async () => {
+    let sent = false;
+    host.view.edit = (snapshot) => Object.assign(snapshot, { configured: true, busy: sent, status: `步骤 ${host.view.step}` });
+    await next();
+    host.answers.send = async () => {
+      // Slower than the pause after which a draft is saved.
+      await sleep(600);
+      sent = true;
+      host.view.step += 1;
+      const snapshot = await state();
+      host.view.edit(snapshot);
+      return { ok: true, snapshot: { ...snapshot, version: `view-${host.view.step}`, revision: host.view.step } };
+    };
+    await page.type(DRAFT, '马上发送');
+    const before = host.calls.length;
+    const at = await page.locate(`.lqc-composer ${act('send')}`);
+    await page.mouse('mousePressed', at);
+    await page.mouse('mouseReleased', at);
+    await page.shown(`.lqc-composer ${act('stop')}`);
+    await page.mouse('mousePressed', at, 2);
+    await page.mouse('mouseReleased', at, 2);
+    await sleep(400);
+    assert.deepEqual(host.calls.slice(before).map((call) => call.action).filter((name) => name !== 'state'), ['send']);
+    assert.equal(await value(DRAFT), '');
+    delete host.answers.send;
+    host.view.edit = null;
+    await page.shown(`.lqc-composer ${act('send')}`);
+  });
+
   await t.test('settings text survives updates until it is saved', async () => {
     await page.click('[data-tab="settings"]');
     await page.type('#s-custom', '改动后列出验证步骤');
@@ -251,6 +291,7 @@ test('panel app', {
     await page.click('[data-tab="git"]');
     await page.shown('[data-key="git-error"]');
     assert.match(await text('[data-key="git-error"]'), /示例/);
+    assert.ok(!(await text('.lqc-body')).includes('未检测到'), 'an unreadable repository is not called missing');
     await page.click('[data-tab="chat"]');
   });
 
