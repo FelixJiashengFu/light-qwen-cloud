@@ -1,10 +1,12 @@
 {
   "mcpServers": {
     "qwen": {
-      "command": "${PLUGIN_ROOT}/bin/light-qwen-mcp.exe",
-      "args": [
-        "--data-dir=${PLUGIN_DATA}"
-      ]
+      "command": "cmd.exe",
+      "args": ["/d", "/c", "bin\\light-qwen-mcp.exe"],
+      "cwd": "${PLUGIN_ROOT}",
+      "env": {
+        "LIGHT_QWEN_DATA_DIR": "${PLUGIN_DATA}"
+      }
     }
   }
 }
