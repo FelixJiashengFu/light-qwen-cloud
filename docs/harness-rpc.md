@@ -48,7 +48,11 @@
 
 分支动作成功时，顶层的 `editorText` 仅在这一条响应中交给编辑器，新快照的 `branchOf` 指向来源对话。搜索、引用和分支均不发起模型调用。`undo` 是反向差异卡，完整文件副本只留在当前助手的内存中。`turnReport` 是上一轮的本机用量说明，旧记录中可为空。主聊天工具无权调用上述侧栏写动作。
 
-v0.4.0 快照新增字段：`projects`、`canPersistKey`、`thinkingByModel`、`savedDraft`、`undoCount`、`commandTimeoutSecs`、`maxRounds`、`maxOutput`、`tokenStop`、`loadProjectInstructions`、`customInstructions`、`creditUsed`、`creditLimit`、`creditUpdated`、`templates`、`projectInstructions`、`git`、`lastPrompt`、`usage.cached`、`context.estTokens` 及每条消息的 `reasoning`。Antigravity MCP App 通过 `_meta.ui.visibility = ["app"]` 专用工具 `qwen_panel_rpc` 复用同一套协议，详见 [docs/antigravity.md](antigravity.md)。
+v0.4.0 快照新增字段：`projects`、`canPersistKey`、`thinkingByModel`、`savedDraft`、`undoCount`、`commandTimeoutSecs`、`maxRounds`、`maxOutput`、`tokenStop`、`loadProjectInstructions`、`customInstructions`、`creditUsed`、`creditLimit`、`creditUpdated`、`templates`、`projectInstructions`、`git`、`lastPrompt`、`usage.cached`、`context.estTokens` 及每条消息的 `reasoning`。
+
+v0.5.0 新增：快照字段 `maxOutputLimit`（单次输出上限的最大值）、`plans`（套餐名称与每月 Credits），消息字段 `reply`（回合中对提问的回答）。动作 `acknowledge_usage` 确认缺少用量的请求，`browse_dirs` 可带 `typed: true`，路径不存在时返回错误，结果另有 `selectable` 和 `more`，Windows 盘符的上一级是 `::drives`。`git_status` 另有 `diffError`。
+
+Antigravity MCP App 通过 `_meta.ui.visibility = ["app"]` 专用工具 `qwen_panel_rpc` 复用同一套协议，详见 [docs/antigravity.md](antigravity.md)。
 
 成功响应示例（省略宿主配对用的数字 id）。`revision` 递增，轮询时忽略过期响应。空字符串指无内容。模型列表由助手进程提供。mode 可选 Chat、Read、Review。只有单独调用 enable_yolo 后才会出现 Yolo。thinking 使用快照 thinkingOptions 中当前模型允许的 value。候选有 Default、On、Off、Low、Medium、High、XHigh 和 Max。thinkingHint 解释当前模型的限制，切换模型会恢复上次选择。问题 approval.question 为 true 时需用户填非空 answer。普通决定 answer 可省略。
 

@@ -119,7 +119,7 @@ Mac 程序、助手和 MCP 服务使用 ad-hoc 签名，未经 Apple 公证。Wi
 | --- | --- | --- |
 | <img src="docs/images/panel-mac.png" width="275" alt="Harness 侧栏中的模型、权限和推理强度选择"> | <img src="docs/images/panel-yolo.png" width="275" alt="侧栏红色 YOLO 标记和自动执行提示"> | `qwen_open` 打开面板<br><br>`qwen_draft` 把任务放到草稿，等本人发送<br><br>`qwen_status` 查看状态<br><br>`qwen_read` 在主动开启共享后读取最近正文<br><br>`qwen_interrupt` 停止当前回合 |
 
-插件按本机单人使用设计。v0.3.0 在 macOS 的 Harness 0.4.0-rc.1 Web 版验证了侧栏交互，保留原有桌面连接修复。桌面和侧栏各自保存记录与设置，同一订阅共享 Credits。主聊天不能代你开启 YOLO、发送任务或批准操作。[插件安装与操作](harness/package/README.md)
+插件按本机单人使用设计。桌面和侧栏各自保存记录与设置，同一订阅共享 Credits。主聊天不能代你开启 YOLO、发送任务或批准操作。[插件安装与操作](harness/package/README.md)
 
 ## 从源码构建
 

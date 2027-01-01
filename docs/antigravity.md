@@ -1,6 +1,6 @@
 # 在 Antigravity 中使用 Light QwenCloud
 
-Light QwenCloud **v0.4.0** 提供原生 Rust **Antigravity 插件 + MCP App**，由单一静态编译的 `light-qwen-mcp`（stdio JSON-RPC 2.0）与内嵌离线单文件前端（`antigravity/app/dist/app.html`）组成。无需安装 Node.js、Electron 或 DeepSeek Harness 即可在 Antigravity 侧栏（`aux_pane`）和全屏页面（`global`）中直接使用。
+Light QwenCloud 提供原生 Rust **Antigravity 插件 + MCP App**，由单一静态编译的 `light-qwen-mcp`（stdio JSON-RPC 2.0）与内嵌离线单文件前端（`antigravity/app/dist/app.html`）组成。无需安装 Node.js、Electron 或 DeepSeek Harness 即可在 Antigravity 侧栏（`aux_pane`）和全屏页面（`global`）中直接使用。
 
 ## 安装方式
 
@@ -9,7 +9,8 @@ Light QwenCloud **v0.4.0** 提供原生 Rust **Antigravity 插件 + MCP App**，
 打包产物包括：
 
 - 可安装目录：`dist/light-qwen-cloud-antigravity/`
-- 发行 ZIP：`dist/antigravity-light-qwen-cloud-v0.4.0-macOS-universal.zip`
+- Windows 发行 ZIP：`dist/antigravity-light-qwen-cloud-v0.5.0-Windows-x64.zip`
+- macOS 发行 ZIP：`dist/antigravity-light-qwen-cloud-v0.5.0-macOS-universal.zip`
 
 解压后可通过 Antigravity CLI 或插件目录安装：
 
@@ -18,11 +19,19 @@ Light QwenCloud **v0.4.0** 提供原生 Rust **Antigravity 插件 + MCP App**，
 agy plugin validate /path/to/light-qwen-cloud-antigravity --strict --json
 agy plugin install /path/to/light-qwen-cloud-antigravity
 
-# 方式 B：手动复制到 Antigravity 插件目录
+# 方式 B：手动复制到 Antigravity 插件目录（macOS）
 cp -R /path/to/light-qwen-cloud-antigravity ~/.gemini/config/plugins/light-qwen-cloud
 chmod +x ~/.gemini/config/plugins/light-qwen-cloud/bin/light-qwen-mcp \
          ~/.gemini/config/plugins/light-qwen-cloud/antigravity/launch.sh
 ```
+
+Windows 在 PowerShell 中安装，路径换成实际的解压位置：
+
+```powershell
+agy plugin install "D:\Apps\light-qwen-cloud-antigravity"
+```
+
+Windows 包里的 `mcp_config.json` 以插件目录为工作目录启动 `bin\light-qwen-mcp.exe`，不需要 `launch.sh` 和 `chmod`。
 
 > 插件使用独立的本地数据目录（`${PLUGIN_DATA}`，未指定时回退到 `antigravity` 子目录）和隔离的系统钥匙串账户（`Antigravity Token Plan`），与独立桌面版及 DeepSeek Harness 侧栏互不覆盖。
 
@@ -36,8 +45,9 @@ cd antigravity/app && npm ci && npm run build && npm run verify && cd ../..
 cargo build --locked --bin light-qwen-mcp
 cd antigravity/app && npm run test:app && cd ../..
 
-# 构建 macOS 通用二进制（arm64 + x86_64）并执行离线 MCP 协议自检
-rustup target add aarch64-apple-darwin x86_64-apple-darwin
+# 为当前系统打包，并按包内配置启动服务做离线协议自检
+# macOS 生成通用二进制，需先安装两个目标：
+# rustup target add aarch64-apple-darwin x86_64-apple-darwin
 cargo run --locked --manifest-path harness/pack/Cargo.toml -- --antigravity
 ```
 
