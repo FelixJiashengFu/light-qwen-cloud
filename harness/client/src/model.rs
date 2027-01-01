@@ -330,6 +330,7 @@ mod tests {
                 "send",
                 "retry",
                 "interrupt",
+                "acknowledge_usage",
                 "decide",
                 "clear_draft",
                 "delete",

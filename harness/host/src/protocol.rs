@@ -248,7 +248,7 @@ pub fn body(raw: &[u8]) -> Check<Value> {
     // error, including `browse_dirs`: the project always comes from the host.
     let (required, optional): (&[&str], &[&str]) = match action {
         "state" => (&[], &["ifVersion"]),
-        "new" | "interrupt" | "detach_project" | "import_list" => (&[], &[]),
+        "new" | "interrupt" | "detach_project" | "import_list" | "acknowledge_usage" => (&[], &[]),
         "workspace" => (&["sessionId"], &[]),
         "key" => (&["value"], &["save"]),
         "configure" => (
@@ -587,6 +587,7 @@ mod tests {
             json!({"action":"enable_yolo","confirmed":true}),
             json!({"action":"undo_edit","editId":"demo","confirmed":true}),
             json!({"action":"interrupt"}),
+            json!({"action":"acknowledge_usage"}),
             json!({"action":"decide","approvalId":"a","allow":false}),
             json!({"action":"decide","approvalId":"a","allow":false,"answer":"请先改测试"}),
             json!({"action":"clear_draft","draftId":"b"}),

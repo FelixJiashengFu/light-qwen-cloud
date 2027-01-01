@@ -145,7 +145,7 @@ pub fn panel() -> String {
         <div data-ui="progress" hidden class="lqc-progress"><span></span><span data-ui="progress_text"></span></div>
       </div>
       <div class="lqc-pending" data-ui="pending" hidden></div>
-      <button class="lqc-undo-link" data-act="undo" type="button" hidden>撤销最近一次文本替换</button>
+      <button class="lqc-undo-link" data-act="undo" type="button" hidden>撤销最近一次文件修改</button>
       <div class="lqc-draft" data-ui="incoming" hidden>
         <strong>主聊天发来草稿</strong><div data-ui="incoming_text"></div>
         <div class="lqc-row"><button type="button" data-act="rejectdraft">忽略</button><button type="button" class="lqc-soft" data-act="acceptdraft">加入输入框</button></div>
@@ -227,6 +227,10 @@ pub fn panel() -> String {
         <section class="lqc-block">
          <div class="lqc-row"><strong>本机会话用量</strong>{}</div>
          <p data-ui="usage"></p>
+         <div class="lqc-stack" data-ui="unreported_row" hidden>
+          <p class="lqc-risk" data-ui="unreported"></p>
+          <div class="lqc-row lqc-actions"><button type="button" data-act="acknowledge" class="lqc-soft">核对用量并继续</button></div>
+         </div>
          <p class="lqc-turn-report" data-ui="turn_report"></p>
          <p>本机记录的是模型报告的 token 数。实际 Credits 以官方控制台为准。</p>
         </section>
@@ -298,12 +302,12 @@ pub fn panel() -> String {
       </div>
     </div>
     <div class="lqc-screen lqc-inner" data-ui="undo_page" hidden>
-      <div class="lqc-subhead">{}<h2>撤销最近一次文本替换</h2></div>
+      <div class="lqc-subhead">{}<h2>撤销最近一次文件修改</h2></div>
       <div class="lqc-scroll">
         <section class="lqc-block">
           <strong data-ui="undo_label"></strong>
           <pre data-ui="undo_preview" tabindex="0"></pre>
-          <p>仅恢复这次内置替换。文件内容若有变化，将停止操作。不能撤销命令或新建文件。</p>
+          <p>只撤销这一次内置修改，新建的文件会被删除。文件若已变化，操作会停止。命令产生的改动不受影响。</p>
           <p data-ui="undo_note" class="lqc-risk"></p>
           <button type="button" data-act="confirm_undo" class="lqc-destructive">确认撤销</button>
           <button type="button" data-ui="undo_cancel" data-act="back">取消</button>
@@ -341,11 +345,15 @@ pub fn panel() -> String {
         external(KEYS, "获取密钥"),
         external(PLAN, "查看 Credits"),
         number("每轮最多请求", "max_rounds", "1 到 32"),
-        number("单次输出上限", "max_output", "256 到 65,536 tokens"),
+        number("单次输出上限", "max_output", "256 到 131,072 tokens"),
         number("会话暂停阈值", "token_stop", "累计 tokens，0 为不限"),
         number("命令超时", "timeout", "30 到 600 秒"),
         number("已用", "credit_used", "留空为未记录"),
-        number("总额度", "credit_limit", "1 到 100,000,000"),
+        number(
+            "总额度",
+            "credit_limit",
+            "Lite 20,000 · Essential 45,000 · Standard 80,000 · Pro 200,000"
+        ),
         icon_btn("back", "back", "返回对话"),
         icon_btn("back", "back", "返回对话"),
         icon_btn("back", "back", "返回对话"),

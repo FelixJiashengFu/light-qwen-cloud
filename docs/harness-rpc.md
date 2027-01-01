@@ -26,7 +26,7 @@
 | retry | `expectedMode`、`expectedScope`、`expectedVersion`（均必填） | 重发上一条问题。守卫字段与 send 相同，任一不符即拒绝。上一轮没有产生内容时不会重复记录问题。 |
 | pin | `conversationId` | 置顶或取消置顶当前项目内的记录。 |
 | rename | `conversationId`、`title` | 修改当前项目内的名称，1 到 80 个字符。 |
-| undo_edit | `editId`、`confirmed: true` | 空闲时确认按 LIFO 顺序撤销当前对话最近一次内置单次或批量文本替换（最多保留 16 步）。要求允许写入，且目标仍与替换后的文件一致。 |
+| undo_edit | `editId`、`confirmed: true` | 空闲时确认按 LIFO 顺序撤销当前对话最近一次内置修改，包括替换文本和新建文件（最多保留 16 步）。要求允许写入，且文件在修改后没有变化。 |
 | workspace | sessionId 字符串 | 宿主解析为 path 字符串和 sessionId 传给子进程。每次需要跟随当前项目时调用，重复传同一项目不会清空会话。 |
 | key | value 字符串，不超过 4096 字节，`save` 可选布尔值 | 默认只用于本次进程。`save: true` 时宿主先向助手查询状态，仅当快照的 `canPersistKey` 为 true 才转发，否则返回 409。空字符串清除当前密钥和已保存的密钥。任何响应都不含密钥。 |
 | configure | model、mode、thinking、share、`maxRounds`、`maxOutput`、`tokenStop`、`commandTimeoutSecs`、`autoRetry`、`loadProjectInstructions`、`customInstructions`、`creditUsed`、`creditLimit`（至少一项）。不能用 configure 开启 YOLO | 配置个人套餐与高级参数。数值为非负整数，`customInstructions` 不超过 8 KiB，`creditUsed` 为 null 时清除记录。`autoRetry` 只在服务拒绝开始处理时重发，最多 3 次。 |
@@ -37,7 +37,7 @@
 | browse_files | 可选 `query`（256 字节内）、`limit`（1 到 500） | 按文件名或通配符列出项目内的文本文件，返回 `files`。 |
 | file_preview | `path`，可选 `first`、`last` | 预览一段原文，至多 500 行，返回 `path`、`totalLines`、`first`、`last`、`content`。 |
 | file_excerpt | `path`，可选 `first`、`last`、`draft` | 生成带文件名和行号的引用文本，返回 `text`。不会发送任务。 |
-| git_status | 可选 `path`、`staged` | 返回 `git` 摘要与 `diff` 文本。不在仓库中时 `git` 为 null。 |
+| git_status | 可选 `path`、`staged` | 返回 `git` 摘要与 `diff` 文本，无法生成差异时返回 `diffError`。不在仓库中时 `git` 为 null。 |
 | save_draft | `text`（64 KiB 内） | 按会话在助手内存中保存未发送的草稿，只返回 `{"ok":true}`，不改变版本。空文本清除，含密钥时不保存。发送成功后自动清除，助手退出后失效。 |
 | template_save / template_delete | `name`、`text`（8 KiB 内）、可选 `id` / `id` | 新增、修改或删除提示模板。 |
 | new | 无 | 当前项目新建会话。 |
@@ -45,10 +45,11 @@
 | enable_yolo | confirmed 必须为 true | 先核对项目并确认风险。要求非空的绑定会话，授权仅限当前对话。 |
 | send | `text`、`expectedMode`、`expectedScope`、`expectedVersion` | 新客户端提交时携带可见的权限、历史范围和版本。任一不符即拒绝，禁止自动重发。旧客户端可省略范围和版本，YOLO 必须携带权限。 |
 | interrupt | 无 | 停止。 |
+| acknowledge_usage | 无 | 用户已核对缺少用量的请求。会话设有阈值时，确认后才能继续。 |
 | decide | approvalId 字符串、allow 布尔值、可选 answer（8 KiB 内） | 允许一次、回复提问或拒绝。拒绝时 answer 作为原因告知模型。 |
 | clear_draft | draftId 字符串 | 用户已接收或放弃来自工具的草稿。 |
 
-`path` 只接受项目内的相对路径。宿主拒绝绝对路径、盘符、`..` 和控制字符，助手再次核对，并拒绝链接和受保护的文件。浏览本机目录的 `browse_dirs` 只供 Antigravity MCP App 使用，Harness 宿主拒绝此动作，项目目录始终由宿主提供。
+`path` 只接受项目内的相对路径。宿主拒绝绝对路径、盘符、`..` 和控制字符，助手再次核对，并拒绝链接和受保护的文件。浏览本机目录的 `browse_dirs` 只供 Antigravity MCP App 使用（可带 `typed: true`，路径不存在时返回错误；Windows 盘符的上一级是 `::drives`），Harness 宿主拒绝此动作，项目目录始终由宿主提供。
 
 `browse_files`、`file_preview`、`file_excerpt`、`git_status`、`export_markdown` 和 `import_list` 只返回各自的数据，不含快照，也不改变版本。侧栏让这些查询与状态轮询并行，只显示最近一次查询的结果。
 
@@ -60,11 +61,9 @@
 
 v0.4.0 快照新增字段：`projects`、`canPersistKey`、`thinkingByModel`、`savedDraft`、`undoCount`、`commandTimeoutSecs`、`maxRounds`、`maxOutput`、`tokenStop`、`loadProjectInstructions`、`customInstructions`、`creditUsed`、`creditLimit`、`creditUpdated`、`templates`、`projectInstructions`、`git`、`lastPrompt`、`usage.cached`、`context.estTokens` 及每条消息的 `reasoning`。
 
-v0.5.0 新增：快照字段 `maxOutputLimit`（单次输出上限的最大值）、`plans`（套餐名称与每月 Credits），消息字段 `reply`（回合中对提问的回答）。动作 `acknowledge_usage` 确认缺少用量的请求，`browse_dirs` 可带 `typed: true`，路径不存在时返回错误，结果另有 `selectable` 和 `more`，Windows 盘符的上一级是 `::drives`。`git_status` 另有 `diffError`。
-
 Antigravity MCP App 通过 `_meta.ui.visibility = ["app"]` 专用工具 `qwen_panel_rpc` 复用同一套协议，详见 [docs/antigravity.md](antigravity.md)。
 
-v0.5.0 快照新增 `autoRetry`。Harness 侧栏开始使用上述字段和对应动作。`savedDraft` 是当前会话保存的草稿，仅在侧栏首次打开该会话时填入输入框。`git` 来自后台查询，任务进行中为 null。`lastPrompt` 为最近一条问题，至多 4,000 个字符，可供 retry 前核对。
+v0.5.0 快照新增 `autoRetry`、`maxOutputLimit`（单次输出上限的最大值）、`plans`（套餐名称与每月 Credits），消息新增 `reply`（回合中对提问的回答）。Harness 侧栏开始使用上述字段和对应动作。`savedDraft` 是当前会话保存的草稿，仅在侧栏首次打开该会话时填入输入框。`git` 来自后台查询，任务进行中为 null。`lastPrompt` 为最近一条问题，至多 4,000 个字符，可供 retry 前核对。
 
 宿主只把固定名单内的环境变量交给助手，其中包括 `HTTPS_PROXY`、`HTTP_PROXY`、`ALL_PROXY`、`NO_PROXY` 及其小写形式。助手运行的命令使用单独的名单，不会得到代理设置和密钥。
 

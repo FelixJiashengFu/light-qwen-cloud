@@ -615,9 +615,9 @@ impl View {
         self.hide_btn("undo", s.undo.is_none() || s.busy || other);
         if let Some(btn) = self.button("undo") {
             let text = if s.undo_count > 1 {
-                format!("撤销最近一次文本替换（共 {} 步）", s.undo_count)
+                format!("撤销最近一次文件修改（共 {} 步）", s.undo_count)
             } else {
-                "撤销最近一次文本替换".to_owned()
+                "撤销最近一次文件修改".to_owned()
             };
             if btn.text_content().as_deref() != Some(text.as_str()) {
                 btn.set_text_content(Some(&text));
@@ -754,8 +754,17 @@ impl View {
                 s.usage.requests
             )
         };
+        self.hide("unreported_row", s.usage.unreported == 0);
+        self.btn("acknowledge", blocked);
         if s.usage.unreported > 0 {
-            usage.push_str(&format!(" · {} 次未返回用量", s.usage.unreported))
+            usage.push_str(&format!(" · {} 次未返回用量", s.usage.unreported));
+            self.txt(
+                "unreported",
+                &format!(
+                    "{} 次请求缺少完整用量，实际消耗可能更高。设有会话阈值时，核对后才能继续。",
+                    s.usage.unreported
+                ),
+            );
         }
         if let Some(el) = self.el("tokens") {
             attr(&el, "title", &usage)
@@ -1184,6 +1193,7 @@ impl View {
         let path = || btn.get_attribute("data-path");
         match action.as_str() {
             "retry" if s.can_retry() => app.act(self, json!({"action":"retry"})),
+            "acknowledge" => app.act(self, json!({"action":"acknowledge_usage"})),
             "files" if s.can_reference() => self.open_files(app),
             "open_file" => {
                 if let Some(path) = path() {
