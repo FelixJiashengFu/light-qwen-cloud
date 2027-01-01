@@ -268,7 +268,7 @@ impl Desktop {
         paint_box(&p, r, 18, c.card, outline);
         let x = r.left() + 17.;
         let y = r.bottom() - 26.;
-        let input_r = rect(x, r.top() + 14., r.width() - 34., r.height() - 63.);
+        let input_r = rect(x, r.top() + 14., r.width() - 62., r.height() - 63.);
         let mut editor = sub(ui, input_r, "editor");
         let mut pressed = false;
         ScrollArea::vertical()
@@ -306,6 +306,19 @@ impl Desktop {
                 }
                 pressed = submit;
             });
+        if icon(
+            ui,
+            c,
+            pos2(r.right() - 25., r.top() + 25.),
+            Glyph::Template,
+            if cfg!(target_os = "macos") {
+                "提示词模板（⌘ T）"
+            } else {
+                "提示词模板（Ctrl + T）"
+            },
+        ) {
+            self.open(Overlay::Templates);
+        }
         let mode = self.app.prefs.mode;
         let mode_name = mode.label();
         let mode_g = match mode {

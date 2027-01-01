@@ -3,13 +3,16 @@ mod composer;
 mod dialogs;
 mod drafts;
 mod excerpt;
+mod finder;
 mod links;
 mod messages;
 mod paint;
+mod picker;
 #[cfg(debug_assertions)]
 mod preview;
 mod rail;
 mod session;
+mod templates;
 #[cfg(test)]
 mod tests;
 mod transcript;
@@ -55,6 +58,7 @@ enum Overlay {
     Branch(Uuid, usize),
     Guide,
     Link,
+    Templates,
 }
 pub struct Desktop {
     app: Controller,
@@ -65,9 +69,9 @@ pub struct Desktop {
     drafts: drafts::Drafts,
     window: window::Memory,
     filter: String,
-    quick_file_query: String,
-    /// Files matching the query they were listed for.
-    quick_files: Option<(String, Vec<String>)>,
+    finder: finder::Finder,
+    picker: picker::Picker,
+    templates: templates::Templates,
     navigation: transcript::Navigation,
     search: session::Search,
     selection: Option<excerpt::Selection>,
@@ -78,6 +82,10 @@ pub struct Desktop {
     secret: String,
     save_secret: bool,
     prefs: Preferences,
+    /// Custom instructions that were edited but not saved.
+    instructions: Option<String>,
+    /// The project's rules file, as found when Settings opened.
+    rules: Option<String>,
     used: String,
     title_edit: String,
     answer: String,
@@ -149,8 +157,9 @@ impl Desktop {
             drafts,
             window,
             filter: String::new(),
-            quick_file_query: String::new(),
-            quick_files: None,
+            finder: Default::default(),
+            picker: Default::default(),
+            templates: Default::default(),
             navigation: Default::default(),
             search: Default::default(),
             selection: None,
@@ -160,6 +169,8 @@ impl Desktop {
             focus_filter: false,
             secret: String::new(),
             save_secret: false,
+            instructions: None,
+            rules: None,
             used: String::new(),
             title_edit: String::new(),
             answer: String::new(),
@@ -245,6 +256,9 @@ impl Desktop {
         }
     }
     fn open(&mut self, kind: Overlay) {
+        if self.overlay == Some(Overlay::Settings) {
+            self.save_timeout();
+        }
         self.error.clear();
         self.ime = None;
         if self.overlay.is_none() {
@@ -278,9 +292,11 @@ impl Desktop {
         if kind == Overlay::Models {
             self.model_filter.clear();
         }
-        if kind == Overlay::QuickFile {
-            self.quick_file_query.clear();
-            self.quick_files = None;
+        if kind == Overlay::Settings {
+            self.read_rules();
+        }
+        if kind == Overlay::Templates {
+            self.templates.reset();
         }
         if kind == Overlay::Context {
             self.scope_edit = self.app.chat.scope;
@@ -288,8 +304,15 @@ impl Desktop {
         self.overlay = Some(kind);
     }
     fn close(&mut self) {
-        if self.overlay.take().is_some() && std::mem::take(&mut self.refocus) {
+        let closed = self.overlay.take();
+        if closed.is_some() && std::mem::take(&mut self.refocus) {
             self.set_focus = true;
+        }
+        if closed == Some(Overlay::Settings) {
+            self.save_timeout();
+            if self.instructions.is_some() {
+                self.hint("自定义指令还没有保存，再次打开设置可以继续编辑。");
+            }
         }
         self.ime = None;
         self.selection = None;
@@ -331,13 +354,7 @@ impl Desktop {
             self.hint("请等待本轮结束。");
             return;
         }
-        let mut d = rfd::FileDialog::new().set_title("选择信任的项目文件夹");
-        if let Some(p) = &self.app.chat.project {
-            d = d.set_directory(p)
-        }
-        if let Some(path) = d.pick_folder() {
-            self.select_project(&path);
-        }
+        self.ask_path(picker::Ask::Project { then_yolo: false });
     }
     fn select_project(&mut self, path: &Path) {
         // Text written before a project was chosen is meant for that project.
@@ -370,21 +387,10 @@ impl Desktop {
             };
             chat
         };
-        let name = format!(
-            "QwenCloud-{}-{}.md",
-            chrono::Local::now().format("%Y%m%d-%H%M"),
-            &id.to_string()[..8]
-        );
-        if let Some(path) = rfd::FileDialog::new()
-            .set_title("导出对话正文")
-            .add_filter("Markdown", &["md"])
-            .set_file_name(name)
-            .save_file()
-            && self.done(export_new(&path, &chat.markdown())).is_some()
-        {
-            self.close();
-            self.success("已导出 Markdown。");
-        }
+        self.ask_path(picker::Ask::Export {
+            chat: id,
+            text: chat.markdown(),
+        });
     }
     fn go(&mut self, url: &str) {
         #[cfg(test)]
@@ -627,6 +633,7 @@ impl Desktop {
             Some(left) => ctx.request_repaint_after(left),
             None => {}
         }
+        self.poll_picker();
         let zoom = ctx.zoom_factor();
         ctx.input(|i| self.window.watch(i.viewport(), zoom));
         match self.window.due() {
@@ -697,7 +704,10 @@ impl Desktop {
                 self.open(Overlay::Models);
             }
             if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::P)) {
-                if self.app.chat.project.is_some() && self.app.prefs.mode != Mode::Chat {
+                if let Some(root) = &self.app.chat.project
+                    && self.app.prefs.mode != Mode::Chat
+                {
+                    self.finder.start(root, ctx);
                     self.open(Overlay::QuickFile);
                 } else {
                     self.hint("请先选择项目并启用文件模式。");
@@ -705,6 +715,9 @@ impl Desktop {
             }
             if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::L)) {
                 self.open(Overlay::Context);
+            }
+            if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::T)) {
+                self.open(Overlay::Templates);
             }
             if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::N)) {
                 self.change(Controller::new_chat);
@@ -768,8 +781,9 @@ impl eframe::App for Desktop {
     fn logic(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         self.tick(ctx);
     }
-    fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         self.paint(ui);
+        self.show_picker(ui.ctx(), frame);
     }
 }
 impl Desktop {

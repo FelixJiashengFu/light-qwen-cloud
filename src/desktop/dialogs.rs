@@ -107,6 +107,7 @@ impl Desktop {
             Overlay::Thinking => ("推理强度", 454.),
             Overlay::Guide => ("使用指南", 515.),
             Overlay::Link => ("打开链接", 520.),
+            Overlay::Templates => ("提示词模板", 520.),
         };
         let bounds = ctx.content_rect();
         let frame = Frame::new()
@@ -127,6 +128,7 @@ impl Desktop {
             ),
             Overlay::Context => usize::from(self.app.chat.messages.is_empty()),
             Overlay::Yolo(_) => usize::from(self.app.chat.project.is_some()),
+            Overlay::Templates => self.templates.variant(self.app.prefs.templates.len()),
             _ => 0,
         };
         // Long previews may use the whole window.
@@ -201,6 +203,7 @@ impl Desktop {
                             Overlay::Import => self.import_dialog(ui, c),
                             Overlay::Guide => self.guide(ui, c),
                             Overlay::Link => self.link_dialog(ui, c),
+                            Overlay::Templates => self.templates_dialog(ui, c),
                         }
                     });
             });
@@ -336,63 +339,87 @@ impl Desktop {
         }
         thin(ui, c);
         heading(ui, c, "项目规则与命令超时");
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("命令超时").color(c.hint).size(13.5));
-            let mut timeout = self.app.prefs.command_timeout_secs;
-            if ui
-                .add(DragValue::new(&mut timeout).range(30..=600).suffix(" 秒"))
-                .accessible_name("命令超时，秒")
-                .changed()
-            {
-                let mut p = self.app.prefs.clone();
-                p.command_timeout_secs = timeout;
-                let _ = self.app.settings(p);
-            }
-            let mut retry = self.app.prefs.auto_retry;
-            if ui
-                .checkbox(&mut retry, "繁忙时自动重试")
-                .on_hover_text("仅在服务拒绝开始处理时重发（限流、繁忙或无法连接），最多 3 次。回复中断后不会重发。")
-                .changed()
-            {
-                let mut p = self.app.prefs.clone();
-                p.auto_retry = retry;
-                let _ = self.app.settings(p);
-            }
-            let mut load_inst = self.app.prefs.load_project_instructions;
-            if ui.checkbox(&mut load_inst, "自动加载项目规则").changed() {
-                let mut p = self.app.prefs.clone();
-                p.load_project_instructions = load_inst;
-                let _ = self.app.settings(p);
-            }
+        let idle = !self.busy();
+        ui.add_enabled_ui(idle, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("命令超时").color(c.hint).size(13.5));
+                let timeout = ui
+                    .add(
+                        DragValue::new(&mut self.prefs.command_timeout_secs)
+                            .range(30..=600)
+                            .suffix(" 秒"),
+                    )
+                    .accessible_name("命令超时，秒");
+                // Saved once the value is settled, not on every step.
+                if !timeout.dragged() && !timeout.has_focus() {
+                    self.save_timeout();
+                }
+                let mut retry = self.app.prefs.auto_retry;
+                if ui
+                    .checkbox(&mut retry, "繁忙时自动重试")
+                    .on_hover_text("仅在服务拒绝开始处理时重发（限流、繁忙或无法连接），最多 3 次。回复中断后不会重发。")
+                    .changed()
+                {
+                    let mut p = self.app.prefs.clone();
+                    p.auto_retry = retry;
+                    let result = self.app.settings(p);
+                    self.done(result);
+                }
+                let mut load_inst = self.app.prefs.load_project_instructions;
+                if ui.checkbox(&mut load_inst, "自动加载项目规则").changed() {
+                    let mut p = self.app.prefs.clone();
+                    p.load_project_instructions = load_inst;
+                    let result = self.app.settings(p);
+                    self.done(result);
+                    self.read_rules();
+                }
+            });
         });
-        if let Some(inst) = self.app.project_instructions() {
-            info(
-                ui,
-                c,
-                format!("已检测到 {}（{} 字节）", inst.source, inst.bytes),
-            );
+        if !idle {
+            info(ui, c, "本轮结束后可以修改。");
+        }
+        if let Some(rules) = &self.rules {
+            info(ui, c, rules);
         }
         info(ui, c, "自定义指令（随每轮系统提示附带，最多 8 KiB）");
+        let saved = self.app.prefs.custom_instructions.clone();
+        let mut text = self.instructions.take().unwrap_or_else(|| saved.clone());
         ui.add(
-            TextEdit::multiline(&mut self.prefs.custom_instructions)
+            TextEdit::multiline(&mut text)
                 .desired_rows(3)
                 .desired_width(f32::INFINITY)
                 .frame(field(c))
                 .hint_text("例如：优先使用简洁中文回复，改动后说明验证命令。"),
         )
         .accessible_name("自定义指令");
-        if btn(
-            ui,
-            c,
-            "保存高级设置",
-            Some(Glyph::Check),
-            Kind::Primary,
-            146.,
-        ) {
-            let mut p = self.app.prefs.clone();
-            p.custom_instructions = self.prefs.custom_instructions.clone();
-            self.settings(ui.ctx(), p);
-        }
+        // Closing the window does not discard what was written.
+        let unsaved = text != saved;
+        self.instructions = unsaved.then_some(text.clone());
+        ui.horizontal(|ui| {
+            if btn(
+                ui,
+                c,
+                "保存自定义指令",
+                Some(Glyph::Check),
+                Kind::Primary,
+                158.,
+            ) {
+                let mut p = self.app.prefs.clone();
+                p.custom_instructions = text;
+                let result = self.app.settings(p);
+                if self.done(result).is_some() {
+                    self.instructions = None;
+                    self.close();
+                    self.success("已保存自定义指令。");
+                }
+            }
+            if unsaved {
+                if btn(ui, c, "放弃修改", None, Kind::Plain, 92.) {
+                    self.instructions = None;
+                }
+                info(ui, c, "有未保存的修改");
+            }
+        });
         thin(ui, c);
         let dir = self.app.store.root.clone();
         if btn(
@@ -406,6 +433,28 @@ impl Desktop {
         {
             self.alert(Topic::Other, "无法打开应用数据目录。");
         }
+    }
+    /// Keep the saved value when the new one could not be stored.
+    pub(super) fn save_timeout(&mut self) {
+        let seconds = self.prefs.command_timeout_secs;
+        if seconds == self.app.prefs.command_timeout_secs {
+            return;
+        }
+        let mut p = self.app.prefs.clone();
+        p.command_timeout_secs = seconds;
+        if let Err(e) = self.app.settings(p) {
+            // Also shown after the window was closed.
+            self.error = scrub_error(&e);
+            self.problem(Topic::Other, self.error.clone());
+        }
+        self.prefs.command_timeout_secs = self.app.prefs.command_timeout_secs;
+    }
+    /// Look for a rules file when Settings opens, not on every frame.
+    pub(super) fn read_rules(&mut self) {
+        self.rules = self
+            .app
+            .project_instructions()
+            .map(|i| format!("已检测到 {}（{} 字节）", i.source, i.bytes));
     }
     fn guide(&mut self, ui: &mut Ui, c: Palette) {
         info(
@@ -428,7 +477,7 @@ impl Desktop {
             ),
             (
                 "3   继续会话",
-                "从左侧选择本机对话可接续正文。导入 Qwen Code 会创建本地副本，保留可见正文，原 CLI 日志不变。",
+                "从左侧选择本机对话可接续正文。未发送的草稿按对话和项目分别保存在本机。导入 Qwen Code 会创建本地副本，保留可见正文，原 CLI 日志不变。",
             ),
             (
                 "4   搜索与分支",
@@ -439,15 +488,19 @@ impl Desktop {
                 "把项目里的文本文件拖入窗口，先预览行号再加入草稿。替换文本后，点击顶部的撤销图标可核对差异，确认后恢复最近一次替换。切换对话或退出后将清空撤销记录。",
             ),
             (
+                "6   模板与链接",
+                "输入框右上角可以插入和管理提示词模板，选择后只加入草稿。点击回复中的链接会先显示完整地址，再由你决定复制或打开。",
+            ),
+            (
                 "隐私与用量",
                 "会话正文和操作摘要以明文保存在本机。发送时，正文与本轮工具结果会交由 QwenCloud 全球推理服务处理。实际 Credits 请在官网查看。",
             ),
             (
                 "快捷键",
                 if cfg!(target_os = "macos") {
-                    "⌘ N  新对话      ⌘ O  选择项目      ⌘ B  侧栏\n⌘ F  对话搜索      ⌘ K  模型      ⌘ L  上下文\n⌘ P  快速引用文件      ⌘ Shift O  选文件      ⌘ ,  设置\nShift + Enter  换行      Esc  关闭弹窗"
+                    "⌘ N  新对话      ⌘ O  选择项目      ⌘ B  侧栏\n⌘ F  对话搜索      ⌘ K  模型      ⌘ L  上下文\n⌘ P  快速引用文件      ⌘ Shift O  选文件      ⌘ ,  设置\n⌘ T  提示词模板      Shift + Enter  换行\nEsc  关闭弹窗，处理中连按两次停止本轮"
                 } else {
-                    "Ctrl + N  新对话      Ctrl + O  选择项目      Ctrl + B  侧栏\nCtrl + F  对话搜索      Ctrl + K  模型      Ctrl + L  上下文\nCtrl + P  快速引用文件      Ctrl + Shift + O  选文件      Ctrl + ,  设置\nShift + Enter  换行      Esc  关闭弹窗"
+                    "Ctrl + N  新对话      Ctrl + O  选择项目      Ctrl + B  侧栏\nCtrl + F  对话搜索      Ctrl + K  模型      Ctrl + L  上下文\nCtrl + P  快速引用文件      Ctrl + Shift + O  选文件      Ctrl + ,  设置\nCtrl + T  提示词模板      Shift + Enter  换行\nEsc  关闭弹窗，处理中连按两次停止本轮"
                 },
             ),
         ] {
@@ -518,10 +571,7 @@ impl Desktop {
                 "请先选择可信任的项目。选好后，核对路径再决定是否开启。",
             );
             if wide(ui, c, "选择项目文件夹", Some(Glyph::Folder), Kind::Primary) {
-                self.pick_project();
-                if self.app.chat.project.is_some() {
-                    self.open(Overlay::Yolo(self.app.chat.id));
-                }
+                self.ask_path(picker::Ask::Project { then_yolo: true });
             }
             return;
         };
@@ -921,55 +971,6 @@ impl Desktop {
                 self.change(|a| a.import(conversation));
                 self.candidates.clear();
             }
-        }
-    }
-
-    fn quick_file_dialog(&mut self, ui: &mut Ui, c: Palette) {
-        let Some(root) = self.app.chat.project.clone() else {
-            info(ui, c, "请先选择项目文件夹。");
-            return;
-        };
-        let res = ui.add(
-            TextEdit::singleline(&mut self.quick_file_query)
-                .desired_width(f32::INFINITY)
-                .frame(field(c))
-                .hint_text("输入文件名或 glob（例如 *.rs、src/）"),
-        );
-        let res = res.accessible_name("搜索项目文件");
-        if std::mem::take(&mut self.focus_filter) {
-            res.request_focus();
-        }
-        // Walk the project once per query, not once per frame.
-        if self
-            .quick_files
-            .as_ref()
-            .is_none_or(|(query, _)| query != &self.quick_file_query)
-        {
-            let found =
-                light_qwen_cloud::actions::list_project_files(&root, &self.quick_file_query, 120)
-                    .unwrap_or_default();
-            self.quick_files = Some((self.quick_file_query.clone(), found));
-        }
-        let files = self
-            .quick_files
-            .as_ref()
-            .map(|(_, files)| files.clone())
-            .unwrap_or_default();
-        info(ui, c, format!("匹配 {} 个项目文件", files.len()));
-        let mut chosen = None;
-        ScrollArea::vertical()
-            .max_height(320.)
-            .id_salt("quick-file-list")
-            .show(ui, |ui| {
-                for rel in files {
-                    if row(ui, c, Glyph::Book, &rel, "", false) {
-                        chosen = Some(root.join(rel));
-                    }
-                }
-            });
-        if let Some(full) = chosen {
-            self.quick_files = None;
-            self.preview_file(&full);
         }
     }
 }
