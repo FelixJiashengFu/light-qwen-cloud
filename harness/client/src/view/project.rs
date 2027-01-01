@@ -82,14 +82,20 @@ impl View {
     }
 
     pub(super) fn open_git(self: &Rc<Self>, app: &Rc<Runtime>, path: Option<String>, staged: bool) {
-        {
+        let moved = {
             let mut cache = self.last.borrow_mut();
+            let moved = cache.git_staged != staged || cache.git_path != path;
             cache.git_staged = staged;
             cache.git_path = path.clone();
+            moved
+        };
+        // The old diff would read as the answer to the new question.
+        if moved {
+            self.clear_diff("");
         }
         if self.last.borrow().page != Page::Git {
             self.txt("git_name", "");
-            self.fill("git_diff", "");
+            self.clear_diff("");
             self.hide("git_body", true);
             self.page(app, Page::Git);
         }
@@ -168,6 +174,30 @@ impl View {
         }
     }
 
+    fn clear_diff(&self, reason: &str) {
+        self.fill("git_diff", "");
+        self.hide("git_diff", true);
+        self.txt("git_empty", reason);
+        self.hide("git_empty", reason.is_empty());
+    }
+    /// A lookup failed. The reason is above the page and may have left by the
+    /// time the user looks, so an empty page explains itself.
+    pub fn missed(&self, sent: &Value) {
+        if sent["action"] != "git_status" || self.last.borrow().page != Page::Git {
+            return;
+        }
+        if self
+            .el("git_body")
+            .is_some_and(|el| el.has_attribute("hidden"))
+        {
+            self.txt("git_name", "未能读取 Git 状态，请刷新重试。");
+        } else if self
+            .el("git_diff")
+            .is_some_and(|el| el.has_attribute("hidden"))
+        {
+            self.clear_diff("未能读取差异，请刷新重试。");
+        }
+    }
     fn show_git(&self, git: Option<&Git>, diff: &str) {
         let (staged, filtered) = {
             let cache = self.last.borrow();
@@ -175,7 +205,10 @@ impl View {
         };
         self.hide("git_body", git.is_none());
         let Some(git) = git else {
-            self.txt("git_name", "当前项目不是 Git 仓库，或本机没有可用的 Git。");
+            self.txt(
+                "git_name",
+                "未能读取 Git 状态。请刷新重试，并确认本机已安装 Git。",
+            );
             return;
         };
         self.txt("git_name", git.name());

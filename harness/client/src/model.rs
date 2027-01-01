@@ -230,6 +230,38 @@ pub struct Reply {
     pub items: Vec<Import>,
 }
 
+/// The message above the page. Polls queue behind a slow request in the
+/// helper and fail with it, so their message covers the user's own one only
+/// until polling works again.
+#[derive(Default)]
+pub struct Notice {
+    action: String,
+    poll: String,
+}
+impl Notice {
+    pub fn text(&self) -> &str {
+        if self.poll.is_empty() {
+            &self.action
+        } else {
+            &self.poll
+        }
+    }
+    pub fn offline(&self) -> bool {
+        !self.poll.is_empty()
+    }
+    /// The outcome of something the user did. Empty text removes the old one.
+    pub fn act(&mut self, message: impl Into<String>) {
+        self.action = message.into();
+        self.poll.clear();
+    }
+    pub fn lose(&mut self, message: impl Into<String>) {
+        self.poll = message.into();
+    }
+    pub fn recover(&mut self) {
+        self.poll.clear();
+    }
+}
+
 /// Longest task the sidebar sends, in bytes.
 pub const PROMPT_LIMIT: usize = 60_000;
 /// Longest draft the helper keeps.
@@ -416,6 +448,24 @@ mod tests {
         // The note about a shortened list is not a failed turn.
         s.messages = vec![message("notice", None)];
         assert!(!s.can_retry());
+    }
+    #[test]
+    fn a_poll_never_removes_the_message_of_an_action() {
+        let mut notice = Notice::default();
+        notice.lose("正在重试");
+        assert!(notice.offline() && notice.text() == "正在重试");
+        notice.recover();
+        assert!(!notice.offline() && notice.text().is_empty());
+        notice.act("未能读取");
+        notice.lose("正在重试");
+        assert_eq!(notice.text(), "正在重试");
+        notice.recover();
+        assert_eq!(notice.text(), "未能读取");
+        notice.lose("正在重试");
+        notice.act("操作未确认");
+        assert_eq!(notice.text(), "操作未确认");
+        notice.act("");
+        assert!(notice.text().is_empty());
     }
     #[test]
     fn stored_drafts_never_hold_a_key() {
