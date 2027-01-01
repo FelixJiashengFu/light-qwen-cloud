@@ -252,7 +252,7 @@ impl McpServer {
     /// Take in finished work. Returns whether a turn is still running.
     pub fn poll(&mut self) -> bool {
         self.panel.as_mut().is_some_and(|panel| {
-            panel.controller.poll();
+            panel.poll();
             panel.controller.busy()
         })
     }
@@ -286,7 +286,7 @@ impl McpServer {
                 .unwrap_or_else(|| "本机存储尚未就绪。".to_owned())
         })?;
         // A turn that ended while the panel was closed must not count as running.
-        panel.controller.poll();
+        panel.poll();
         if let Some(ws) = workspace.filter(|s| !s.trim().is_empty()) {
             panel.bind_session_workspace(SESSION_ID, Path::new(ws))?;
         } else if panel.session_id().is_empty()
@@ -477,7 +477,7 @@ impl McpServer {
                         json!({ "isError": true, "content": [{ "type": "text", "text": msg }] }),
                     );
                 };
-                panel.controller.poll();
+                panel.poll();
                 let app = &panel.controller;
                 let project = app
                     .chat
@@ -540,7 +540,7 @@ impl McpServer {
                             .clone()
                             .unwrap_or_else(|| "未就绪。".to_owned())
                     })?;
-                    panel.controller.poll();
+                    panel.poll();
                     let reply = panel.tool("qwen_read", SESSION_ID, "")?;
                     let text = reply["text"].as_str().unwrap_or("").to_owned();
                     Ok(json!({
