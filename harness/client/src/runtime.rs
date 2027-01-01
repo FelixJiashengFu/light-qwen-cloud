@@ -244,14 +244,22 @@ impl Runtime {
         }
     }
     /// Store a draft in passing. The text also stays in the editor, so a
-    /// failure needs no message.
-    pub fn store_draft(&self, draft: Value) {
+    /// failure needs no message, only another attempt.
+    pub fn store_draft(&self, draft: Value, view: Weak<View>) {
         if self.closed.get() {
             return;
         }
+        let key = view.upgrade().map(|v| v.current());
         spawn_local(async move {
-            if let Ok(controller) = AbortController::new() {
-                let _ = rpc(&draft, &controller).await;
+            let Ok(controller) = AbortController::new() else {
+                return;
+            };
+            let stored = rpc(&draft, &controller).await.is_ok_and(|reply| reply.ok);
+            if !stored
+                && let Some(view) = view.upgrade()
+                && Some(view.current()) == key
+            {
+                view.draft_missed();
             }
         });
     }

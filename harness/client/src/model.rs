@@ -290,6 +290,17 @@ pub fn storable(text: &str) -> &str {
     }
 }
 
+/// The text of a conversation that opens while something is being typed.
+pub fn joined(stored: String, typed: &str) -> String {
+    if typed.is_empty() || stored == typed {
+        stored
+    } else if stored.is_empty() {
+        typed.to_owned()
+    } else {
+        format!("{stored}\n{typed}")
+    }
+}
+
 /// Put a block below whatever is already being written, unless the result
 /// could no longer be sent.
 pub fn append(draft: &str, block: &str) -> Option<String> {
@@ -508,6 +519,14 @@ mod tests {
         assert_eq!(storable("用 sk-sp-Demo_A7.r-z 试试"), "");
         assert_eq!(storable(&"x".repeat(DRAFT_LIMIT)).len(), DRAFT_LIMIT);
         assert_eq!(storable(&"x".repeat(DRAFT_LIMIT + 1)), "");
+    }
+    #[test]
+    fn typed_text_joins_the_draft_that_opens() {
+        assert_eq!(joined(String::new(), ""), "");
+        assert_eq!(joined("已保存".into(), ""), "已保存");
+        assert_eq!(joined(String::new(), "刚输入"), "刚输入");
+        assert_eq!(joined("同一句".into(), "同一句"), "同一句");
+        assert_eq!(joined("已保存".into(), "刚输入"), "已保存\n刚输入");
     }
     #[test]
     fn references_and_numbers_are_checked_before_they_are_sent() {

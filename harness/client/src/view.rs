@@ -7,7 +7,7 @@ mod settings;
 mod workspace;
 use crate::{
     binding,
-    model::{Message, PROMPT_LIMIT, Snapshot, storable},
+    model::{Message, PROMPT_LIMIT, Snapshot, joined, storable},
     runtime::Runtime,
     template::{self as tpl, grouped},
 };
@@ -16,7 +16,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, hash_map::DefaultHasher},
     hash::{Hash, Hasher},
-    rc::Rc,
+    rc::{Rc, Weak},
 };
 use wasm_bindgen::{JsCast, prelude::*};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
@@ -97,6 +97,8 @@ impl Page {
 #[derive(Default)]
 struct Cache {
     current: String,
+    /// The conversation on screen has no project.
+    unbound: bool,
     models: Vec<String>,
     favorites: Vec<String>,
     branch: Option<(usize, String)>,
@@ -139,6 +141,8 @@ pub struct View {
 }
 
 const DRAFT_PAUSE: f64 = 600.;
+/// Further wait after a draft could not be stored.
+const DRAFT_RETRY: f64 = 5_000.;
 const QUERY_PAUSE: f64 = 200.;
 
 fn hash(value: impl Hash) -> u64 {
@@ -230,7 +234,7 @@ impl View {
                 .as_deref()
                 .and_then(|s| self.unsaved_draft(s));
             if let Some(draft) = draft {
-                app.store_draft(draft);
+                app.store_draft(draft, Weak::new());
             }
         }
     }
@@ -249,6 +253,12 @@ impl View {
         s.bind(&mut request);
         Some(request)
     }
+    /// The text still counts as unsaved, also when the conversation is left.
+    pub fn draft_missed(&self) {
+        if self.edited.get() == 0. {
+            self.edited.set(js_sys::Date::now() + DRAFT_RETRY);
+        }
+    }
     /// Work that waits for a pause in typing.
     pub fn pulse(self: &Rc<Self>, app: &Rc<Runtime>) {
         if self.kind != Kind::Panel || app.waiting.get() {
@@ -260,7 +270,7 @@ impl View {
             && let Some(s) = app.snapshot.borrow().as_deref()
             && let Some(draft) = self.unsaved_draft(s)
         {
-            app.store_draft(draft);
+            app.store_draft(draft, Rc::downgrade(self));
         }
         if due(&self.query_at, QUERY_PAUSE) {
             self.query_at.set(0.);
@@ -538,6 +548,15 @@ impl View {
         let key = self.key(s);
         if cache.current != key || other {
             let previous = std::mem::take(&mut cache.current);
+            // While the sidebar connects, and when an empty chat is given its
+            // project, the user may already be typing. That text goes along.
+            let opening = previous.is_empty()
+                || cache.unbound && cache.messages.is_empty() && !s.project.is_empty();
+            let typed = if opening && !other {
+                self.text("prompt")
+            } else {
+                String::new()
+            };
             if !previous.is_empty() {
                 self.remember(app, previous);
             }
@@ -547,20 +566,25 @@ impl View {
                 // A conversation seen before is newer here than in a snapshot,
                 // which does not change when only a draft was stored.
                 let seen = app.drafts.borrow().get(&key).cloned();
-                cache
+                let stored = cache
                     .fork_draft
                     .take()
                     .or(seen)
-                    .unwrap_or_else(|| s.saved_draft.clone())
+                    .unwrap_or_else(|| s.saved_draft.clone());
+                joined(stored, &typed)
             };
-            self.set_value("prompt", &draft);
+            // Setting the same text would move the caret and end composition.
+            if self.text("prompt") != draft {
+                self.set_value("prompt", &draft);
+            }
             self.edited.set(if other || draft == s.saved_draft {
                 0.
             } else {
                 js_sys::Date::now()
             });
             if !other {
-                cache.current = key
+                cache.current = key;
+                cache.unbound = s.project.is_empty();
             }
             cache.messages.clear();
             cache.approval.clear();
@@ -940,7 +964,9 @@ impl View {
     pub fn accepted(&self, sent: &Value, editor_text: Option<String>) {
         let action = sent["action"].as_str().unwrap_or_default();
         if action == "send" && sent["text"] == self.text("prompt").as_str() {
-            self.set_value("prompt", "");
+            // Also store the empty text. A draft request that left just before
+            // the task may arrive after it.
+            self.set_draft("");
         }
         if action == "configure" {
             self.saved_settings(sent);
