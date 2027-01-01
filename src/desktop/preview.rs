@@ -8,6 +8,8 @@ pub(super) struct Capture {
     frames: usize,
     name: String,
     sent: bool,
+    /// Input time of the first frame.
+    since: f64,
     complete: Arc<AtomicBool>,
 }
 pub(super) fn configure(app: &mut Desktop, ctx: &Context) {
@@ -270,6 +272,7 @@ pub(super) fn configure(app: &mut Desktop, ctx: &Context) {
         frames: 0,
         name,
         sent: false,
+        since: 0.,
         complete: Arc::new(AtomicBool::new(false)),
     });
 }
@@ -277,12 +280,17 @@ pub(super) fn step(app: &mut Desktop, ctx: &Context) {
     let Some(capture) = app.capture.as_mut() else {
         return;
     };
+    let time = ctx.input(|i| i.time);
+    if capture.frames == 0 {
+        capture.since = time;
+    }
     capture.frames += 1;
     if capture.complete.load(Ordering::Acquire) || capture.frames > 400 {
         ctx.send_viewport_cmd(ViewportCommand::Close);
         return;
     }
-    if capture.frames >= 10 && !capture.sent {
+    // A new approval can be allowed after half a second. Show it like that.
+    if capture.frames >= 10 && time - capture.since > 1. && !capture.sent {
         capture.sent = true;
         let done = capture.complete.clone();
         let path = format!("preview-{}.png", capture.name);

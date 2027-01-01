@@ -109,6 +109,8 @@ pub struct Desktop {
     /// Input time of the first of two Esc presses that stop a turn.
     stop_asked: Option<f64>,
     was_busy: bool,
+    /// Input time when the last turn ended.
+    ended: f64,
     /// The widget whose text is being composed in an input method.
     ime: Option<Id>,
     /// Input time of the last frame that was handled.
@@ -190,6 +192,7 @@ impl Desktop {
             refocus: false,
             stop_asked: None,
             was_busy: false,
+            ended: f64::NEG_INFINITY,
             ime: None,
             clock: -1.,
             smoke: if smoke { 1 } else { 0 },
@@ -289,6 +292,9 @@ impl Desktop {
             Overlay::Approval => self.app.approval.as_ref().is_some_and(|a| a.question),
             _ => false,
         };
+        if kind == Overlay::Approval {
+            self.waiting = false;
+        }
         if kind == Overlay::Models {
             self.model_filter.clear();
         }
@@ -357,8 +363,10 @@ impl Desktop {
         self.ask_path(picker::Ask::Project { then_yolo: false });
     }
     fn select_project(&mut self, path: &Path) {
-        // Text written before a project was chosen is meant for that project.
-        let from = self.app.chat.project.is_none().then(|| self.place());
+        // Text that cannot be sent without a project is meant for that project.
+        // A question for an existing plain conversation stays there.
+        let plain = self.app.prefs.mode == Mode::Chat && !self.app.chat.messages.is_empty();
+        let from = (self.app.chat.project.is_none() && !plain).then(|| self.place());
         let text = self.draft.clone();
         self.change(|a| a.project(path));
         if let Some(from) = from
@@ -611,6 +619,7 @@ impl Desktop {
             ctx.request_repaint_after(Duration::from_millis(42));
         } else if self.was_busy {
             self.stop_asked = None;
+            self.ended = ctx.input(|i| i.time);
             self.attract(ctx);
         }
         self.was_busy = busy;
@@ -652,10 +661,30 @@ impl Desktop {
         if self.overlay.is_none() {
             self.last_focus = ctx.memory(|m| m.focused());
         }
+        // Typing counts in every input box, not only for the draft.
+        let typing = ctx.input(|i| {
+            i.events.iter().any(|e| {
+                matches!(
+                    e,
+                    egui::Event::Text(_)
+                        | egui::Event::Paste(_)
+                        | egui::Event::Ime(ImeEvent::Commit(_))
+                )
+            })
+        });
+        if typing {
+            self.typed = time;
+        }
         // Wait for a pause in typing, and never replace an open dialog.
         if self.waiting && self.overlay.is_none() && !self.composing() {
             if time - self.typed > 1. {
-                self.waiting = false;
+                // The buttons of every card share their ids. A key meant for
+                // the last card must not press one of this card.
+                ctx.memory_mut(|m| {
+                    if let Some(id) = m.focused() {
+                        m.surrender_focus(id);
+                    }
+                });
                 self.open(Overlay::Approval);
             } else {
                 ctx.request_repaint_after(Duration::from_millis(200));

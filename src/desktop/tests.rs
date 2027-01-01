@@ -367,6 +367,18 @@ impl Screen {
         self.frames();
         self.app.app.chat.project.clone().unwrap()
     }
+    /// Wait until the project files were read on the other thread.
+    fn listed(&mut self) {
+        for _ in 0..1000 {
+            if self.app.finder.ready() {
+                self.frames();
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            self.frame(vec![]);
+        }
+        panic!("the project was not listed");
+    }
     fn scroll(&mut self, at: Pos2, by: f32) {
         self.frame(vec![
             GuiEvent::PointerMoved(at),
@@ -405,6 +417,18 @@ impl Screen {
     }
     fn decisions(&self) -> Vec<(bool, String)> {
         self.app.staged.clone().unwrap_or_default()
+    }
+    /// One half of a click, without the frames that `click` waits for.
+    fn pointer(&mut self, pos: Pos2, pressed: bool) {
+        self.frame(vec![
+            GuiEvent::PointerMoved(pos),
+            GuiEvent::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                modifiers: Modifiers::NONE,
+                pressed,
+            },
+        ]);
     }
     fn focus_draft(&mut self) {
         self.app.set_focus = true;
@@ -562,6 +586,7 @@ fn v04_desktop_autoread_recent8_quickfile_and_reasoning() {
     screen.click("应用到本对话");
     assert_eq!(screen.app.app.chat.scope, HistoryScope::Recent8);
     screen.shortcut(Key::P);
+    screen.listed();
     assert!(screen.shown("alpha.rs"));
     screen.click("alpha.rs");
     assert!(screen.shown("加入草稿"));
@@ -666,6 +691,22 @@ fn unsent_drafts_belong_to_their_conversation_or_project() {
 }
 
 #[test]
+fn a_plain_conversation_keeps_its_draft_when_a_project_is_chosen() {
+    use light_qwen_cloud::model::Role;
+    let mut screen = Screen::new(1140., 788.);
+    screen.app.change(Controller::detach_project);
+    screen.say(Role::User, "已有的对话");
+    screen.app.draft = "这里的追问".into();
+    screen.frames();
+    let place = screen.app.place();
+    let path = screen.temp.path().join("项目");
+    std::fs::create_dir(&path).unwrap();
+    screen.app.select_project(&path);
+    assert_eq!(screen.app.draft, "");
+    assert_eq!(screen.app.drafts.get(&place), "这里的追问");
+}
+
+#[test]
 fn retry_keeps_the_next_draft() {
     use light_qwen_cloud::model::Role;
     let mut screen = Screen::new(1140., 788.);
@@ -715,6 +756,134 @@ fn approval_waits_for_a_pause_and_gives_the_focus_back() {
     screen.write("。");
     assert_eq!(screen.app.draft, "下一步先继续。");
     assert_eq!(screen.decisions()[1], (false, String::new()));
+}
+
+#[test]
+fn the_next_approval_needs_its_own_decision() {
+    // Local operations of one reply follow each other within milliseconds.
+    let mut screen = Screen::new(1140., 788.);
+    screen.ask("写入 a.rs", false, false);
+    screen.wait(0.5);
+    let allow = screen.place_of("仅允许这次").unwrap();
+    let reject = screen.place_of("拒绝").unwrap();
+    for (button, next) in [(allow, "删除 b.rs"), (reject, "删除 c.rs")] {
+        let before = screen.decisions().len();
+        screen.wait(1.);
+        for pressed in [true, false] {
+            screen.pointer(button, pressed);
+        }
+        assert_eq!(screen.decisions().len(), before + 1);
+        // The second half of a double click meets the next card.
+        screen.ask(next, false, false);
+        for pressed in [true, false] {
+            screen.pointer(button, pressed);
+        }
+        assert!(screen.app.overlay == Some(Overlay::Approval));
+        assert_eq!(screen.decisions().len(), before + 1);
+    }
+    // The same with the keyboard: Enter on the button that was chosen before.
+    let enter = |repeat| {
+        vec![GuiEvent::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat,
+            modifiers: Modifiers::NONE,
+        }]
+    };
+    let reach = |screen: &mut Screen, button: Pos2| {
+        for _ in 0..9 {
+            let id = screen.ctx.memory(|m| m.focused());
+            let res = id.and_then(|id| screen.ctx.read_response(id));
+            if res.is_some_and(|r| r.rect.contains(button)) {
+                return;
+            }
+            screen.press(Key::Tab, Modifiers::NONE);
+        }
+        panic!("the button cannot be reached with Tab");
+    };
+    for (button, choice, next) in [(allow, true, "删除 d.rs"), (reject, false, "删除 e.rs")] {
+        let before = screen.decisions().len();
+        reach(&mut screen, button);
+        screen.frame(enter(false));
+        assert_eq!(screen.decisions()[before..], [(choice, String::new())]);
+        screen.ask(next, false, false);
+        for _ in 0..10 {
+            screen.frame(enter(true));
+        }
+        assert!(screen.app.overlay == Some(Overlay::Approval));
+        assert_eq!(screen.decisions().len(), before + 1);
+    }
+    screen.click("仅允许这次");
+    assert_eq!(screen.decisions().len(), 5);
+}
+
+#[test]
+fn a_question_does_not_take_what_is_typed_elsewhere() {
+    use light_qwen_cloud::model::Role;
+    let mut screen = Screen::new(1140., 788.);
+    let mut old = Conversation::new(Some(screen.trust("项目")), "auto");
+    old.messages.push(Message::new(Role::User, "测试"));
+    screen.app.change(|a| a.import(old));
+    screen.frames();
+    screen.click("搜索标题或摘要");
+    screen.write("能");
+    screen.ask("删除哪一个文件？", true, false);
+    for part in ["量", "换"] {
+        screen.frame(vec![GuiEvent::Text(part.into())]);
+    }
+    screen.press(Key::Enter, Modifiers::NONE);
+    assert_eq!(screen.app.filter, "能量换");
+    assert!(screen.decisions().is_empty());
+    screen.wait(1.5);
+    screen.write("第一个");
+    screen.press(Key::Enter, Modifiers::NONE);
+    assert_eq!(screen.decisions(), [(true, "第一个".to_owned())]);
+}
+
+#[test]
+fn an_approval_opened_by_hand_can_be_put_aside() {
+    let mut screen = Screen::new(1140., 788.);
+    screen.focus_draft();
+    screen.write("下一步");
+    screen.ask("读取 a.rs", false, false);
+    screen.frame(vec![GuiEvent::Text("先".into())]);
+    let status = screen.place_of("等待审批  ·  点击处理").unwrap();
+    for pressed in [true, false] {
+        screen.pointer(status, pressed);
+    }
+    assert!(screen.app.overlay == Some(Overlay::Approval));
+    screen.wait(1.5);
+    screen.press(Key::Escape, Modifiers::NONE);
+    screen.wait(1.5);
+    assert!(screen.app.overlay.is_none() && screen.app.app.approval.is_some());
+}
+
+#[test]
+fn a_late_click_on_stop_does_not_send_the_next_draft() {
+    let mut screen = Screen::new(1140., 788.);
+    screen.ctx.enable_accesskit();
+    screen.app.staged = Some(Vec::new());
+    screen.app.draft = "写到一半".into();
+    screen.frames();
+    let stop = screen.node(accesskit::Role::Button, "停止本轮").unwrap();
+    let area = stop.bounds().unwrap();
+    let at = pos2(area.x0 as f32 + 18., area.y0 as f32 + 18.);
+    screen.pointer(at, true);
+    // The turn ends while the button is held down.
+    screen.app.staged = None;
+    screen.pointer(at, false);
+    for pressed in [true, false] {
+        screen.pointer(at, pressed);
+    }
+    assert!(screen.app.overlay.is_none());
+    screen.wait(1.);
+    for pressed in [true, false] {
+        screen.pointer(at, pressed);
+    }
+    // Sending without a key leads to the settings.
+    assert!(screen.app.overlay == Some(Overlay::Settings));
+    assert_eq!(screen.app.draft, "写到一半");
 }
 
 #[test]
@@ -1158,19 +1327,8 @@ fn quick_open_lists_once_and_is_driven_from_the_keyboard() {
     for n in 0..60 {
         std::fs::write(root.join(format!("z{n:02}.csv")), "1\n").unwrap();
     }
-    let ready = |screen: &mut Screen| {
-        for _ in 0..500 {
-            if screen.app.finder.ready() {
-                screen.frames();
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-            screen.frame(vec![]);
-        }
-        panic!("the project was not listed");
-    };
     screen.shortcut(Key::P);
-    ready(&mut screen);
+    screen.listed();
     assert!(screen.shown("匹配 64 个，共 64 个文件"));
     // Enter opens the selected file, which starts with the best name match.
     screen.write("energy");
@@ -1180,8 +1338,22 @@ fn quick_open_lists_once_and_is_driven_from_the_keyboard() {
     assert!(screen.app.overlay == Some(Overlay::File) && screen.shown("energy.rs"));
     screen.app.close();
     screen.frames();
+    // Windows paths are typed with a backslash and lead into subfolders.
+    #[cfg(windows)]
+    {
+        screen.shortcut(Key::P);
+        screen.listed();
+        screen.write(r"src\energy\");
+        assert!(screen.shown("匹配 1 个，共 64 个文件"));
+        screen.press(Key::Enter, Modifiers::NONE);
+        assert!(screen.app.overlay == Some(Overlay::File));
+        assert!(screen.shown("src/energy/notes.md"));
+        screen.app.close();
+        screen.frames();
+    }
     // The arrow keys move the selection and keep it in view.
     screen.shortcut(Key::P);
+    screen.listed();
     screen.write("*.csv");
     for _ in 0..40 {
         screen.press(Key::ArrowDown, Modifiers::NONE);
@@ -1208,10 +1380,18 @@ fn quick_open_lists_once_and_is_driven_from_the_keyboard() {
     screen.press(Key::Enter, Modifiers::NONE);
     assert!(screen.app.overlay == Some(Overlay::File) && screen.shown("z40.csv"));
     screen.app.close();
+    // Folders that are nested too deeply are left out, which is said.
+    assert!(!screen.has_text("这里只列出了一部分"));
+    std::fs::create_dir_all(root.join("d/".repeat(26))).unwrap();
+    screen.shortcut(Key::P);
+    screen.listed();
+    assert!(screen.has_text("这里只列出了一部分"));
+    screen.app.close();
+    screen.frames();
     // A folder that went away is reported, not shown as an empty project.
     std::fs::remove_dir_all(&root).unwrap();
     screen.shortcut(Key::P);
-    ready(&mut screen);
+    screen.listed();
     assert!(screen.has_text("未能读取项目文件。"));
 }
 

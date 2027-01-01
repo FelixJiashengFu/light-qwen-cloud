@@ -453,7 +453,8 @@ impl Desktop {
         if (pressed || response.clicked()) && self.overlay.is_none() {
             if busy {
                 self.stop();
-            } else {
+            } else if pressed || self.clock - self.ended > 0.5 {
+                // A click on the stop button that comes too late sends nothing.
                 self.start();
             }
         }
