@@ -665,10 +665,26 @@ pub enum Kind {
     Destructive,
 }
 pub fn button(ui: &mut Ui, c: Palette, r: Rect, label: &str, g: Option<Glyph>, kind: Kind) -> bool {
-    let res = hit(ui, r, label);
+    button_if(ui, c, r, label, g, kind, true)
+}
+pub fn button_if(
+    ui: &mut Ui,
+    c: Palette,
+    r: Rect,
+    label: &str,
+    g: Option<Glyph>,
+    kind: Kind,
+    on: bool,
+) -> bool {
+    let res = if on {
+        hit(ui, r, label)
+    } else {
+        ui.interact(r, ui.scope_id().with(label), Sense::hover())
+    };
     let hot = res.hovered() || res.has_focus();
     let clear = Color32::TRANSPARENT;
     let (bg, stroke, fg) = match kind {
+        _ if !on => (c.hover, clear, c.soft),
         Kind::Primary => (
             if hot { hex(0x5630cf) } else { c.action },
             clear,
@@ -710,7 +726,7 @@ pub fn button(ui: &mut Ui, c: Palette, r: Rect, label: &str, g: Option<Glyph>, k
         )
     }
     p.galley(r.center() - size * 0.5 + vec2(offset, 0.), galley, fg);
-    res.clicked()
+    on && res.clicked()
 }
 
 pub fn link(ui: &mut Ui, c: Palette, x: f32, y: f32, label: &str, url: &'static str) -> bool {

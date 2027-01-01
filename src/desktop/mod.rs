@@ -1,7 +1,9 @@
+mod approval;
 mod composer;
 mod dialogs;
 mod drafts;
 mod excerpt;
+mod messages;
 mod paint;
 #[cfg(debug_assertions)]
 mod preview;
@@ -12,7 +14,8 @@ mod tests;
 mod transcript;
 pub mod window;
 
-use anyhow::Context as _;
+use composer::take_enter;
+use dialogs::{heading, info};
 use eframe::egui::{self, *};
 use light_qwen_cloud::{
     cloud::scrub_error,
@@ -21,6 +24,7 @@ use light_qwen_cloud::{
     model::*,
     storage::{Store, export_new},
 };
+use messages::Topic;
 use paint::*;
 use std::{
     path::Path,
@@ -77,14 +81,32 @@ pub struct Desktop {
     candidates: Vec<Candidate>,
     selected: usize,
     seen_approval: Option<Uuid>,
-    notice: Option<(String, bool, Instant)>,
+    /// An approval that has not been put in front of the user yet.
+    waiting: bool,
+    review: approval::Review,
+    problems: Vec<messages::Problem>,
+    notice: Option<messages::Notice>,
     error: String,
     set_focus: bool,
+    /// Input time when the input box last had the focus and was last edited.
+    draft_seen: f64,
+    typed: f64,
+    /// The focused widget before a dialog opened, and where to go back to.
+    last_focus: Option<Id>,
+    return_focus: Option<Id>,
+    refocus: bool,
+    /// Input time of the first of two Esc presses that stop a turn.
+    stop_asked: Option<f64>,
+    was_busy: bool,
     /// The widget whose text is being composed in an input method.
     ime: Option<Id>,
     /// Input time of the last frame that was handled.
     clock: f64,
     smoke: u32,
+    /// Shows a running turn in tests and previews and notes its decisions.
+    /// Nothing is sent.
+    #[cfg(any(test, debug_assertions))]
+    staged: Option<Vec<(bool, String)>>,
     #[cfg(debug_assertions)]
     capture: Option<preview::Capture>,
 }
@@ -137,12 +159,24 @@ impl Desktop {
             candidates: Vec::new(),
             selected: 0,
             seen_approval: None,
+            waiting: false,
+            review: Default::default(),
+            problems: Vec::new(),
             notice: None,
             error: String::new(),
             set_focus: false,
+            draft_seen: f64::NEG_INFINITY,
+            typed: f64::NEG_INFINITY,
+            last_focus: None,
+            return_focus: None,
+            refocus: false,
+            stop_asked: None,
+            was_busy: false,
             ime: None,
             clock: -1.,
             smoke: if smoke { 1 } else { 0 },
+            #[cfg(any(test, debug_assertions))]
+            staged: None,
             #[cfg(debug_assertions)]
             capture: None,
         };
@@ -153,21 +187,34 @@ impl Desktop {
         }
         Ok(desktop)
     }
-    fn alert(&mut self, text: impl Into<String>, bad: bool) {
-        if bad && self.overlay.is_some() {
-            self.error = text.into();
-        } else {
-            self.notice = Some((text.into(), bad, Instant::now()));
+    fn busy(&self) -> bool {
+        #[cfg(any(test, debug_assertions))]
+        if self.staged.is_some() {
+            return true;
         }
+        self.app.busy()
     }
-    fn done<T>(&mut self, result: anyhow::Result<T>) -> Option<T> {
-        match result {
-            Ok(v) => Some(v),
-            Err(e) => {
-                self.alert(scrub_error(&e), true);
-                None
-            }
+    fn stop(&mut self) {
+        self.stop_asked = None;
+        #[cfg(any(test, debug_assertions))]
+        if self.staged.take().is_some() {
+            self.app.approval = None;
+            return;
         }
+        let result = self.app.stop();
+        self.done(result);
+    }
+    fn decide(&mut self, id: Uuid, allow: bool, text: &str) -> anyhow::Result<()> {
+        #[cfg(any(test, debug_assertions))]
+        if let Some(seen) = &mut self.staged {
+            seen.push((allow, text.to_owned()));
+            self.app.approval = None;
+            return Ok(());
+        }
+        self.app.decide(id, allow, text)
+    }
+    fn stop_armed(&self) -> bool {
+        self.stop_asked.is_some_and(|at| self.clock - at <= 2.)
     }
     fn composing(&self) -> bool {
         self.ime.is_some()
@@ -183,12 +230,19 @@ impl Desktop {
     fn save_drafts(&mut self) {
         let place = self.place();
         self.drafts.put(&place, &self.draft);
-        let result = self.drafts.save();
-        self.done(result.context("草稿未能保存到本机，请检查可用磁盘空间。"));
+        match self.drafts.save() {
+            Ok(()) => self.settled(Topic::Drafts),
+            Err(_) => self.problem(Topic::Drafts, "草稿未能保存到本机，请检查可用磁盘空间。"),
+        }
     }
     fn open(&mut self, kind: Overlay) {
         self.error.clear();
         self.ime = None;
+        if self.overlay.is_none() {
+            // A click on the button that opens a dialog takes the focus first.
+            self.refocus = self.set_focus || self.clock - self.draft_seen < 1.;
+            self.return_focus = self.last_focus;
+        }
         self.prefs = self.app.prefs.clone();
         self.used = self
             .prefs
@@ -207,7 +261,11 @@ impl Desktop {
         if kind != Overlay::File {
             self.selection = None;
         }
-        self.focus_filter = matches!(kind, Overlay::Find | Overlay::Models | Overlay::QuickFile);
+        self.focus_filter = match kind {
+            Overlay::Find | Overlay::Models | Overlay::QuickFile => true,
+            Overlay::Approval => self.app.approval.as_ref().is_some_and(|a| a.question),
+            _ => false,
+        };
         if kind == Overlay::Models {
             self.model_filter.clear();
         }
@@ -221,7 +279,9 @@ impl Desktop {
         self.overlay = Some(kind);
     }
     fn close(&mut self) {
-        self.overlay = None;
+        if self.overlay.take().is_some() && std::mem::take(&mut self.refocus) {
+            self.set_focus = true;
+        }
         self.ime = None;
         self.selection = None;
         self.error.clear();
@@ -258,8 +318,8 @@ impl Desktop {
         }
     }
     fn pick_project(&mut self) {
-        if self.app.busy() {
-            self.alert("请等待本轮结束。", true);
+        if self.busy() {
+            self.hint("请等待本轮结束。");
             return;
         }
         let mut d = rfd::FileDialog::new().set_title("选择信任的项目文件夹");
@@ -314,16 +374,16 @@ impl Desktop {
             && self.done(export_new(&path, &chat.markdown())).is_some()
         {
             self.close();
-            self.alert("已导出 Markdown。", false);
+            self.success("已导出 Markdown。");
         }
     }
     fn go(&mut self, url: &'static str) {
         if open::that_detached(url).is_err() {
-            self.alert("无法打开系统浏览器。", true);
+            self.alert(Topic::Other, "无法打开系统浏览器。");
         }
     }
     fn start(&mut self) {
-        if self.app.busy() {
+        if self.busy() {
             return;
         }
         if !self.app.access.configured() {
@@ -340,7 +400,7 @@ impl Desktop {
         }
         let place = self.place();
         let result = self.app.send(&self.draft);
-        if self.done(result).is_some() {
+        if self.done_for(Topic::Send, result).is_some() {
             self.draft.clear();
             self.drafts.forget(&place);
             self.save_drafts();
@@ -350,7 +410,7 @@ impl Desktop {
     }
     /// Ask the last question again. The text being drafted stays as it is.
     fn retry(&mut self) {
-        if self.app.busy() {
+        if self.busy() {
             return;
         }
         if !self.app.access.configured() {
@@ -358,7 +418,7 @@ impl Desktop {
             return;
         }
         let result = self.app.retry_last();
-        if self.done(result).is_some() {
+        if self.done_for(Topic::Send, result).is_some() {
             self.navigation.latest(&self.app.chat);
         }
     }
@@ -441,7 +501,7 @@ impl Desktop {
             end -= 80.;
         }
         if let Some(card) = self.app.undo_preview()
-            && !self.app.busy()
+            && !self.busy()
         {
             let id = card.id;
             let count = self.app.undo_count();
@@ -479,7 +539,9 @@ impl Desktop {
         let x = r.center().x - w / 2.;
         let bottom = r.bottom() - 32.;
         let y = bottom - if r.height() >= 670. { 146. } else { 117. };
-        let content = rect(x, r.top() + 62., w, y - r.top() - 74.);
+        let taken = self.problem_card(ui, c, rect(x, r.top() + 62., w, y - r.top() - 71.));
+        let content = rect(x, r.top() + 62., w, y - r.top() - 74. - taken);
+        let busy = self.busy();
         if self.app.chat.messages.is_empty() {
             self.welcome(ui, c, content);
         } else if let Some(intent) = transcript::draw(
@@ -488,14 +550,14 @@ impl Desktop {
             c,
             self.mark.id(),
             &self.app.chat,
-            self.app.busy(),
+            busy,
             &mut self.navigation,
         ) {
             match intent {
                 transcript::Interaction::Quote(s) => self.quote(&s),
                 transcript::Interaction::Branch(index) => {
-                    if self.app.busy() {
-                        self.alert("请等待本轮结束后再创建分支。", true);
+                    if self.busy() {
+                        self.hint("请等待本轮结束后再创建分支。");
                     } else {
                         self.open(Overlay::Branch(self.app.chat.id, index));
                     }
@@ -504,43 +566,39 @@ impl Desktop {
             }
         }
         self.composer(ui, c, rect(x, y, w, bottom - y));
-        if let Some((message, bad, start)) = &self.notice {
-            if start.elapsed() > Duration::from_secs(6) {
-                self.notice = None;
-                return;
-            }
-            ui.ctx().request_repaint_after(Duration::from_millis(250));
-            let near = rect(x, y - 54., w, 45.);
-            let col = if *bad { c.danger } else { c.good };
-            paint_box(ui.painter(), near, 10, c.card, col.gamma_multiply(0.45));
-            clipped(
-                ui.painter(),
-                near.shrink2(vec2(13., 6.)),
-                message,
-                14.,
-                false,
-                col,
-            );
-            if hit(ui, near, "hide-hint").on_hover_text(message).clicked() {
-                self.notice = None
-            }
+        self.notice_card(ui, c, rect(x, y - 54. - taken, w, 45.));
+    }
+    /// Flash the taskbar entry. Asked for once per event, and only when the
+    /// system reports that another window has the focus.
+    fn attract(&self, ctx: &Context) {
+        if ctx.input(|i| i.viewport().focused) == Some(false) {
+            ctx.send_viewport_cmd(ViewportCommand::RequestUserAttention(
+                UserAttentionType::Informational,
+            ));
         }
     }
     fn tick(&mut self, ctx: &Context) {
         self.app.poll();
         if let Some(e) = self.app.warning.take() {
-            self.alert(e, true);
+            self.problem(Topic::Other, e);
         }
-        if self.app.busy() {
+        let busy = self.busy();
+        if busy {
             ctx.request_repaint_after(Duration::from_millis(42));
+        } else if self.was_busy {
+            self.stop_asked = None;
+            self.attract(ctx);
         }
+        self.was_busy = busy;
         let current = self.app.approval.as_ref().map(|a| a.id);
         if current != self.seen_approval {
             self.seen_approval = current;
             self.answer.clear();
+            self.waiting = current.is_some();
             if current.is_some() {
-                self.open(Overlay::Approval);
-            } else if self.overlay == Some(Overlay::Approval) {
+                self.attract(ctx);
+            }
+            if self.overlay == Some(Overlay::Approval) {
                 self.close();
             }
         }
@@ -564,7 +622,36 @@ impl Desktop {
             return;
         }
         self.clock = time;
+        let composing = self.composing();
         self.watch_ime(ctx);
+        if self.overlay.is_none() {
+            self.last_focus = ctx.memory(|m| m.focused());
+        }
+        // Wait for a pause in typing, and never replace an open dialog.
+        if self.waiting && self.overlay.is_none() && !self.composing() {
+            if time - self.typed > 1. {
+                self.waiting = false;
+                self.open(Overlay::Approval);
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(200));
+            }
+        }
+        if self.overlay.is_none()
+            && busy
+            && !self.app.stopping()
+            && !composing
+            && !self.composing()
+            && ctx.input_mut(take_escape)
+        {
+            // Esc also takes the focus out of the input box.
+            self.set_focus |= time - self.draft_seen < 1.;
+            if self.stop_armed() {
+                self.stop();
+            } else {
+                self.stop_asked = Some(time);
+                ctx.request_repaint_after(Duration::from_millis(2050));
+            }
+        }
         if self.overlay.is_none() && !self.composing() {
             let dropped = ctx.input(|i| {
                 i.raw
@@ -578,7 +665,7 @@ impl Desktop {
                 return;
             }
             if dropped.len() > 1 {
-                self.alert("请一次拖入一个项目文本文件。", true);
+                self.hint("请一次拖入一个项目文本文件。");
                 return;
             }
             if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::O)) {
@@ -595,7 +682,7 @@ impl Desktop {
                 if self.app.chat.project.is_some() && self.app.prefs.mode != Mode::Chat {
                     self.open(Overlay::QuickFile);
                 } else {
-                    self.alert("请先选择项目并启用文件模式。", true);
+                    self.hint("请先选择项目并启用文件模式。");
                 }
             }
             if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::L)) {
@@ -642,6 +729,23 @@ impl Desktop {
     }
 }
 
+fn take_escape(i: &mut InputState) -> bool {
+    let before = i.events.len();
+    i.events.retain(|e| {
+        !matches!(
+            e,
+            egui::Event::Key {
+                key: Key::Escape,
+                pressed: true,
+                repeat: false,
+                modifiers,
+                ..
+            } if modifiers.is_none()
+        )
+    });
+    i.events.len() != before
+}
+
 impl eframe::App for Desktop {
     fn logic(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         self.tick(ctx);
@@ -655,6 +759,12 @@ impl Desktop {
         let r = ui.max_rect();
         let c = Palette::new(self.app.prefs.dark);
         ui.painter().rect_filled(r, 0, c.page);
+        if self.overlay.is_none()
+            && let Some(id) = self.return_focus.take()
+            && !self.set_focus
+        {
+            ui.memory_mut(|m| m.request_focus(id));
+        }
         let side = if !self.rail_visible {
             0.
         } else {

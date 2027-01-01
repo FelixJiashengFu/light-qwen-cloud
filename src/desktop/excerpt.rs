@@ -11,11 +11,11 @@ pub(super) struct Selection {
 impl Desktop {
     pub(super) fn choose_file(&mut self) {
         let Some(project) = self.app.chat.project.as_ref() else {
-            self.alert("请先选择项目文件夹。", true);
+            self.hint("请先选择项目文件夹。");
             return;
         };
-        if self.app.prefs.mode == Mode::Chat || self.app.busy() {
-            self.alert("请在空闲时选择支持项目文件的模式。", true);
+        if self.app.prefs.mode == Mode::Chat || self.busy() {
+            self.hint("请在空闲时选择支持项目文件的模式。");
             return;
         }
         if let Some(file) = rfd::FileDialog::new()
@@ -28,12 +28,12 @@ impl Desktop {
     }
 
     pub(super) fn preview_file(&mut self, file: &Path) {
-        if self.app.busy() || self.app.prefs.mode == Mode::Chat {
-            self.alert("仅对话模式或任务进行中不能引用项目文件。", true);
+        if self.busy() || self.app.prefs.mode == Mode::Chat {
+            self.hint("仅对话模式或任务进行中不能引用项目文件。");
             return;
         }
         let Some(root) = self.app.chat.project.as_deref() else {
-            self.alert("请先选择项目文件夹，再拖入其中的文本文件。", true);
+            self.hint("请先选择项目文件夹，再拖入其中的文本文件。");
             return;
         };
         let result = Excerpt::open(root, file);
@@ -54,6 +54,7 @@ impl Desktop {
     }
 
     pub(super) fn file_dialog(&mut self, ui: &mut Ui, c: Palette) {
+        let busy = self.busy();
         let Some(pick) = self
             .selection
             .as_mut()
@@ -160,7 +161,7 @@ impl Desktop {
                 Kind::Primary,
             );
         if add
-            && !self.app.busy()
+            && !busy
             && self.app.prefs.mode != Mode::Chat
             && let Some(root) = self.app.chat.project.as_deref()
         {

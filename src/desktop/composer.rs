@@ -89,7 +89,7 @@ impl Desktop {
                     .frame(Frame::NONE),
             );
             if res.changed() {
-                self.notice = None;
+                self.settled(Topic::Key);
             }
             if !self.secret.is_empty()
                 && icon(
@@ -101,7 +101,7 @@ impl Desktop {
                 )
             {
                 self.secret.zeroize();
-                self.notice = None;
+                self.settled(Topic::Key);
                 res.request_focus();
             }
             let go = button(
@@ -230,21 +230,24 @@ impl Desktop {
     }
     pub(super) fn save_key(&mut self) {
         if self.secret.trim().is_empty() {
-            self.alert("请输入 Token Plan 专属密钥。", true);
+            self.hint("请输入 Token Plan 专属密钥。");
             return;
         }
         let result = self.app.key(&self.secret, self.save_secret);
-        if self.done(result).is_some() {
+        if self.done_for(Topic::Key, result).is_some() {
             self.close();
-            self.alert("已识别 Token Plan 格式，首次发送时由服务端验证。", false);
+            self.success("已识别 Token Plan 格式，首次发送时由服务端验证。");
         }
     }
 
     pub(super) fn composer(&mut self, ui: &mut Ui, c: Palette, r: Rect) {
-        let busy = self.app.busy();
+        let busy = self.busy();
         // Undo history belongs to one conversation as well.
         let draft_id = Id::unique(("user-draft", self.app.chat.id));
         let focused = ui.memory(|m| m.has_focus(draft_id));
+        if focused {
+            self.draft_seen = self.clock;
+        }
         let p = ui.painter().clone();
         let outline = if focused {
             c.accent.gamma_multiply(0.72)
@@ -293,6 +296,9 @@ impl Desktop {
                     .desired_width(w)
                     .return_key(KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter));
                 let response = ui.add(input);
+                if response.changed() {
+                    self.typed = self.clock;
+                }
                 if self.set_focus && self.overlay.is_none() {
                     response.request_focus();
                     self.set_focus = false;
@@ -431,8 +437,7 @@ impl Desktop {
         );
         if (pressed || response.clicked()) && self.overlay.is_none() {
             if busy {
-                let action = self.app.stop();
-                self.done(action);
+                self.stop();
             } else {
                 self.start();
             }
@@ -451,7 +456,16 @@ impl Desktop {
                 self.app.chat.usage.requests
             )
         };
-        if let Some(card) = self.app.approval.as_ref() {
+        if self.stop_armed() {
+            line(
+                &p,
+                pos2(r.left() + 5., bottom),
+                "再按一次 Esc 停止本轮",
+                12.5,
+                true,
+                c.danger,
+            );
+        } else if let Some(card) = self.app.approval.as_ref() {
             let label = if card.question {
                 "等待回答  ·  点击处理"
             } else {
@@ -534,7 +548,7 @@ impl Desktop {
     }
 }
 /// Only a plain Enter sends. `consume_key` would also accept Shift + Enter.
-fn take_enter(i: &mut InputState) -> bool {
+pub(super) fn take_enter(i: &mut InputState) -> bool {
     // Forget the Enter key used to confirm an IME candidate.
     if i.events.iter().any(|e| matches!(e, egui::Event::Ime(_))) {
         return false;

@@ -165,6 +165,55 @@ pub(super) fn configure(app: &mut Desktop, ctx: &Context) {
                 preview:"src/energy.rs\n第 18 行，第 5 列起  ·  原片段 1 行  →  新片段 1 行\n\n-   18  │ let energy_ev = hartree * 27.2;\n+   18  │ let energy_ev = hartree * HARTREE_TO_EV;".into(),question:false,can_run:false};
             app.app.approval = Some(proposal);
         }
+        if name.starts_with("command") || name.starts_with("question") {
+            let question = name.starts_with("question");
+            let script: String = [
+                "$ErrorActionPreference = 'Stop'",
+                "$out = Join-Path $PWD 'build'",
+                "New-Item -ItemType Directory -Force $out | Out-Null",
+                "foreach ($name in 'energy', 'orbital', 'export', 'plot') {",
+                "    $file = Join-Path $out \"$name.csv\"",
+                "    if (Test-Path $file) { Remove-Item $file }",
+                "    cargo run --release -- $name --format csv | Set-Content $file",
+                "}",
+            ]
+            .iter()
+            .cycle()
+            .take(48)
+            .map(|line| format!("{line}\n"))
+            .collect();
+            app.staged = Some(Vec::new());
+            app.app.status = "等待审批".into();
+            app.app.approval = Some(Approval {
+                id: Uuid::new_v4(),
+                tool: if question { "ask_user" } else { "run_command" }.into(),
+                label: if question {
+                    "需要确认"
+                } else {
+                    "运行 PowerShell"
+                }
+                .into(),
+                preview: if question {
+                    "导出的能量保留几位小数？现有的绘图脚本使用 4 位。".into()
+                } else {
+                    script
+                },
+                question,
+                can_run: !question,
+            });
+        }
+        if name.starts_with("problem") {
+            app.problem(Topic::Other, "无法保存本地记录，请检查可用磁盘空间。");
+            app.problem(
+                Topic::Send,
+                "无法连接 QwenCloud。请检查网络或代理设置，然后重试。已完成的操作保留在记录中，当前草稿没有变化。",
+            );
+        }
+        if name.starts_with("running") {
+            app.staged = Some(Vec::new());
+            app.app.status = "正在回复".into();
+            app.stop_asked = Some(1e9);
+        }
     }
     app.capture = Some(Capture {
         frames: 0,
