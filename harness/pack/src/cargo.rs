@@ -47,18 +47,21 @@ pub fn build(root: &Path, bin: &str, release: bool) -> Result<PathBuf> {
         .with_context(|| format!("Cargo reported no program for {bin}"))
 }
 
-/// Writes a small crate with one program for the tests.
+/// Writes a small crate with one program for the tests. Every test needs its
+/// own name: with CARGO_TARGET_DIR set, all programs land in one folder.
 #[cfg(test)]
-pub fn sample(root: &Path, main: &str) -> Result<()> {
+pub fn sample(root: &Path, name: &str, main: &str) -> Result<()> {
     use std::fs;
     fs::create_dir_all(root.join("src"))?;
     fs::write(
         root.join("Cargo.toml"),
-        "[package]\nname = \"sample\"\nversion = \"1.0.0\"\nedition = \"2024\"\n[workspace]\n",
+        format!(
+            "[package]\nname = \"{name}\"\nversion = \"1.0.0\"\nedition = \"2024\"\n[workspace]\n"
+        ),
     )?;
     fs::write(
         root.join("Cargo.lock"),
-        "version = 4\n\n[[package]]\nname = \"sample\"\nversion = \"1.0.0\"\n",
+        format!("version = 4\n\n[[package]]\nname = \"{name}\"\nversion = \"1.0.0\"\n"),
     )?;
     fs::write(root.join("src/main.rs"), main)?;
     Ok(())
@@ -79,8 +82,9 @@ mod tests {
             "[build]\ntarget-dir = \"elsewhere\"\n",
         )?;
         for text in ["first", "second"] {
-            sample(root, &format!("fn main() {{ print!(\"{text}\") }}"))?;
-            let program = build(root, "sample", false)?;
+            let main = format!("fn main() {{ print!(\"{text}\") }}");
+            sample(root, "pack-test-rebuild", &main)?;
+            let program = build(root, "pack-test-rebuild", false)?;
             let out = Command::new(program).output()?;
             assert_eq!(String::from_utf8_lossy(&out.stdout), text);
         }

@@ -70,7 +70,7 @@ cargo run --locked --manifest-path harness/pack/Cargo.toml -- --antigravity
 
 ## 自动构建与发布
 
-`.github/workflows/ci.yml` 在推送和拉取请求时检查版本、格式、Clippy、测试和 MCP App 构建结果。
+`.github/workflows/ci.yml` 在推送和拉取请求时检查版本、格式、Clippy、测试和 MCP App 构建结果，并在 Windows 上用浏览器运行 `npm run test:app`。
 
 `.github/workflows/release.yml` 在推送 `v*` 标签或手动运行时，先执行同样的检查，再构建 Windows 与 macOS 的全部安装包并写出 `SHA256SUMS.txt`。标签须与版本号一致。标签触发时会创建**草稿**发布，由维护者核对后手动公开。手动运行只保留构建产物，可用来预演。
 

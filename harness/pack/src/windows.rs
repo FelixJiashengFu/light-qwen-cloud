@@ -151,8 +151,10 @@ mod tests {
     fn software_renderer_stays_out_of_the_package() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let root = temp.path();
+        let name = "pack-test-window";
         cargo::sample(
             root,
+            name,
             r#"fn main() {
                 let program = std::env::current_exe().unwrap();
                 let software = program.with_file_name("opengl32.dll").exists()
@@ -164,7 +166,7 @@ mod tests {
                 println!("LIGHT_QWENCLOUD_READY");
             }"#,
         )?;
-        let program = cargo::build(root, "sample", false)?;
+        let program = cargo::build(root, name, false)?;
         let mesa = root.join("mesa");
         fs::create_dir(&mesa)?;
 
@@ -178,8 +180,8 @@ mod tests {
         assert!(!program.with_file_name("opengl32.dll").exists());
 
         // Any other failure is final, with or without the renderer.
-        cargo::sample(root, "fn main() { std::process::exit(3) }")?;
-        let program = cargo::build(root, "sample", false)?;
+        cargo::sample(root, name, "fn main() { std::process::exit(3) }")?;
+        let program = cargo::build(root, name, false)?;
         let error = smoke(&program, Some(&mesa)).unwrap_err().to_string();
         assert!(error.starts_with("The window test failed."), "{error}");
         Ok(())
