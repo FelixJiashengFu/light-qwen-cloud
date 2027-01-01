@@ -286,6 +286,14 @@ test('panel app', {
     await until(() => page.run((doc) => !doc.querySelector('.lqc-modal')), 'the dialog to close');
   });
 
+  await t.test('says when the server does not answer, until it does again', async () => {
+    host.answers.state = () => { throw new Error('the server has ended'); };
+    await page.shown('.lqc-banner.error');
+    assert.match(await text('.lqc-banner.error'), /连接/);
+    delete host.answers.state;
+    await until(() => page.run((doc) => !doc.querySelector('.lqc-banner.error')), 'the notice to go');
+  });
+
   await t.test('Git errors are shown', async () => {
     host.answers.git_status = () => ({ ok: true, git: null, diff: '', diffError: 'Git 返回错误：示例' });
     await page.click('[data-tab="git"]');

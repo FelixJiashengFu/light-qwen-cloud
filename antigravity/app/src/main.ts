@@ -201,7 +201,13 @@ class QwenApp {
         this.render();
       }
     } catch {
-      // ignore transient poll abort on panel close
+      // The host answers with an error once the server has ended. Without a
+      // notice the page would go on showing a running turn.
+      const error = '与本机服务的连接中断，正在重试。';
+      if (this.linkError !== error) {
+        this.linkError = error;
+        this.render();
+      }
     } finally {
       this.polling = false;
     }
