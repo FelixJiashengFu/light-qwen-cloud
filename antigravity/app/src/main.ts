@@ -596,7 +596,11 @@ class QwenApp {
       return;
     }
     this.sending = true;
+    // Saved after the message, the text would be back as an unsent draft.
+    this.cancelDraftSave();
+    let sent = false;
     await this.act({ action: 'send', text }, () => {
+      sent = true;
       this.jumpToEnd = true;
       // Keep what was typed while the message was on its way.
       if (this.draftText.trim() === text) {
@@ -604,6 +608,7 @@ class QwenApp {
         this.cancelDraftSave();
       }
     });
+    if (!sent) this.scheduleSaveDraft();
     this.sending = false;
   }
 
@@ -625,7 +630,6 @@ class QwenApp {
       case 'new-chat':
         await this.act({ action: 'new' }, () => {
           this.tab = 'chat';
-          this.draftText = '';
         });
         break;
       // Two actions, so that a click on "stop" just as the turn ends can

@@ -16,6 +16,14 @@ use std::{
 };
 use uuid::Uuid;
 
+/// Where unsent text belongs. A conversation without messages is not listed
+/// anywhere, so its text waits for the next new one in the same project.
+#[derive(PartialEq, Eq, Hash)]
+enum Place {
+    Chat(Uuid),
+    New(Option<PathBuf>),
+}
+
 pub struct Panel {
     pub controller: Controller,
     instance: Uuid,
@@ -29,7 +37,7 @@ pub struct Panel {
     draft_id: String,
     open: u64,
     open_session: String,
-    editor_drafts: HashMap<Uuid, String>,
+    editor_drafts: HashMap<Place, String>,
     import_cache: Vec<crate::import::Candidate>,
 }
 impl Panel {
@@ -87,6 +95,15 @@ impl Panel {
         self.shared = false;
         self.draft.clear();
         self.draft_id.clear();
+    }
+    fn place(&self) -> Place {
+        let chat = &self.controller.chat;
+        // A branch from the first question has its own text to edit.
+        if chat.messages.is_empty() && chat.branch_of.is_none() {
+            Place::New(chat.project.clone())
+        } else {
+            Place::Chat(chat.id)
+        }
     }
     pub(crate) fn version(&self) -> String {
         format!("{}-{}", self.instance, self.controller.revision)
@@ -156,7 +173,7 @@ impl Panel {
         let git = app.git_summary();
         let saved_draft = self
             .editor_drafts
-            .get(&chat.id)
+            .get(&self.place())
             .cloned()
             .unwrap_or_default();
         let thinking_by_model = &app.prefs.thinking_by_model;
@@ -278,7 +295,7 @@ impl Panel {
             "delete" => {
                 let del_id = Uuid::parse_str(get("conversationId")?)?;
                 self.controller.remove(del_id)?;
-                self.editor_drafts.remove(&del_id);
+                self.editor_drafts.remove(&Place::Chat(del_id));
             }
             "export_markdown" => {
                 let exp_id = v["conversationId"]
@@ -441,11 +458,11 @@ impl Panel {
             }
             "save_draft" => {
                 let text = v["text"].as_str().unwrap_or("");
-                let cid = self.controller.chat.id;
+                let place = self.place();
                 if text.is_empty() || has_plan_key(text) || text.len() > 64 * 1024 {
-                    self.editor_drafts.remove(&cid);
-                } else if self.editor_drafts.len() < 64 || self.editor_drafts.contains_key(&cid) {
-                    self.editor_drafts.insert(cid, text.to_owned());
+                    self.editor_drafts.remove(&place);
+                } else if self.editor_drafts.len() < 64 || self.editor_drafts.contains_key(&place) {
+                    self.editor_drafts.insert(place, text.to_owned());
                 }
                 return Ok(json!({"ok": true}));
             }
@@ -553,8 +570,9 @@ impl Panel {
                 if action == "retry" {
                     self.controller.retry_last()?;
                 } else {
+                    let place = self.place();
                     self.controller.send(get("text")?)?;
-                    self.editor_drafts.remove(&self.controller.chat.id);
+                    self.editor_drafts.remove(&place);
                 }
             }
             "undo_edit" => {
@@ -804,7 +822,7 @@ fn browse_dirs(start: Option<&str>, typed: bool) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::Store;
+    use crate::{model::Conversation, storage::Store};
     #[test]
     fn panel_enforces_per_model_options_and_conversation_bound_yolo() -> Result<()> {
         let tmp = tempfile::tempdir()?;
@@ -1304,6 +1322,60 @@ mod tests {
         }
         assert!(!panel.seen(sent["snapshot"]["version"].as_str().unwrap()));
         assert!(panel.seen(&panel.version()));
+        Ok(())
+    }
+
+    #[test]
+    fn unsent_text_of_a_new_conversation_is_not_lost() -> Result<()> {
+        use crate::model::Message;
+        let tmp = tempfile::tempdir()?;
+        let root = dunce::canonicalize(tmp.path())?;
+        for name in ["one", "two"] {
+            std::fs::create_dir(root.join(name))?;
+        }
+        let store = Store::at(root.join("db"))?;
+        let mut old = Conversation::new(Some(root.join("one")), "auto");
+        old.messages.push(Message::new(Role::User, "old question"));
+        store.save(&old)?;
+        let access = crate::access::Access::empty(&store.root);
+        let mut panel = Panel::new(Controller::open_with_access(store, access, false)?);
+        // Returns the text that the composer shows after the action.
+        let run = |panel: &mut Panel, mut request: Value| -> Result<Value> {
+            request["expectedSessionId"] = json!(panel.session);
+            request["expectedConversationId"] = json!(panel.controller.chat.id);
+            Ok(panel.handle(&request)?["snapshot"]["savedDraft"].clone())
+        };
+        let open =
+            |name: &str| json!({"action":"workspace","path":root.join(name),"sessionId":"s"});
+        let save = |text: &str| json!({"action":"save_draft","text":text});
+        let resume = json!({"action":"resume","conversationId":old.id});
+        let new = json!({"action":"new"});
+
+        run(&mut panel, open("one"))?;
+        run(&mut panel, save("long new text"))?;
+        assert_eq!(run(&mut panel, resume.clone())?, "");
+        run(&mut panel, save("reply to the old one"))?;
+        assert_eq!(run(&mut panel, new.clone())?, "long new text");
+        assert_eq!(run(&mut panel, open("two"))?, "");
+        assert_eq!(run(&mut panel, open("one"))?, "long new text");
+        assert_eq!(run(&mut panel, resume.clone())?, "reply to the old one");
+        // A branch without messages does not take the text of a new conversation.
+        let fork = json!({"action":"fork","index":0,"expectedVersion":panel.version()});
+        assert_eq!(run(&mut panel, fork)?, "");
+        run(&mut panel, save("edited question"))?;
+        assert_eq!(run(&mut panel, new.clone())?, "long new text");
+        // Sent text is gone for good.
+        run(
+            &mut panel,
+            json!({"action":"key","value":"sk-sp-test-only-value"}),
+        )?;
+        run(&mut panel, json!({"action":"send","text":"long new text"}))?;
+        while panel.controller.busy() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            panel.poll();
+        }
+        assert_eq!(run(&mut panel, json!({"action":"state"}))?, "");
+        assert_eq!(run(&mut panel, new)?, "");
         Ok(())
     }
 }
