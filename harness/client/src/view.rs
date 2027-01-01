@@ -514,9 +514,10 @@ impl View {
             }
             return;
         }
-        let error = app.error.borrow();
+        let notice = app.notice.borrow();
+        let error = notice.text();
         self.hide("error", error.is_empty());
-        self.txt("error_text", &error);
+        self.txt("error_text", error);
         let Some(s) = snapshot else {
             for k in [
                 "new",

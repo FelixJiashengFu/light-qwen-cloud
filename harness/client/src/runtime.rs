@@ -4,7 +4,7 @@
 //! only the latest one is shown.
 use crate::{
     binding,
-    model::{Reply, Snapshot},
+    model::{Notice, Reply, Snapshot},
     view::{Kind, View},
 };
 use serde_json::{Value, json};
@@ -26,11 +26,9 @@ pub struct Runtime {
     pub ctx: JsValue,
     pub snapshot: RefCell<Option<Rc<Snapshot>>>,
     pub waiting: Cell<bool>,
-    pub error: RefCell<String>,
+    pub notice: RefCell<Notice>,
     /// Editor text by conversation. An empty entry is known to be empty.
     pub drafts: RefCell<std::collections::HashMap<String, String>>,
-    /// The error came from a poll, so the next good poll removes it.
-    poll_failed: Cell<bool>,
     looking: RefCell<Option<AbortController>>,
     look_seq: Cell<u64>,
     views: RefCell<Vec<Weak<View>>>,
@@ -47,9 +45,8 @@ impl Runtime {
             ctx,
             snapshot: RefCell::new(None),
             waiting: Cell::new(false),
-            error: RefCell::default(),
+            notice: RefCell::default(),
             drafts: RefCell::default(),
-            poll_failed: Cell::new(false),
             looking: RefCell::default(),
             look_seq: Cell::new(0),
             views: RefCell::default(),
@@ -123,8 +120,7 @@ impl Runtime {
         }
     }
     pub fn fail(&self, error: &str) {
-        *self.error.borrow_mut() = error.into();
-        self.poll_failed.set(false);
+        self.notice.borrow_mut().act(error);
         self.paint();
     }
     fn tick(self: &Rc<Self>) {
@@ -158,7 +154,7 @@ impl Runtime {
             self.act(v, json!({"action":"workspace","sessionId":v.session}));
             return;
         }
-        let interval = if !self.error.borrow().is_empty() {
+        let interval = if !self.notice.borrow().text().is_empty() {
             3_000.
         } else if panel.is_some() && snap.as_ref().is_some_and(|s| s.busy) {
             280.
@@ -172,7 +168,7 @@ impl Runtime {
             if let Some(s) = snap.as_deref()
                 && !s.version.is_empty()
                 && s.open_seq <= self.opened.get()
-                && !self.poll_failed.get()
+                && !self.notice.borrow().offline()
             {
                 request["ifVersion"] = json!(s.version);
             }
@@ -234,8 +230,14 @@ impl Runtime {
                     view.found(&app, &payload, reply);
                     app.paint();
                 }
-                Ok(reply) => app.fail(&explain(&reply.error)),
-                Err(_) => app.fail("未能读取，请重试。"),
+                Ok(reply) => {
+                    view.missed(&payload);
+                    app.fail(&explain(&reply.error));
+                }
+                Err(_) => {
+                    view.missed(&payload);
+                    app.fail("未能读取，请重试。");
+                }
             }
         });
     }
@@ -272,7 +274,7 @@ impl Runtime {
         let mutation = source.is_some();
         if mutation {
             self.waiting.set(true);
-            self.error.borrow_mut().clear();
+            self.notice.borrow_mut().act("");
             self.stop_looking();
         }
         // A user action preempts a stale poll, never another user action.
@@ -330,8 +332,10 @@ impl Runtime {
                             p.revision > s.revision && p.conversation_id == s.conversation_id
                         });
                     if !stale {
-                        if app.poll_failed.replace(false) || mutation {
-                            app.error.borrow_mut().clear()
+                        if mutation {
+                            app.notice.borrow_mut().act("");
+                        } else {
+                            app.notice.borrow_mut().recover();
                         }
                         let destination = if s.open_session_id.is_empty() {
                             &s.session_id
@@ -357,9 +361,11 @@ impl Runtime {
                         if first || mutation {
                             if s.warning.as_ref().is_some_and(|m| !m.is_empty())
                                 && s.warning != old.as_ref().and_then(|p| p.warning.clone())
-                                && app.error.borrow().is_empty()
+                                && app.notice.borrow().text().is_empty()
                             {
-                                app.error.replace(s.warning.clone().unwrap_or_default());
+                                app.notice
+                                    .borrow_mut()
+                                    .act(s.warning.clone().unwrap_or_default());
                             }
                             app.snapshot.replace(Some(Rc::new(s)));
                         }
@@ -389,16 +395,19 @@ impl Runtime {
                     } else {
                         explain(&reply.error)
                     };
-                    app.error.replace(error);
-                    app.poll_failed.set(!mutation);
+                    if mutation {
+                        app.notice.borrow_mut().act(error);
+                    } else {
+                        app.notice.borrow_mut().lose(error);
+                    }
                 }
                 Err(_) => {
-                    app.error.replace(if mutation {
-                        "操作未确认，请先核对会话状态。客户端不会自动重发。".into()
+                    let mut notice = app.notice.borrow_mut();
+                    if mutation {
+                        notice.act("操作未确认，请先核对会话状态。客户端不会自动重发。");
                     } else {
-                        "无法连接本机插件，正在重试。".into()
-                    });
-                    app.poll_failed.set(!mutation);
+                        notice.lose("无法连接本机插件，正在重试。");
+                    }
                 }
             }
             app.paint();
