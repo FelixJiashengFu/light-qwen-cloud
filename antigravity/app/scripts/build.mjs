@@ -22,7 +22,7 @@ const bundle = await build({
   target: 'chrome120',
   minify: true,
   define: {
-    __LQC_VERSION__: JSON.stringify('0.4.0'),
+    __LQC_VERSION__: JSON.stringify('0.5.0'),
     __LQC_LOGO__: JSON.stringify(logoSvg),
   },
   legalComments: 'eof',
