@@ -4,7 +4,7 @@ use crate::{
     access::{Secret, redact},
     actions::{Proposal, schemas},
     cloud::{Cloud, request_body, scrub_error},
-    model::{Conversation, Decision, Event, MAX_OUTPUT, Mode, Preferences, Role, Usage},
+    model::{Conversation, Decision, Event, MAX_OUTPUT, Mode, Preferences, Role, Thinking, Usage},
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
@@ -34,7 +34,6 @@ const CONTINUE: &str = "[Light QwenCloud] Your previous output was cut off at th
 /// prefix each time and defeat the service's prompt cache.
 const TOOL_BYTES_MAX: usize = 480_000;
 const TOOL_BYTES_KEPT: usize = 240_000;
-const TOOL_RESULTS_KEPT: usize = 6;
 const DROPPED: &str = "[较早的工具结果已从本轮上下文移除。需要时请重新读取。]";
 
 /// Returns how many results were dropped.
@@ -47,16 +46,22 @@ fn trim_tool_results(history: &mut [Value]) -> usize {
     if total <= TOOL_BYTES_MAX {
         return 0;
     }
+    // Results that the model has not read yet stay as long as they fit.
+    let asked = history.iter().rposition(|m| m["role"] == "assistant");
+    let unread = results.partition_point(|&i| Some(i) < asked);
     let mut count = 0;
-    for &i in &results[..results.len().saturating_sub(TOOL_RESULTS_KEPT)] {
+    for (n, &i) in results.iter().enumerate() {
+        if total <= TOOL_BYTES_KEPT
+            || (n >= unread && total <= TOOL_BYTES_MAX)
+            || n + 1 == results.len()
+        {
+            break;
+        }
         let bytes = size(&history[i]);
         if bytes > 4 * DROPPED.len() {
             history[i]["content"] = json!(DROPPED);
             total -= bytes - DROPPED.len();
             count += 1;
-        }
-        if total <= TOOL_BYTES_KEPT {
-            break;
         }
     }
     count
@@ -257,10 +262,21 @@ pub(crate) async fn turn(
                 "，未完成的操作没有执行"
             };
             let limit = |answer| p.thinking.output_limit(&p.model, answer);
-            let advice = if limit(MAX_OUTPUT) > limit(p.max_output) {
-                "可以提高单次输出上限、降低推理强度，或发送「继续」。"
-            } else {
-                "已是此模型的最大输出，可以降低推理强度，或发送「继续」。"
+            let efforts = Thinking::options(&p.model);
+            let lower = match p.thinking {
+                Thinking::Off => false,
+                Thinking::Low => efforts.contains(&Thinking::Off),
+                _ => efforts.len() > 1,
+            };
+            let advice = match (limit(MAX_OUTPUT) > limit(p.max_output), lower) {
+                (true, true) => "可以提高单次输出上限、降低推理强度，或发送「继续」。",
+                (true, false) => "可以提高单次输出上限，或发送「继续」。",
+                (false, true) => {
+                    "已达到应用为此模型设定的最大输出，可以降低推理强度，或发送「继续」。"
+                }
+                (false, false) => {
+                    "已达到应用为此模型设定的最大输出，可以发送「继续」，或把任务拆小。"
+                }
             };
             ensure!(!cut && round < p.max_rounds, "{cause}{undone}。{advice}");
             guard(p, usage)?;
@@ -485,11 +501,25 @@ mod tests {
         let copy = h.clone();
         assert_eq!(trim_tool_results(&mut h), 0);
         assert_eq!(h, copy);
-        // The newest results stay even when they alone exceed the limit.
-        let mut h: Vec<_> = (0..5)
-            .map(|_| json!({"role":"tool","content":"x".repeat(200_000)}))
-            .collect();
-        assert_eq!(trim_tool_results(&mut h), 0);
+        // What the model has not read yet stays while it fits.
+        let results = |size: usize| -> Vec<_> {
+            let text = "x".repeat(size);
+            let result = json!({"role":"tool","content":text});
+            std::iter::once(json!({"role":"assistant","content":""}))
+                .chain(vec![result; 5])
+                .collect()
+        };
+        assert_eq!(trim_tool_results(&mut results(80_000)), 0);
+        assert_eq!(trim_tool_results(&mut results(200_000)), 3);
+        // Long reads must not change the prefix on every round.
+        let mut h = Vec::new();
+        let mut trims = 0;
+        for _ in 0..14 {
+            h.push(json!({"role":"assistant","content":""}));
+            h.push(json!({"role":"tool","content":"字".repeat(23_800)}));
+            trims += usize::from(trim_tool_results(&mut h) > 0);
+        }
+        assert!((1..=3).contains(&trims), "{trims}");
     }
 
     #[test]

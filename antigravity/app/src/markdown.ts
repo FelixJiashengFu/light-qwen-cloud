@@ -133,14 +133,18 @@ export function renderMarkdown(source: string, hasProject: boolean, codeBlocks: 
     const line = lines[i];
 
     // Fenced code block, which is indented within a list
-    const fence = /^(\s*)(`{3,}|~{3,})([^\s`~]*)/.exec(line);
+    const fence = /^(\s*)(`{3,}(?=[^`]*$)|~{3,})\s*([^\s`~]*)/.exec(line);
     if (fence) {
       const marker = fence[2];
       const lang = fence[3] || 'text';
       const indent = new RegExp(`^\\s{0,${fence[1].length}}`);
+      // Deeper marks belong to the code, as in a docstring. A tab is four columns.
+      const depth = (s: string) => s.slice(0, s.length - s.trimStart().length).replace(/\t/g, '    ').length;
+      const limit = depth(line) + 3;
+      const end = new RegExp(`^${marker}${marker[0]}*\\s*$`);
       const bodyLines: string[] = [];
       i += 1;
-      while (i < lines.length && !lines[i].trimStart().startsWith(marker)) {
+      while (i < lines.length && !(end.test(lines[i].trimStart()) && depth(lines[i]) <= limit)) {
         bodyLines.push(lines[i].replace(indent, ''));
         i += 1;
       }

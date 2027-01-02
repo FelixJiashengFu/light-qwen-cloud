@@ -748,12 +748,23 @@ pub fn search_excerpt(text: &str, query: &str) -> Option<String> {
 fn markdown(s: &str) -> String {
     let mut out = String::new();
     let mut source = String::new();
-    let mut block = None;
+    let mut block: Option<(&str, &str, usize)> = None;
     for line in s.split_inclusive('\n') {
         let text = line.trim_end_matches(['\n', '\r']);
         let lead = text.trim_start();
-        if let Some((mark, language)) = block {
-            if lead.trim_end() == mark {
+        // A tab counts as four columns, as in CommonMark.
+        let indent: usize = text[..text.len() - lead.len()]
+            .chars()
+            .map(|c| if c == '\t' { 4 } else { 1 })
+            .sum();
+        if let Some((mark, language, limit)) = block {
+            let close = lead.trim_end();
+            // As long as the opening mark or longer, and no deeper: indented
+            // marks belong to the code, as in a docstring.
+            if indent <= limit
+                && close.starts_with(mark)
+                && close.trim_start_matches(&mark[..1]).is_empty()
+            {
                 fence(&mut out, language, &source);
                 source.clear();
                 block = None;
@@ -762,8 +773,10 @@ fn markdown(s: &str) -> String {
             }
             continue;
         }
-        if let Some(mark) = ["```", "~~~"].into_iter().find(|m| lead.starts_with(m)) {
-            block = Some((mark, lead[3..].trim()));
+        let rest = lead.trim_start_matches(if lead.starts_with('~') { '~' } else { '`' });
+        let (mark, language) = lead.split_at(lead.len() - rest.len());
+        if mark.len() >= 3 && !language.contains('`') {
+            block = Some((mark, language.trim(), indent + 3));
             continue;
         }
         let trimmed = text.trim_start_matches('#');
@@ -778,7 +791,7 @@ fn markdown(s: &str) -> String {
             }
         }
     }
-    if let Some((_, language)) = block {
+    if let Some((_, language, _)) = block {
         fence(&mut out, language, &source);
     }
     out
@@ -877,6 +890,23 @@ pub fn grouped(value: u64) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_fence_ends_only_at_its_own_mark() {
+        let (f3, f4) = ("`".repeat(3), "`".repeat(4));
+        for text in [
+            format!("{f4}markdown\n# Title\n{f3}bash\nmake\n{f3}\n{f4}\n**Done**"),
+            "~~~~\na\n~~~~\n**Done**".to_owned(),
+            format!("{f3}python\ndef f():\n    {f3}\n    area(2)\n    {f3}\n{f3}\n**Done**"),
+            format!("{f3}python\ndef f():\n\t{f3}\n\tarea(2)\n\t{f3}\n{f3}\n**Done**"),
+            format!("1. Step\n   {f3}sh\n   make\n   {f3}\n**Done**"),
+            format!("- Step\n\t{f3}sh\n\tmake\n\t{f3}\n**Done**"),
+        ] {
+            let html = markdown(&text);
+            assert_eq!(html.matches("lqc-fence").count(), 1, "{html}");
+            assert!(html.ends_with("<strong>Done</strong>"), "{html}");
+        }
+        assert!(!markdown(&format!("{f3}ls -la{f3}\nDone")).contains("lqc-fence"));
+    }
     #[test]
     fn search_highlights_original_text_without_rendering_tags() {
         assert_eq!(

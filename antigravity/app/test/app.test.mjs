@@ -35,6 +35,22 @@ test('replies keep their meaning as Markdown', async () => {
   assert.match(steps, /<li class="lqc-point lqc-deep">细节/);
   assert.deepEqual(blocks, ['npm ci\n  npm test']);
 
+  const f3 = '```';
+  for (const [source, code] of [
+    [`${f3}python\ndef f():\n    ${f3}\n    area(2)\n    ${f3}\n${f3}\n结束`, `def f():\n    ${f3}\n    area(2)\n    ${f3}`],
+    [`${f3}\`markdown\n${f3}sh\nmake\n${f3}\n${f3}\`\n结束`, `${f3}sh\nmake\n${f3}`],
+    [`~~~~\na\n~~~~\n结束`, 'a'],
+    [`${f3}python\ndef f():\n\t${f3}\n\tarea(2)\n${f3}\n结束`, `def f():\n\t${f3}\n\tarea(2)`],
+    [`- 步骤\n\t${f3}sh\n\tmake\n\t${f3}\n结束`, 'make'],
+  ]) {
+    const found = [];
+    assert.match(show(source, found), /结束/);
+    assert.deepEqual(found, [code]);
+  }
+  const inline = [];
+  show(`${f3}ls -la${f3}\n结束`, inline);
+  assert.deepEqual(inline, []);
+
   assert.match(show('修改 **`src/main.rs`** 后再试'), /<strong><code[^>]*>src\/main\.rs<\/code><\/strong>/);
   assert.match(show('**先 `a*b` 后**，再 *看*'), /<strong>先 <code[^>]*>a\*b<\/code> 后<\/strong>，再 <em>看<\/em>/);
   for (const text of ['面积 = 2 * 3 * 4', 'E = a * b', '`<b>` 与 `**`']) {

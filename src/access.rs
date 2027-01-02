@@ -116,7 +116,10 @@ static OTHER_SECRETS: LazyLock<Regex> = LazyLock::new(|| {
         r"|\bnpm_[A-Za-z0-9]{36}",
         r"|\bhf_[A-Za-z0-9]{30,}",
         r"|\bLTAI[A-Za-z0-9]{12,}",
-        r"|-----BEGIN [A-Z ]*PRIVATE KEY-----(?s:.*?)(?:-----END [A-Z ]*PRIVATE KEY-----|\z)",
+        // Only with a body near it: code and questions often name the first
+        // line alone. Command output can put a file name before every line.
+        r"|-----BEGIN [A-Z ]*PRIVATE KEY-----(?:[^-]|-{1,4}[^-]){0,200}?[A-Za-z0-9+/=]{40,}",
+        r"(?s:.*?)(?:-----END [A-Z ]*PRIVATE KEY-----|\z)",
     ))
     .unwrap()
 });
@@ -445,6 +448,27 @@ mod tests {
         }
         let code = "let mK4 = part(\"Cut0Qz7\");";
         assert_eq!(redact(code), code);
+    }
+    #[test]
+    fn the_first_line_of_a_private_key_alone_is_no_secret() {
+        for text in [
+            "s.starts_with(\"-----BEGIN PRIVATE KEY-----\")\n}\n\nfn other() { work(); }",
+            "检查有没有 -----BEGIN PRIVATE KEY----- 开头的文件，再检查 .gitignore。",
+            "pem.replace(\"-----BEGIN RSA PRIVATE KEY-----\", \"\").trim();\nlet next = 1;",
+        ] {
+            assert_eq!(redact(text), text);
+        }
+        let body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIB";
+        for text in [
+            format!("-----BEGIN PRIVATE KEY-----\\n{body}\\n-----END PRIVATE KEY-----\\n"),
+            format!(
+                "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,00\n\n{body}"
+            ),
+            format!("keys/a.pem:1:-----BEGIN PRIVATE KEY-----\nkeys/a.pem:2:{body}"),
+            format!("12\t-----BEGIN EC PRIVATE KEY-----\n13\t{body}\n14\t{body}"),
+        ] {
+            assert!(!redact(&text).contains(body), "{text}");
+        }
     }
     #[test]
     fn ephemeral_does_not_write() {
