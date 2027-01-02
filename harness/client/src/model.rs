@@ -228,6 +228,7 @@ pub struct Reply {
     pub text: String,
     pub git: Option<Git>,
     pub diff: String,
+    pub diff_error: String,
     pub items: Vec<Import>,
 }
 

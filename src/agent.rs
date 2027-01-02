@@ -251,9 +251,14 @@ pub(crate) async fn turn(
             } else {
                 "回复达到单次输出上限"
             };
+            let undone = if tools.is_empty() {
+                ""
+            } else {
+                "，未完成的操作没有执行"
+            };
             ensure!(
-                !tools.is_empty() && !cut && round < p.max_rounds,
-                "{cause}，未完成的操作没有执行。可以提高单次输出上限、降低推理强度，或发送「继续」。"
+                !cut && round < p.max_rounds,
+                "{cause}{undone}。可以提高单次输出上限、降低推理强度，或发送「继续」。"
             );
             guard(p, usage)?;
             cut = true;
@@ -261,7 +266,7 @@ pub(crate) async fn turn(
             history.push(json!({"role":"user","content":CONTINUE}));
             let _ = tx.send(Event::Tool {
                 label: "已请模型分步继续".into(),
-                detail: format!("{cause}，未完成的操作没有执行。"),
+                detail: format!("{cause}{undone}。"),
             });
             continue;
         }

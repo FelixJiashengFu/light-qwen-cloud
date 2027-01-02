@@ -655,6 +655,80 @@ async fn output_cut_at_the_limit_continues_in_smaller_steps() -> Result<()> {
 }
 
 #[tokio::test]
+async fn a_cut_chat_reply_is_continued_once() -> Result<()> {
+    let (api, listener) = fixture().await?;
+    let mut chat = Conversation::new(None, "auto");
+    chat.messages.push(Message::new(Role::User, "写一篇长文"));
+    let prefs = Preferences {
+        mode: Mode::Chat,
+        ..Default::default()
+    };
+    let (tx, events) = mpsc::channel();
+    let (_decide, replies) = unbounded_channel();
+    let server = async {
+        for _ in 0..2 {
+            let (stream, _) = request(&listener).await?;
+            sse(
+                stream,
+                vec![json!({"content":"一半"})],
+                "length",
+                true,
+                true,
+            )
+            .await?;
+        }
+        anyhow::Ok(())
+    };
+    let (result, served) = timeout(DEADLINE, async {
+        tokio::join!(turn(&api, &prefs, &chat, &tx, replies), server)
+    })
+    .await?;
+    served?;
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("单次输出上限") && !error.contains("操作"));
+    assert!(
+        events
+            .try_iter()
+            .any(|e| matches!(e, Event::Tool { label, .. } if label.contains("分步继续")))
+    );
+    Ok(())
+}
+
+/// Comment lines show that a connection is alive, not that an answer comes.
+#[tokio::test]
+async fn heartbeats_alone_do_not_hold_a_turn() -> Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let (mut api, listener) = fixture().await?;
+    api.silence = Duration::from_secs(1);
+    let payload = crate::cloud::request_body(
+        &Preferences::default(),
+        &[json!({"role":"user","content":"hello"})],
+        &[],
+    );
+    let (tx, _events) = mpsc::channel();
+    let server = async {
+        let (mut stream, _) = request(&listener).await?;
+        stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            )
+            .await?;
+        while stream.write_all(b": ping\n\n").await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        anyhow::Ok(())
+    };
+    let (result, served) = timeout(DEADLINE, async {
+        tokio::join!(api.complete(&payload, &tx), server)
+    })
+    .await?;
+    served?;
+    let error = result.err().unwrap().to_string();
+    assert!(error.contains("没有返回新内容"), "{error}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn yolo_runs_tools_without_cards_but_asks_questions_and_keeps_guards() -> Result<()> {
     let (api, listener) = fixture().await?;
     let tmp = tempfile::tempdir()?;

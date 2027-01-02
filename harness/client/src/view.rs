@@ -667,14 +667,9 @@ impl View {
         }
         self.hide_btn("find", s.messages.is_empty() || other);
         self.hide("branch_badge", s.branch_of.is_none());
-        self.btn(
-            "create_branch",
-            blocked
-                || cache
-                    .branch
-                    .as_ref()
-                    .is_none_or(|(_, version)| version != &s.version),
-        );
+        // The helper refuses a branch of a conversation that has changed. Git
+        // and similar background news must not take the button away.
+        self.btn("create_branch", blocked || cache.branch.is_none());
         self.btn("save_title", blocked);
         self.btn("context", blocked);
         self.btn("templates", blocked);

@@ -182,9 +182,10 @@ v0.2.2 起，桌面和侧栏都支持纯密钥、引号包裹、Bearer、Authori
 | ⌘ K | Ctrl + K | 搜索并切换模型 |
 | ⌘ L | Ctrl + L | 调整发送上下文 |
 | ⌘ P | Ctrl + P | 快速查找并引用项目文件 |
+| ⌘ T | Ctrl + T | 提示词模板 |
 | ⌘ Shift O | Ctrl + Shift + O | 引用项目中的文本文件 |
 | ⌘ , | Ctrl + , | 打开设置 |
 | Enter / Shift + Enter | Enter / Shift + Enter | 发送 / 换行 |
-| Esc | Esc | 关闭弹窗 |
+| Esc | Esc | 关闭弹窗，处理中连按两次停止本轮 |
 
 桌面设置中的「打开应用数据目录」可以定位数据。Mac 默认目录为 `~/Library/Application Support/com.JiashengFu.LightQwenCloud/desktop`，Windows 默认目录为 `%LOCALAPPDATA%\JiashengFu\LightQwenCloud\data\desktop`，Harness 为同级的 `harness`。删除记录请使用会话菜单。卸载程序时若要保留历史，请先导出或备份。

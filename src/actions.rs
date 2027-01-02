@@ -38,6 +38,7 @@ const SKIP: &[&str] = &[
     ".azure",
     ".kube",
     ".qwen",
+    ".stepcode",
     ".codex",
     ".npmrc",
     ".netrc",
@@ -769,8 +770,15 @@ impl LastEdit {
 
 fn replace_if_unchanged(path: &Path, expected: &str, replacement: &str) -> Result<()> {
     let encoding = open(path)?.1;
+    let bytes = encoding.encode(replacement)?;
+    // Larger files cannot be read back, and so not undone either. In UTF-16
+    // the file takes twice the space of the text.
+    ensure!(
+        bytes.len() as u64 <= MAX_FILE,
+        "修改后的文件超过 1 MiB，已取消。"
+    );
     let mut pending = tempfile::NamedTempFile::new_in(path.parent().context("找不到目标目录。")?)?;
-    pending.write_all(&encoding.encode(replacement)?)?;
+    pending.write_all(&bytes)?;
     let meta = fs::symlink_metadata(path)?;
     ensure!(
         meta.is_file() && !meta.permissions().readonly(),
@@ -1449,6 +1457,25 @@ mod tests {
         assert_eq!(fs::read(&file)?, new);
         undo.unwrap().restore(&base)?;
         assert_eq!(fs::read(&file)?, old);
+        Ok(())
+    }
+
+    /// The size limit counts bytes on disk, and a larger file could not be
+    /// read again for the undo.
+    #[test]
+    fn an_edit_may_not_grow_a_file_beyond_what_can_be_read() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let file = tmp.path().join("wide.txt");
+        let text = format!("\u{feff}{}END", "a".repeat(520_000));
+        let old = Encoding::Utf16Le.encode(&text)?;
+        fs::write(&file, &old)?;
+        let fits = text.replace("END", "ENDE");
+        let large = text.replace("END", &"b".repeat(5_000));
+        let error = replace_if_unchanged(&file, &text, &large).unwrap_err();
+        assert!(error.to_string().contains("1 MiB"));
+        assert_eq!(fs::read(&file)?, old);
+        replace_if_unchanged(&file, &text, &fits)?;
+        assert_eq!(read(&file)?, fits);
         Ok(())
     }
 

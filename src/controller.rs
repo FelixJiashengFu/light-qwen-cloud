@@ -43,8 +43,19 @@ pub struct Controller {
 
 impl Controller {
     pub fn open(store: Store, restore: bool) -> Result<Self> {
-        let access = Access::load(&store.root).unwrap_or_else(|_| Access::empty(&store.root));
-        Self::open_with_access(store, access, restore)
+        let access = Access::load(&store.root);
+        Self::open_or_warn(store, access, restore)
+    }
+
+    /// Start without a key when the saved one cannot be read, and say so.
+    pub fn open_or_warn(store: Store, access: Result<Access>, restore: bool) -> Result<Self> {
+        let (access, problem) = match access {
+            Ok(access) => (access, None),
+            Err(e) => (Access::empty(&store.root), Some(scrub_error(&e))),
+        };
+        let mut app = Self::open_with_access(store, access, restore)?;
+        app.warning = app.warning.take().or(problem);
+        Ok(app)
     }
 
     pub fn open_with_access(store: Store, access: Access, restore: bool) -> Result<Self> {
@@ -569,11 +580,13 @@ impl Controller {
                 if !self.streaming {
                     self.chat.messages.push(Message::new(Role::Assistant, ""));
                     self.streaming = true;
-                    if !self.stopping {
-                        self.status = "正在回复".into();
-                    }
                 }
-                self.chat.messages.last_mut().unwrap().text.push_str(&s);
+                let last = self.chat.messages.last_mut().unwrap();
+                // The message may exist already, from the reasoning before it.
+                if last.text.is_empty() && !self.stopping {
+                    self.status = "正在回复".into();
+                }
+                last.text.push_str(&s);
             }
             Event::EndText => self.finish_text(),
             Event::Usage(u) => {
@@ -936,6 +949,33 @@ mod tests {
         assert_eq!(app.history[0].id, id);
         Ok(())
     }
+    /// Without a word the user would take the key for lost, or never saved.
+    #[cfg(windows)]
+    #[test]
+    fn a_saved_key_that_cannot_be_read_is_reported() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let store = Store::at(tmp.path().join("store"))?;
+        std::fs::write(store.root.join("plan.dpapi"), b"from another account")?;
+        let app = Controller::open(store, false)?;
+        assert!(!app.access.configured());
+        assert!(app.warning.as_ref().is_some_and(|s| s.contains("密钥")));
+        Ok(())
+    }
+
+    /// Some models send their reasoning first, which opens the message.
+    #[test]
+    fn the_status_follows_the_reply_after_its_reasoning() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut app = Controller::open(Store::at(tmp.path().join("store"))?, false)?;
+        app.handle(Event::Status("正在思考".into()));
+        app.handle(Event::Reasoning("先想".into()));
+        assert_eq!(app.status, "正在思考");
+        app.handle(Event::Text("答".into()));
+        assert_eq!(app.status, "正在回复");
+        assert_eq!(app.chat.messages.len(), 1);
+        Ok(())
+    }
+
     #[test]
     fn yolo_is_never_saved_or_carried_to_another_conversation() -> Result<()> {
         let tmp = tempfile::tempdir()?;

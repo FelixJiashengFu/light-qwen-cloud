@@ -12,15 +12,15 @@ Light QwenCloud 提供原生 Rust **Antigravity 插件 + MCP App**，由单一�
 - Windows 发行 ZIP：`dist/antigravity-light-qwen-cloud-v0.5.0-Windows-x64.zip`
 - macOS 发行 ZIP：`dist/antigravity-light-qwen-cloud-v0.5.0-macOS-universal.zip`
 
-解压后可通过 Antigravity CLI 或插件目录安装：
+ZIP 解压后的目录名为 `light-qwen-cloud`，可通过 Antigravity CLI 或插件目录安装。从源码构建时，把路径换成上面的可安装目录：
 
 ```sh
 # 方式 A：使用本地 CLI 安装/校验
-agy plugin validate /path/to/light-qwen-cloud-antigravity --strict --json
-agy plugin install /path/to/light-qwen-cloud-antigravity
+agy plugin validate /path/to/light-qwen-cloud --strict --json
+agy plugin install /path/to/light-qwen-cloud
 
 # 方式 B：手动复制到 Antigravity 插件目录（macOS）
-cp -R /path/to/light-qwen-cloud-antigravity ~/.gemini/config/plugins/light-qwen-cloud
+cp -R /path/to/light-qwen-cloud ~/.gemini/config/plugins/light-qwen-cloud
 chmod +x ~/.gemini/config/plugins/light-qwen-cloud/bin/light-qwen-mcp \
          ~/.gemini/config/plugins/light-qwen-cloud/antigravity/launch.sh
 ```
@@ -28,7 +28,7 @@ chmod +x ~/.gemini/config/plugins/light-qwen-cloud/bin/light-qwen-mcp \
 Windows 在 PowerShell 中安装，路径换成实际的解压位置：
 
 ```powershell
-agy plugin install "D:\Apps\light-qwen-cloud-antigravity"
+agy plugin install "D:\Apps\light-qwen-cloud"
 ```
 
 Windows 包里的 `mcp_config.json` 以插件目录为工作目录启动 `bin\light-qwen-mcp.exe`，不需要 `launch.sh` 和 `chmod`。

@@ -168,13 +168,14 @@ fn antigravity_with_stage(
     let mut mapping = vec![
         (".antigravity-plugin/plugin.json", "plugin.json"),
         (config, "mcp_config.json"),
+        // The project's own README shows pictures that are not in the archive.
+        ("docs/antigravity.md", "README.md"),
     ];
     mapping.extend(script.map(|file| (file, file)));
     mapping.extend(
         [
             "assets/logo.svg",
             "skills/light-qwen-cloud/SKILL.md",
-            "README.md",
             "LICENSE",
             "THIRD_PARTY_NOTICES.txt",
         ]

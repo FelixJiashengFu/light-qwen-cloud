@@ -206,7 +206,7 @@ impl View {
             self.clear_diff("未能读取差异，请刷新重试。");
         }
     }
-    fn show_git(&self, git: Option<&Git>, diff: &str) {
+    fn show_git(&self, git: Option<&Git>, diff: &str, problem: &str) {
         let (staged, filtered) = {
             let cache = self.last.borrow();
             (cache.git_staged, cache.git_path.is_some())
@@ -229,7 +229,11 @@ impl View {
                 .map(|path| tpl::file_row("git_file", path))
                 .collect::<String>(),
         );
-        let empty = no_diff(diff, staged, filtered);
+        let empty = if problem.is_empty() {
+            no_diff(diff, staged, filtered)
+        } else {
+            Some(problem)
+        };
         self.txt("git_empty", empty.unwrap_or_default());
         self.hide("git_empty", empty.is_none());
         self.hide("git_diff", empty.is_some());
@@ -290,7 +294,9 @@ impl View {
                 self.set_draft(&text);
                 self.page(app, Page::Chat);
             }
-            ("git_status", Page::Git) => self.show_git(reply.git.as_ref(), &reply.diff),
+            ("git_status", Page::Git) => {
+                self.show_git(reply.git.as_ref(), &reply.diff, &reply.diff_error)
+            }
             ("export_markdown", Page::Export) => self.show_export(reply.filename, reply.markdown),
             ("import_list", Page::Import) => self.show_imports(&reply.items),
             _ => {}

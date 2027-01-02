@@ -230,9 +230,9 @@ fn parse(bytes: &[u8], source: &Transcript, project: &Path, modified: i64) -> Re
     let mut explicit = None;
     let mut total = 0;
     let mut torn = false;
-    let lines = std::str::from_utf8(bytes)?
-        .trim_start_matches('\u{feff}')
-        .lines();
+    // Such a line can also end inside a character.
+    let text = String::from_utf8_lossy(bytes);
+    let lines = text.trim_start_matches('\u{feff}').lines();
     for line in lines.filter(|s| !s.trim().is_empty()) {
         // A session that was killed while writing ends in a torn line. Qwen
         // Code skips such lines as well.
@@ -732,11 +732,14 @@ mod tests {
         // A torn last line, and then a torn line in the middle of the chain.
         let mut raw = rows.iter().map(|r| format!("{r}\n")).collect::<String>();
         raw.push_str("{\"type\":\"assistant\",\"uu");
-        fs::write(&p, &raw)?;
-        assert_eq!(
-            text(&discover_in(&project, vec![profile.clone()])?)?.len(),
-            3
-        );
+        // Once between two characters, and once inside one.
+        for end in [&b""[..], "中".as_bytes().split_at(2).0] {
+            fs::write(&p, [raw.as_bytes(), end].concat())?;
+            assert_eq!(
+                text(&discover_in(&project, vec![profile.clone()])?)?.len(),
+                3
+            );
+        }
         fs::write(&p, raw.replacen("\"parts\":[{\"functionResponse", "x", 1))?;
         assert_eq!(text(&discover_in(&project, vec![profile])?)?, ["继续"]);
         Ok(())

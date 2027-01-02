@@ -263,9 +263,8 @@ impl McpServer {
             None => Store::open("antigravity"),
         };
         match store_res.and_then(|store| {
-            let access = Access::load_with_store(&store.root, self.keychain_account.as_deref())
-                .unwrap_or_else(|_| Access::empty(&store.root));
-            let controller = Controller::open_with_access(store, access, true)?;
+            let access = Access::load_with_store(&store.root, self.keychain_account.as_deref());
+            let controller = Controller::open_or_warn(store, access, true)?;
             Ok(Panel::new_with_session(controller, SESSION_ID))
         }) {
             Ok(panel) => {
@@ -576,11 +575,13 @@ impl McpServer {
             }
             "qwen_models" => {
                 let (current, favorites, saved) = match &self.panel {
-                    Some(panel) => (
-                        panel.controller.prefs.model.clone(),
-                        panel.controller.prefs.favorites.clone(),
-                        panel.controller.prefs.thinking_by_model.clone(),
-                    ),
+                    Some(panel) => {
+                        let p = &panel.controller.prefs;
+                        // The map is updated when another model is chosen.
+                        let mut saved = p.thinking_by_model.clone();
+                        saved.insert(p.model.clone(), p.thinking);
+                        (p.model.clone(), p.favorites.clone(), saved)
+                    }
                     None => ("auto".into(), Vec::new(), Default::default()),
                 };
                 let models: Vec<Value> = MODELS

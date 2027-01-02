@@ -17,6 +17,7 @@ const MAX_TOOLS: usize = 24;
 pub struct Cloud {
     client: Client,
     key: Secret,
+    pub(crate) silence: Duration,
     #[cfg(test)]
     pub(crate) loopback: Option<std::net::SocketAddr>,
 }
@@ -56,6 +57,7 @@ pub struct Completion {
     partial: Vec<u8>,
     data: String,
     bytes: usize,
+    events: usize,
 }
 impl Completion {
     /// The output limit ended the reply, so its last part may be missing.
@@ -88,6 +90,7 @@ impl Completion {
             self.done = true;
             return Ok(());
         }
+        self.events += 1;
         let obj: Value = serde_json::from_str(raw).context("套餐服务返回的数据无法解析。")?;
         if obj.get("error").is_some_and(|v| !v.is_null()) {
             return Err(remote_error(StatusCode::OK, &Refusal::read(&obj, None)));
@@ -125,15 +128,24 @@ impl Completion {
         }
         if let Some(parts) = delta["tool_calls"].as_array() {
             for part in parts {
-                let n = part["index"].as_u64().unwrap_or(0) as usize;
+                let id = part["id"].as_str().filter(|id| !id.is_empty());
+                // Without an index, a new id starts another call and a part
+                // without an id continues the last one.
+                let n = match (part["index"].as_u64(), id) {
+                    (Some(n), _) => n as usize,
+                    (None, Some(id)) => self
+                        .calls
+                        .iter()
+                        .find(|(_, call)| call.id == id)
+                        .map_or(self.calls.len(), |(&n, _)| n),
+                    (None, None) => self.calls.len().saturating_sub(1),
+                };
                 ensure!(n < MAX_TOOLS, "一次请求的工具数过多，已停止。");
                 if self.calls.is_empty() {
                     let _ = tx.send(Event::Status("正在准备操作".into()));
                 }
                 let call = self.calls.entry(n).or_default();
-                if let Some(id) = part["id"].as_str()
-                    && !id.is_empty()
-                {
+                if let Some(id) = id {
                     ensure!(call.id.is_empty() || call.id == id, "工具编号冲突。");
                     call.id = id.into();
                 }
@@ -237,6 +249,8 @@ impl std::fmt::Display for Busy {
 impl std::error::Error for Busy {}
 
 const PAUSES: [u64; 3] = [2, 6, 15];
+/// Comment lines keep a connection open without bringing anything new.
+const SILENCE: Duration = Duration::from_secs(600);
 /// A longer wait is the user's decision, not ours.
 const LONGEST_PAUSE: Duration = Duration::from_secs(60);
 
@@ -287,6 +301,7 @@ impl Cloud {
         Ok(Self {
             client,
             key,
+            silence: SILENCE,
             #[cfg(test)]
             loopback: None,
         })
@@ -408,10 +423,19 @@ impl Cloud {
             ..Default::default()
         };
         let received = async {
-            while let Some(chunk) = response.chunk().await.map_err(network_error)? {
+            let mut heard = (0, tokio::time::Instant::now());
+            while let Some(chunk) =
+                tokio::time::timeout_at(heard.1 + self.silence, response.chunk())
+                    .await
+                    .map_err(|_| anyhow!("服务长时间没有返回新内容，已停止等待。"))?
+                    .map_err(network_error)?
+            {
                 reply.feed(&chunk, tx)?;
                 if reply.done {
                     break;
+                }
+                if reply.events != heard.0 {
+                    heard = (reply.events, tokio::time::Instant::now());
                 }
             }
             if !reply.partial.is_empty() {
@@ -619,6 +643,26 @@ mod tests {
             events
                 .iter()
                 .any(|e| matches!(e, Event::Reasoning(s) if s == "private"))
+        );
+        Ok(())
+    }
+    #[test]
+    fn parallel_calls_without_an_index_are_kept_apart() -> Result<()> {
+        let (tx, _) = std::sync::mpsc::channel();
+        let mut c = Completion::default();
+        let call = |id: &str, args: &str| json!({"id":id,"function":{"name":if id.is_empty() {""} else {"read_file"},"arguments":args}});
+        for parts in [
+            json!([call("one", "{\"pa"), call("two", "{}")]),
+            json!([call("three", "{\"a")]),
+            json!([call("", "\":1}")]),
+        ] {
+            let p = json!({"choices":[{"delta":{"tool_calls":parts}}]});
+            c.feed(format!("data: {p}\n\n").as_bytes(), &tx)?;
+        }
+        let seen: Vec<_> = c.calls.values().map(|v| (&*v.id, &*v.arguments)).collect();
+        assert_eq!(
+            seen,
+            [("one", "{\"pa"), ("two", "{}"), ("three", "{\"a\":1}")]
         );
         Ok(())
     }
