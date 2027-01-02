@@ -5,14 +5,45 @@ import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { build } from 'esbuild';
 import { findBrowser, openPage, until } from './browser.mjs';
 import { startHost } from './host.mjs';
 
 const browser = findBrowser();
+// Made up, and only ever seen by the offline test server.
+const SAMPLE_KEY = 'sk-sp-test-only-value';
 const QUESTION = 'ORIGINAL QUESTION TEXT\n第二行';
 const DRAFT = '[data-input="draft"]';
 const act = (name) => `[data-act="${name}"]`;
+
+test('replies keep their meaning as Markdown', async () => {
+  const built = await build({
+    entryPoints: [fileURLToPath(new URL('../src/markdown.ts', import.meta.url))],
+    bundle: true, write: false, format: 'esm',
+  });
+  const { renderMarkdown } = await import(
+    `data:text/javascript;base64,${Buffer.from(built.outputFiles[0].contents).toString('base64')}`
+  );
+  const show = (source, blocks = []) => renderMarkdown(source, false, blocks);
+  const plain = (html) => html.replace(/<[^>]*>/g, '');
+
+  const blocks = [];
+  const steps = show('1. 安装\n   ```sh\n   npm ci\n     npm test\n   ```\n\n2. 运行\n   - 细节\n3. 检查', blocks);
+  assert.deepEqual([...steps.matchAll(/value="(\d+)"/g)].map((m) => m[1]), ['1', '2', '3']);
+  assert.match(steps, /<li class="lqc-point lqc-deep">细节/);
+  assert.deepEqual(blocks, ['npm ci\n  npm test']);
+
+  assert.match(show('修改 **`src/main.rs`** 后再试'), /<strong><code[^>]*>src\/main\.rs<\/code><\/strong>/);
+  assert.match(show('**先 `a*b` 后**，再 *看*'), /<strong>先 <code[^>]*>a\*b<\/code> 后<\/strong>，再 <em>看<\/em>/);
+  for (const text of ['面积 = 2 * 3 * 4', 'E = a * b', '`<b>` 与 `**`']) {
+    const html = show(text);
+    assert.doesNotMatch(html, /<(em|strong|b)>/);
+    assert.equal(plain(html).replace(/&lt;/g, '<').replace(/&gt;/g, '>'), text.replace(/`/g, ''));
+  }
+  assert.doesNotMatch(show('\u00000\u0000 `x` <img src=x>'), /<img|\u0000/);
+});
 
 test('panel app', {
   skip: browser ? false : 'Chrome or Edge was not found. Set LIGHT_QWEN_BROWSER to its full path.',
@@ -238,6 +269,33 @@ test('panel app', {
     delete host.answers.send;
     host.view.edit = null;
     await page.shown(`.lqc-composer ${act('send')}`);
+  });
+
+  await t.test('a workspace that the main chat could not open is reported', async () => {
+    const result = await host.tool('qwen_open', { workspace: path.join(tmp, 'mistyped') });
+    await page.run((doc, params) => {
+      // Sent by the host window, as the page accepts nothing else.
+      doc.defaultView.parent.eval(`document.querySelector('iframe').contentWindow.postMessage(${JSON.stringify(
+        { jsonrpc: '2.0', method: 'ui/notifications/tool-result', params },
+      )}, '*')`);
+    }, result);
+    const { error } = result.structuredContent;
+    assert.ok(error);
+    await until(async () => (await text('body')).includes(error), 'the error was not shown');
+  });
+
+  await t.test('an empty key field does not clear the key in use', async () => {
+    const { sessionId, conversationId } = await state();
+    const keep = (value) => host.panel({
+      action: 'key', value, save: false, expectedSessionId: sessionId, expectedConversationId: conversationId,
+    });
+    assert.equal((await keep(SAMPLE_KEY)).ok, true);
+    await page.click('[data-tab="settings"]');
+    await until(async () => (await text(act('save-key'))).includes('替换'), 'the key is not in use');
+    await page.click(act('save-key'));
+    await until(async () => (await text('body')).includes('请先粘贴密钥'), 'no advice was shown');
+    assert.equal((await state()).configured, true);
+    assert.equal((await keep('')).ok, true);
   });
 
   await t.test('settings text survives updates until it is saved', async () => {

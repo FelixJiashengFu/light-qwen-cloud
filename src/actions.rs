@@ -39,6 +39,7 @@ const SKIP: &[&str] = &[
     ".kube",
     ".qwen",
     ".stepcode",
+    ".step-harness",
     ".codex",
     ".npmrc",
     ".netrc",
@@ -171,6 +172,7 @@ pub(crate) fn protected_pathspecs() -> Vec<String> {
 const SECRET_ENDINGS: &[&str] = &[".p12", ".pem", ".key", ".pfx", ".kdbx", ".jks"];
 const SECRET_FILES: &[&str] = &[
     "credentials.json",
+    ".credentials.json",
     "secrets.json",
     "credentials",
     "auth.json",

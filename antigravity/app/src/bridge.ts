@@ -144,6 +144,7 @@ export type ToolPayload = {
   tab?: string;
   workspace?: string;
   hasDraft?: boolean;
+  error?: string;
 };
 
 function toFileUri(absPath: string): string {

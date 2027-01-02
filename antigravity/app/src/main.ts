@@ -168,6 +168,7 @@ class QwenApp {
     if (payload.tab && ['chat', 'files', 'git', 'history', 'usage', 'settings'].includes(payload.tab)) {
       this.tab = payload.tab as Tab;
     }
+    if (payload.error) this.errorMsg = payload.error;
     void this.pollOnce(false).then(() => {
       if (this.tab === 'files' && this.snap?.project) void this.loadFiles();
       if (this.tab === 'git' && this.snap?.project) void this.loadGit();
@@ -623,6 +624,12 @@ class QwenApp {
     switch (act) {
       case 'save-key': {
         const val = this.keyInput.trim();
+        // The server takes an empty key as a request to forget the current one.
+        if (!val) {
+          this.errorMsg = '请先粘贴密钥。';
+          this.render();
+          break;
+        }
         await this.act({ action: 'key', value: val, save: this.saveKey }, () => {
           this.keyInput = '';
           this.saveKey = false;

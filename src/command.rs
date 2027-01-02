@@ -753,15 +753,22 @@ mod tests {
     async fn a_timeout_keeps_partial_output_and_ends_the_process_tree() -> Result<()> {
         let d = tempfile::tempdir()?;
         let cmd = if cfg!(windows) {
-            "Write-Output 'BEFORE_TIMEOUT'; cmd /c 'ping -n 45 127.0.0.1 >nul & echo late>late.txt'"
+            "Write-Output 'BEFORE_TIMEOUT'; cmd /c 'ping -n 61 127.0.0.1 >nul & echo late>late.txt'"
         } else {
-            "echo BEFORE_TIMEOUT; (sleep 45; echo late > late.txt)"
+            "echo BEFORE_TIMEOUT; (sleep 60; echo late > late.txt)"
         };
-        let start = std::time::Instant::now();
-        // PowerShell needs part of this time to start on a busy machine.
-        let run = spawn(d.path(), shell(cmd)?, Duration::from_secs(8)).await?;
-        // Left alone, the command would run for 44 seconds.
-        assert!(run.status.is_none() && start.elapsed() < Duration::from_secs(35));
+        // On a busy machine PowerShell may need the first limit just to start.
+        let mut limits = [5, 30].into_iter();
+        let run = loop {
+            let limit = Duration::from_secs(limits.next().unwrap());
+            let start = std::time::Instant::now();
+            let run = spawn(d.path(), shell(cmd)?, limit).await?;
+            // Left alone, the command would run for a minute.
+            assert!(run.status.is_none() && start.elapsed() < limit + Duration::from_secs(20));
+            if !run.stdout.is_empty() {
+                break run;
+            }
+        };
         let v = report(run, 8);
         assert!(v.text.contains("BEFORE_TIMEOUT") && v.text.contains("已停止"));
         assert_eq!(v.remark.as_deref(), Some("已超时"));

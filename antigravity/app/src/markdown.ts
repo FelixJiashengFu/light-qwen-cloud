@@ -91,32 +91,31 @@ export function highlightCode(lang: string, raw: string): string {
 const FILE_RE = /^([A-Za-z0-9_.\-/]+\.[A-Za-z0-9]{1,10})(?::(\d+))?$/;
 
 function renderInline(text: string, hasProject: boolean): string {
-  // Split out inline code spans first so inner markdown is never interpreted.
-  const parts = text.split(/(`[^`\n]+`)/g);
-  return parts
-    .map((part) => {
-      if (part.startsWith('`') && part.endsWith('`') && part.length >= 2) {
-        const inner = part.slice(1, -1);
-        const match = hasProject && !inner.startsWith('http') && !inner.includes('..') && FILE_RE.exec(inner);
-        if (match) {
-          return `<button type="button" class="lqc-file-chip" data-open-file="${esc(match[1])}" title="在 Antigravity 中打开 ${esc(match[1])}">${esc(inner)}</button>`;
-        }
-        return `<code class="lqc-inline-code">${esc(inner)}</code>`;
-      }
-      let s = esc(part);
-      s = s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
-      s = s.replace(/~~([^~]+)~~/g, '<del>$1</del>');
-      s = s.replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>');
-      s = s.replace(/\[([^[\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_m, label, url) => {
-        return `<a href="${url}" class="lqc-md-link" data-ext-link="${url}">${label}</a>`;
-      });
-      return s;
+  // Put inline code aside first. Its inner markdown is never interpreted, and
+  // marks around it, as in **`name`**, still belong together.
+  const spans: string[] = [];
+  const aside = (_m: string, inner: string): string => {
+    const match = hasProject && !inner.startsWith('http') && !inner.includes('..') && FILE_RE.exec(inner);
+    spans.push(
+      match
+        ? `<button type="button" class="lqc-file-chip" data-open-file="${esc(match[1])}" title="在 Antigravity 中打开 ${esc(match[1])}">${esc(inner)}</button>`
+        : `<code class="lqc-inline-code">${esc(inner)}</code>`,
+    );
+    return `\0${spans.length - 1}\0`;
+  };
+  return esc(text.replace(/\0/g, '').replace(/`([^`\n]+)`/g, aside))
+    .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+    .replace(/~~([^~]+)~~/g, '<del>$1</del>')
+    // Spaces inside the marks mean a multiplication, as in 2 * 3 * 4.
+    .replace(/(^|[^*])\*(?![\s*])([^*\n]*[^*\s])\*(?!\*)/g, '$1<em>$2</em>')
+    .replace(/\[([^[\]]+)\]\((https?:\/\/[^\s)\0]+)\)/g, (_m, label, url) => {
+      return `<a href="${url}" class="lqc-md-link" data-ext-link="${url}">${label}</a>`;
     })
-    .join('');
+    .replace(/\0(\d+)\0/g, (_m, n) => spans[Number(n)]);
 }
 
 // Starts a block of its own, so a running paragraph ends before it.
-const BLOCK_START = /^(?:`{3,}|~{3,}|>|#{1,4}\s|\s*(?:[-*+]|\d+\.)\s)/;
+const BLOCK_START = /^(?:\s*(?:`{3,}|~{3,})|>|#{1,4}\s|\s*(?:[-*+]|\d+\.)\s)/;
 
 // Written without nested repetition: long runs of spaces must stay cheap.
 function isTableRule(line: string | undefined): boolean {
@@ -133,15 +132,16 @@ export function renderMarkdown(source: string, hasProject: boolean, codeBlocks: 
   while (i < lines.length) {
     const line = lines[i];
 
-    // Fenced code block
-    const fence = /^(`{3,}|~{3,})([^\s`~]*)/.exec(line);
+    // Fenced code block, which is indented within a list
+    const fence = /^(\s*)(`{3,}|~{3,})([^\s`~]*)/.exec(line);
     if (fence) {
-      const marker = fence[1];
-      const lang = fence[2] || 'text';
+      const marker = fence[2];
+      const lang = fence[3] || 'text';
+      const indent = new RegExp(`^\\s{0,${fence[1].length}}`);
       const bodyLines: string[] = [];
       i += 1;
-      while (i < lines.length && !lines[i].startsWith(marker)) {
-        bodyLines.push(lines[i]);
+      while (i < lines.length && !lines[i].trimStart().startsWith(marker)) {
+        bodyLines.push(lines[i].replace(indent, ''));
         i += 1;
       }
       if (i < lines.length) i += 1;
@@ -215,12 +215,17 @@ export function renderMarkdown(source: string, hasProject: boolean, codeBlocks: 
       const items: string[] = [];
       while (i < lines.length && /^\s*([-*+]|\d+\.)\s+/.test(lines[i])) {
         const text = lines[i].replace(/^\s*([-*+]|\d+\.)\s+/, '');
+        // Steps keep their own numbers, since text or code may stand between
+        // them, and one list can hold points below a step.
+        const number = /^\s*(\d+)\./.exec(lines[i]);
+        const deep = /^\s{2}/.test(lines[i]) ? ' lqc-deep' : '';
         const task = /^\[([ xX])\]\s+(.*)$/.exec(text);
         if (task) {
           const checked = task[1].toLowerCase() === 'x';
-          items.push(`<li class="lqc-task"><span class="lqc-check">${checked ? '☑' : '☐'}</span>${renderInline(task[2], hasProject)}</li>`);
+          items.push(`<li class="lqc-task${deep}"><span class="lqc-check">${checked ? '☑' : '☐'}</span>${renderInline(task[2], hasProject)}</li>`);
         } else {
-          items.push(`<li>${renderInline(text, hasProject)}</li>`);
+          const mark = number ? `value="${Number(number[1])}" class="lqc-step${deep}"` : `class="lqc-point${deep}"`;
+          items.push(`<li ${mark}>${renderInline(text, hasProject)}</li>`);
         }
         i += 1;
       }

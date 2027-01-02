@@ -13,9 +13,13 @@ use security_framework::passwords::{
 };
 #[cfg(target_os = "macos")]
 use security_framework_sys::base::errSecItemNotFound;
+use std::{
+    collections::HashSet,
+    path::Path,
+    sync::{LazyLock, Mutex, MutexGuard},
+};
 #[cfg(not(target_os = "macos"))]
 use std::{fs, path::PathBuf};
-use std::{path::Path, sync::LazyLock};
 
 #[cfg(target_os = "macos")]
 const SERVICE: &str = "com.JiashengFu.LightQwenCloud";
@@ -30,11 +34,60 @@ pub fn checked(value: &str) -> Result<Secret> {
     crate::plan_key::parse(value).map_err(anyhow::Error::msg)
 }
 
+/// Keys used since the program started, see `hide_pieces`.
+static KNOWN: Mutex<Vec<Secret>> = Mutex::new(Vec::new());
+fn known() -> MutexGuard<'static, Vec<Secret>> {
+    KNOWN.lock().unwrap_or_else(|e| e.into_inner())
+}
+fn remember(secret: &Secret) {
+    let mut known = known();
+    if !known.iter().any(|k| k.as_str() == secret.as_str()) {
+        known.push(secret.clone());
+    }
+}
+
+/// Hide the parts of a key that a length limit or a line wrap has cut, which
+/// no pattern can recognise. Shorter parts could be ordinary text.
+const PIECE: usize = 12;
+fn hide_pieces(text: &str, key: &str) -> String {
+    let pieces: HashSet<&[u8]> = key.as_bytes().windows(PIECE).collect();
+    let mut used = [false; 256];
+    key.bytes().for_each(|b| used[usize::from(b)] = true);
+    let bytes = text.as_bytes();
+    let (mut out, mut copied, mut at) = (String::new(), 0, 0);
+    while let Some(next) = bytes.get(at..at + PIECE) {
+        // A byte that the key does not have rules out every piece around it.
+        if let Some(gap) = next.iter().rposition(|&b| !used[usize::from(b)]) {
+            at += gap + 1;
+        } else if !pieces.contains(next) {
+            at += 1;
+        } else {
+            out.push_str(&text[copied..at]);
+            out.push_str(HIDDEN);
+            while bytes
+                .get(at..at + PIECE)
+                .is_some_and(|b| pieces.contains(b))
+            {
+                at += 1;
+            }
+            at += PIECE - 1;
+            copied = at;
+        }
+    }
+    out.push_str(&text[copied..]);
+    out
+}
+
+const HIDDEN: &str = "[密钥已隐藏]";
 static KEY_LIKE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?-u:\b)sk-(?:(?:spd?|ws)-[a-z0-9._~+/=-]+|[a-z0-9._~+/=-]{8,})").unwrap()
+    Regex::new(concat!(
+        r"(?i)(?-u:\b)sk-(?:(?:spd?|ws|ant|proj|or|admin|svcacct)-[a-z0-9._~+/=-]+",
+        r"|[a-z0-9]{20,}[a-z0-9._~+/=-]*)",
+    ))
+    .unwrap()
 });
 fn hide_keys(text: &str) -> String {
-    KEY_LIKE
+    let out = KEY_LIKE
         .replace_all(text, |found: &regex::Captures| {
             let found = &found[0];
             // Keys of other services are long and random. Shorter words, such
@@ -43,14 +96,10 @@ fn hide_keys(text: &str) -> String {
                 ["sk-sp-", "sk-spd", "sk-ws-"].contains(&s.to_ascii_lowercase().as_str())
             });
             let random = found.len() >= 20 && found.bytes().any(|b| b.is_ascii_digit());
-            if plan || random {
-                "[密钥已隐藏]"
-            } else {
-                found
-            }
-            .to_owned()
+            if plan || random { HIDDEN } else { found }.to_owned()
         })
-        .into_owned()
+        .into_owned();
+    known().iter().fold(out, |out, key| hide_pieces(&out, key))
 }
 /// Credentials of other services that project files and command output often
 /// contain. Patterns match documented, distinctive formats only.
@@ -71,7 +120,7 @@ static OTHER_SECRETS: LazyLock<Regex> = LazyLock::new(|| {
 });
 pub fn redact(s: &str) -> String {
     OTHER_SECRETS
-        .replace_all(&redact_plan_keys(s), "[密钥已隐藏]")
+        .replace_all(&redact_plan_keys(s), HIDDEN)
         .into_owned()
 }
 fn redact_plan_keys(s: &str) -> String {
@@ -151,17 +200,24 @@ impl Access {
         }
     }
     fn populate(&mut self) -> Result<()> {
+        // The variable can hold another key. Commands may print it, so it has
+        // to be recognised even while the saved key is in use.
+        let value = Zeroizing::new(std::env::var(TOKEN_ENV).unwrap_or_default());
+        let named = (!value.is_empty()).then(|| checked(&value));
+        if let Some(Ok(secret)) = &named {
+            remember(secret);
+        }
         if let Some(value) = self.saved()? {
-            self.secret = Some(checked(std::str::from_utf8(&value)?)?);
-            self.source = SAVED;
-        } else if let Ok(value) = std::env::var(TOKEN_ENV) {
-            let value = Zeroizing::new(value);
-            if !value.is_empty() {
-                self.secret = Some(checked(&value)?);
-                self.source = "环境变量";
-            }
+            self.keep(checked(std::str::from_utf8(&value)?)?, SAVED);
+        } else if let Some(secret) = named {
+            self.keep(secret?, "环境变量");
         }
         Ok(())
+    }
+    fn keep(&mut self, secret: Secret, source: &'static str) {
+        remember(&secret);
+        self.secret = Some(secret);
+        self.source = source;
     }
     pub fn configured(&self) -> bool {
         self.secret.is_some()
@@ -178,8 +234,7 @@ impl Access {
         } else {
             self.erase()?;
         }
-        self.secret = Some(secret);
-        self.source = if save { SAVED } else { "本次运行" };
+        self.keep(secret, if save { SAVED } else { "本次运行" });
         Ok(())
     }
     #[cfg(target_os = "macos")]
@@ -368,10 +423,26 @@ mod tests {
             "const ghp_token_name = 1;",
             ".sk-folding-cube .sk-cube1",
             "locales/sk-SK/messages.json",
+            "locales/sk-SK/2024/messages/common.json",
             "docs/risk-sp-500.md",
         ] {
             assert_eq!(redact(code), code);
         }
+    }
+    #[test]
+    fn a_key_cut_in_two_stays_hidden() {
+        let key = "sk-sp-Cut0Qz7.Xw9vB2_mK4-tR8~pL1+yN6";
+        remember(&checked(key).unwrap());
+        for at in 0..key.len() {
+            let (a, b) = key.split_at(at);
+            let shown = redact(&format!("错误 {a}\n   {b} 结束"));
+            let parts = shown.split(|c: char| !c.is_ascii() || c.is_ascii_whitespace());
+            let most = parts.map(|s| s.trim_matches(['[', ']']).len()).max();
+            assert!(most < Some(PIECE), "{shown}");
+            assert!(shown.starts_with("错误 ") && shown.ends_with(" 结束"));
+        }
+        let code = "let mK4 = part(\"Cut0Qz7\");";
+        assert_eq!(redact(code), code);
     }
     #[test]
     fn ephemeral_does_not_write() {

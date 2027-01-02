@@ -438,7 +438,11 @@ button:disabled { opacity: 0.48; cursor: not-allowed; }
   border-radius: 0 6px 6px 0;
 }
 .lqc-list { margin: 2px 0; padding-left: 18px; display: flex; flex-direction: column; gap: 3px; }
+.lqc-step { list-style-type: decimal; }
+.lqc-point { list-style-type: disc; }
+.lqc-deep { margin-left: 16px; }
 .lqc-task { list-style: none; margin-left: -14px; display: flex; gap: 6px; align-items: flex-start; }
+.lqc-task.lqc-deep { margin-left: 2px; }
 .lqc-check { color: var(--accent); font-size: 13px; }
 .lqc-hr { border: 0; border-top: 1px solid var(--border); margin: 4px 0; }
 .lqc-inline-code {
