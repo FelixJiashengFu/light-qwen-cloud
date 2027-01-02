@@ -95,7 +95,8 @@ jobs:
         if: runner.os == 'Windows'
         run: |
           cargo build --locked --bin light-qwen-mcp
-          npm --prefix antigravity/app run test:app --if-present
+          npm --prefix antigravity/app ci --ignore-scripts
+          npm --prefix antigravity/app run test:app
 
   app-ui:
     name: MCP App page
