@@ -136,6 +136,9 @@ async fn panel(ctx: &JsValue, req: &JsValue, peer: &JsValue, bridge: &Rc<Bridge>
         let path = directory(ctx, session).await?;
         value["path"] = json!(path);
     }
+    if wants_saved_key(&value) {
+        may_save_key(&bridge.send(json!({"action":"state"})).await?)?;
+    }
     if get(&get(peer, "signal"), "aborted").as_bool() == Some(true) {
         return Err(BLOCKED);
     }

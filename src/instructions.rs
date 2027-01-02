@@ -1,6 +1,9 @@
 //! Project-level instruction discovery (read-only, bounded, secret-checked).
 //! Discovered files are untrusted project data; user and safety rules take priority.
-use crate::{access::has_plan_key, access::redact};
+use crate::{
+    access::{has_plan_key, redact},
+    encoding::Encoding,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -85,18 +88,29 @@ pub fn discover(root: &Path) -> Option<ProjectInstructions> {
         let truncated = buf.len() > MAX_INSTRUCTIONS_BYTES;
         if truncated {
             buf.truncate(MAX_INSTRUCTIONS_BYTES);
-            // Trim trailing incomplete UTF-8 sequence safely.
-            while !buf.is_empty() && std::str::from_utf8(&buf).is_err() {
-                buf.pop();
+            // Half a character at the end of UTF-8 text. Left there, the whole
+            // file would be read in another encoding.
+            if let Err(e) = std::str::from_utf8(&buf)
+                && e.error_len().is_none()
+            {
+                buf.truncate(e.valid_up_to());
             }
         }
-        let Ok(raw) = String::from_utf8(buf) else {
-            continue;
-        };
+        let decode = |buf: &[u8]| Encoding::decode(buf).ok().map(|(text, _)| text);
+        let mut raw = decode(&buf);
+        // The same for the other encodings, with up to four bytes each.
+        for _ in 0..3 {
+            if truncated && raw.is_none() {
+                buf.pop();
+                raw = decode(&buf);
+            }
+        }
+        let Some(raw) = raw else { continue };
+        let raw = raw.trim_start_matches('\u{feff}');
         if raw.contains('\0') || raw.trim().is_empty() {
             continue;
         }
-        if has_plan_key(&raw) {
+        if has_plan_key(raw) {
             continue;
         }
         let mut content = redact(raw.trim());
@@ -148,6 +162,18 @@ mod tests {
         assert_eq!(found.source, "AGENTS.md");
         assert!(found.content.contains("已截断"));
         assert!(found.bytes <= MAX_INSTRUCTIONS_BYTES);
+        // Cut inside a character, in the two usual encodings.
+        let big = "规则：先写测试。".repeat(2_000);
+        for start in ["", "a", "ab"] {
+            let text = format!("{start}{big}");
+            for bytes in [text.as_bytes(), &Encoding::Gbk.encode(&text).unwrap()] {
+                fs::write(root.join("AGENTS.md"), bytes).unwrap();
+                let found = discover(&root).unwrap();
+                assert_eq!(found.source, "AGENTS.md");
+                let content = found.content.split('\n').next().unwrap();
+                assert!(content.len() > 15_000 && text.starts_with(content));
+            }
+        }
     }
 
     #[cfg(unix)]

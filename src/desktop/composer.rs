@@ -88,8 +88,9 @@ impl Desktop {
                     .font(font(16., false))
                     .frame(Frame::NONE),
             );
+            let res = res.accessible_name("Token Plan 专属密钥");
             if res.changed() {
-                self.notice = None;
+                self.settled(Topic::Key);
             }
             if !self.secret.is_empty()
                 && icon(
@@ -101,7 +102,7 @@ impl Desktop {
                 )
             {
                 self.secret.zeroize();
-                self.notice = None;
+                self.settled(Topic::Key);
                 res.request_focus();
             }
             let go = button(
@@ -112,7 +113,11 @@ impl Desktop {
                 None,
                 Kind::Primary,
             );
-            if go || (res.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !self.ime) {
+            if go
+                || (res.lost_focus()
+                    && ui.input(|i| i.key_pressed(Key::Enter))
+                    && !self.composing())
+            {
                 self.save_key();
             }
             if cfg!(any(windows, target_os = "macos")) {
@@ -226,20 +231,24 @@ impl Desktop {
     }
     pub(super) fn save_key(&mut self) {
         if self.secret.trim().is_empty() {
-            self.alert("请输入 Token Plan 专属密钥。", true);
+            self.hint("请输入 Token Plan 专属密钥。");
             return;
         }
         let result = self.app.key(&self.secret, self.save_secret);
-        if self.done(result).is_some() {
+        if self.done_for(Topic::Key, result).is_some() {
             self.close();
-            self.alert("已识别 Token Plan 格式，首次发送时由服务端验证。", false);
+            self.success("已识别 Token Plan 格式，首次发送时由服务端验证。");
         }
     }
 
     pub(super) fn composer(&mut self, ui: &mut Ui, c: Palette, r: Rect) {
-        let busy = self.app.busy();
-        let draft_id = Id::unique("user-draft");
+        let busy = self.busy();
+        // Undo history belongs to one conversation as well.
+        let draft_id = Id::unique(("user-draft", self.app.chat.id));
         let focused = ui.memory(|m| m.has_focus(draft_id));
+        if focused {
+            self.draft_seen = self.clock;
+        }
         let p = ui.painter().clone();
         let outline = if focused {
             c.accent.gamma_multiply(0.72)
@@ -259,7 +268,7 @@ impl Desktop {
         paint_box(&p, r, 18, c.card, outline);
         let x = r.left() + 17.;
         let y = r.bottom() - 26.;
-        let input_r = rect(x, r.top() + 14., r.width() - 34., r.height() - 63.);
+        let input_r = rect(x, r.top() + 14., r.width() - 62., r.height() - 63.);
         let mut editor = sub(ui, input_r, "editor");
         let mut pressed = false;
         ScrollArea::vertical()
@@ -268,12 +277,8 @@ impl Desktop {
             .show(&mut editor, |ui| {
                 let w = ui.available_width();
                 let mut submit = false;
-                if focused && self.overlay.is_none() && !busy && !self.ime {
-                    // Forget the Enter key used to confirm an IME candidate.
-                    submit = ui.input_mut(|i| {
-                        let composition = i.events.iter().any(|e| matches!(e, egui::Event::Ime(_)));
-                        !composition && i.consume_key(Modifiers::NONE, Key::Enter)
-                    });
+                if focused && self.overlay.is_none() && !busy && !self.composing() {
+                    submit = ui.input_mut(take_enter);
                 }
                 let placeholder = if busy {
                     "可以先起草下一条消息…"
@@ -291,13 +296,29 @@ impl Desktop {
                     .desired_rows(3)
                     .desired_width(w)
                     .return_key(KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter));
-                let response = ui.add(input);
+                let response = ui.add(input).accessible_name("消息草稿");
+                if response.changed() {
+                    self.typed = self.clock;
+                }
                 if self.set_focus && self.overlay.is_none() {
                     response.request_focus();
                     self.set_focus = false;
                 }
                 pressed = submit;
             });
+        if icon(
+            ui,
+            c,
+            pos2(r.right() - 25., r.top() + 25.),
+            Glyph::Template,
+            if cfg!(target_os = "macos") {
+                "提示词模板（⌘ T）"
+            } else {
+                "提示词模板（Ctrl + T）"
+            },
+        ) {
+            self.open(Overlay::Templates);
+        }
         let mode = self.app.prefs.mode;
         let mode_name = mode.label();
         let mode_g = match mode {
@@ -398,20 +419,21 @@ impl Desktop {
                 self.choose_file();
             }
         }
-        let hot = busy || !self.draft.trim().is_empty();
+        let ready = busy || !self.draft.trim().is_empty();
         let send =
             Rect::from_center_size(pos2(r.right() - 29., r.bottom() - 28.), Vec2::splat(36.));
-        let response = hit(ui, send, "send").on_hover_text(if busy {
-            "停止本轮"
-        } else {
-            "发送（Enter）"
-        });
+        let response =
+            hit(ui, send, "send", if busy { "停止本轮" } else { "发送" }).on_hover_text(if busy {
+                "停止本轮"
+            } else {
+                "发送（Enter）"
+            });
         p.circle_filled(
             send.center(),
             18.,
             if busy {
                 c.danger
-            } else if hot || response.hovered() {
+            } else if ready || hot(&response) {
                 c.action
             } else {
                 c.hover
@@ -422,7 +444,7 @@ impl Desktop {
             if busy { Glyph::Stop } else { Glyph::Send },
             send.center(),
             21.,
-            if hot || response.hovered() {
+            if ready || hot(&response) {
                 Color32::WHITE
             } else {
                 c.soft
@@ -430,9 +452,9 @@ impl Desktop {
         );
         if (pressed || response.clicked()) && self.overlay.is_none() {
             if busy {
-                let action = self.app.stop();
-                self.done(action);
-            } else {
+                self.stop();
+            } else if pressed || self.clock - self.ended > 0.5 {
+                // A click on the stop button that comes too late sends nothing.
                 self.start();
             }
         }
@@ -450,14 +472,38 @@ impl Desktop {
                 self.app.chat.usage.requests
             )
         };
-        if let Some(card) = self.app.approval.as_ref() {
+        let status = if self.stop_armed() {
+            "再按一次 Esc 停止本轮"
+        } else if let Some(card) = &self.app.approval {
+            if card.question {
+                "等待回答"
+            } else {
+                "等待审批"
+            }
+        } else if busy {
+            &self.app.status
+        } else {
+            "就绪"
+        };
+        let area = rect(r.left() + 5., bottom - 9., 190., 18.);
+        announced(ui, area, "status", accesskit::Role::Status, status);
+        if self.stop_armed() {
+            line(
+                &p,
+                pos2(r.left() + 5., bottom),
+                "再按一次 Esc 停止本轮",
+                12.5,
+                true,
+                c.danger,
+            );
+        } else if let Some(card) = self.app.approval.as_ref() {
             let label = if card.question {
                 "等待回答  ·  点击处理"
             } else {
                 "等待审批  ·  点击处理"
             };
             let b = line(&p, pos2(r.left() + 5., bottom), label, 12.5, true, c.accent);
-            if hit(ui, b.expand(6.), "approval-open").clicked() {
+            if hit(ui, b.expand(6.), "approval-open", label).clicked() {
                 self.open(Overlay::Approval);
             }
         } else {
@@ -469,7 +515,7 @@ impl Desktop {
                 false,
                 if busy { c.accent } else { c.soft },
             );
-            if hit(ui, b.expand(5.), "usage-link")
+            if hit(ui, b.expand(5.), "usage-link", &left)
                 .on_hover_text("本机会话统计")
                 .clicked()
             {
@@ -479,8 +525,9 @@ impl Desktop {
         if !wide_context {
             let label = format!("上下文 · {}", scope.label());
             let area = rect(r.right() - 129., bottom - 12., 125., 24.);
-            let res = hit(ui, area, "context-compact").on_hover_text("调整下条问题携带的历史");
-            let color = if res.hovered() || scope != HistoryScope::All {
+            let res =
+                hit(ui, area, "context-compact", &label).on_hover_text("调整下条问题携带的历史");
+            let color = if hot(&res) || scope != HistoryScope::All {
                 c.accent
             } else {
                 c.hint
@@ -532,8 +579,35 @@ impl Desktop {
         );
     }
 }
+/// Only a plain Enter sends. `consume_key` would also accept Shift + Enter.
+pub(super) fn take_enter(i: &mut InputState) -> bool {
+    // Forget the Enter key used to confirm an IME candidate.
+    if i.events.iter().any(|e| matches!(e, egui::Event::Ime(_))) {
+        return false;
+    }
+    let before = i.events.len();
+    i.events.retain(|e| {
+        !matches!(
+            e,
+            egui::Event::Key {
+                key: Key::Enter,
+                pressed: true,
+                repeat: false,
+                modifiers,
+                ..
+            } if modifiers.is_none()
+        )
+    });
+    i.events.len() != before
+}
 fn choice(ui: &mut Ui, c: Palette, r: Rect, g: Glyph, label: &str, accent: bool) -> bool {
-    let res = hit(ui, r, ("choice", label));
+    let what = match g {
+        Glyph::Model => "模型",
+        Glyph::Layers | Glyph::Book => "",
+        _ => "项目权限",
+    };
+    let res = hit(ui, r, ("choice", label), format!("{what} {label}").trim());
+    let hot = hot(&res);
     let res = if matches!(g, Glyph::Model) {
         res.on_hover_text(label)
     } else {
@@ -553,9 +627,8 @@ fn choice(ui: &mut Ui, c: Palette, r: Rect, g: Glyph, label: &str, accent: bool)
         r,
         9,
         if danger {
-            c.danger
-                .gamma_multiply(if res.hovered() { 0.19 } else { 0.10 })
-        } else if res.hovered() {
+            c.danger.gamma_multiply(if hot { 0.19 } else { 0.10 })
+        } else if hot {
             c.hover
         } else if accent {
             c.tint

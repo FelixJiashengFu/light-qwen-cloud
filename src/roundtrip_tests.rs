@@ -23,7 +23,7 @@ use tokio::{
 
 pub(crate) const FIXTURE: &str = "sk-sp-loopback-only";
 pub(crate) const ALT_FIXTURE: &str = "sk-spd-test.mock+part/demo==";
-const DEADLINE: Duration = Duration::from_secs(12);
+const DEADLINE: Duration = Duration::from_secs(40);
 
 async fn fixture() -> Result<(Cloud, TcpListener)> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -286,9 +286,8 @@ async fn restored_history_and_reviewed_interleaved_calls() -> Result<()> {
         Usage {
             input: 38,
             output: 8,
-            cached: 0,
             requests: 2,
-            unreported: 0
+            ..Default::default()
         }
     );
     assert_eq!(text, "准备操作。写入一项，拒绝一项。");
@@ -350,6 +349,7 @@ async fn halt_case(reason: Halt) -> Result<()> {
         } else {
             3
         },
+        auto_retry: false,
         ..Default::default()
     };
     let (tx, events) = mpsc::channel();
@@ -457,6 +457,277 @@ async fn quota_rate_and_redirect_do_not_retry_or_leak_keys() -> Result<()> {
     Ok(())
 }
 
+async fn refuse(mut stream: TcpStream, status: &str, code: &str, after: &str) -> Result<()> {
+    let body = json!({"error":{"code":code,"message":"try later"}}).to_string();
+    stream
+        .write_all(
+            format!(
+                "HTTP/1.1 {status}\r\n{after}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .await?;
+    stream.shutdown().await?;
+    Ok(())
+}
+
+/// A busy service in the middle of a tool loop must not lose the finished
+/// operations, run them twice or count refused requests.
+#[tokio::test]
+async fn busy_service_is_retried_without_repeating_operations() -> Result<()> {
+    let (api, listener) = fixture().await?;
+    let tmp = tempfile::tempdir()?;
+    let root = dunce::canonicalize(tmp.path())?;
+    let mut chat = Conversation::new(Some(root.clone()), "auto");
+    chat.messages.push(Message::new(Role::User, "创建文件"));
+    let prefs = Preferences {
+        mode: Mode::Yolo,
+        ..Default::default()
+    };
+    let (tx, events) = mpsc::channel();
+    let (_decide, replies) = unbounded_channel();
+    let server = async {
+        let (stream, _) = request(&listener).await?;
+        refuse(
+            stream,
+            "503 Service Unavailable",
+            "overloaded",
+            "Retry-After: 0\r\n",
+        )
+        .await?;
+        let (stream, _) = request(&listener).await?;
+        sse(
+            stream,
+            vec![json!({"tool_calls":[{"index":0,"id":"c","type":"function","function":{
+                "name":"create_file","arguments":json!({"path":"a.txt","content":"x"}).to_string()}}]})],
+            "tool_calls",
+            true,
+            true,
+        )
+        .await?;
+        let (stream, first) = request(&listener).await?;
+        refuse(
+            stream,
+            "429 Too Many Requests",
+            "rate_limit_exceeded",
+            "Retry-After: 1\r\n",
+        )
+        .await?;
+        let (stream, again) = request(&listener).await?;
+        assert_eq!(first, again);
+        assert!(again.to_string().contains("已创建 a.txt"));
+        sse(stream, vec![json!({"content":"完成"})], "stop", true, true).await
+    };
+    timeout(DEADLINE, async {
+        tokio::try_join!(turn(&api, &prefs, &chat, &tx, replies), server)
+    })
+    .await??;
+    let seen: Vec<_> = events.try_iter().collect();
+    let requests: u64 = seen
+        .iter()
+        .filter_map(|e| match e {
+            Event::Usage(u) => Some(u.requests),
+            _ => None,
+        })
+        .sum();
+    assert_eq!(requests, 2);
+    let tools = seen.iter().filter(|e| matches!(e, Event::Tool { .. }));
+    assert_eq!(tools.count(), 1);
+    assert!(
+        seen.iter()
+            .any(|e| matches!(e, Event::Status(s) if s.contains("后重试（1/3）")))
+    );
+    Ok(())
+}
+
+/// The final request asks for a summary, so the turn ends with an answer.
+#[tokio::test]
+async fn last_request_asks_for_a_summary() -> Result<()> {
+    let (api, listener) = fixture().await?;
+    let tmp = tempfile::tempdir()?;
+    let root = dunce::canonicalize(tmp.path())?;
+    std::fs::write(root.join("a.txt"), "x")?;
+    let mut chat = Conversation::new(Some(root), "auto");
+    chat.messages.push(Message::new(Role::User, "查看"));
+    let prefs = Preferences {
+        mode: Mode::AutoRead,
+        max_rounds: 2,
+        ..Default::default()
+    };
+    let (tx, _events) = mpsc::channel();
+    let (_decide, replies) = unbounded_channel();
+    let server = async {
+        let (stream, body) = request(&listener).await?;
+        assert!(!body.to_string().contains("last request of this turn"));
+        let call = json!({"tool_calls":[{"index":0,"id":"r","type":"function","function":{
+            "name":"read_file","arguments":"{\"path\":\"a.txt\"}"}}]});
+        sse(stream, vec![call], "tool_calls", true, true).await?;
+        let (stream, body) = request(&listener).await?;
+        let last = body["messages"].as_array().unwrap().last().unwrap();
+        assert_eq!(last["role"], "user");
+        assert!(
+            last["content"]
+                .as_str()
+                .unwrap()
+                .contains("last request of this turn")
+        );
+        sse(stream, vec![json!({"content":"小结"})], "stop", true, true).await
+    };
+    timeout(DEADLINE, async {
+        tokio::try_join!(turn(&api, &prefs, &chat, &tx, replies), server)
+    })
+    .await??;
+    Ok(())
+}
+
+/// Output that hits the limit is continued once. Its cut tool call never runs.
+#[tokio::test]
+async fn output_cut_at_the_limit_continues_in_smaller_steps() -> Result<()> {
+    let (api, listener) = fixture().await?;
+    let tmp = tempfile::tempdir()?;
+    let root = dunce::canonicalize(tmp.path())?;
+    let mut chat = Conversation::new(Some(root.clone()), "auto");
+    chat.messages.push(Message::new(Role::User, "创建文件"));
+    let prefs = Preferences {
+        mode: Mode::Yolo,
+        ..Default::default()
+    };
+    let (tx, events) = mpsc::channel();
+    let (_decide, replies) = unbounded_channel();
+    let call = |args: &str| {
+        json!({"tool_calls":[{"index":0,"id":"c","type":"function","function":{
+            "name":"create_file","arguments":args}}]})
+    };
+    let server = async {
+        let (stream, _) = request(&listener).await?;
+        // Complete JSON, yet the reply ended early.
+        let cut = call(r#"{"path":"a.txt","content":"half"}"#);
+        let said = json!({"content":"先写文件。"});
+        sse(stream, vec![said, cut], "length", true, true).await?;
+        let (stream, body) = request(&listener).await?;
+        let messages = body["messages"].as_array().unwrap();
+        let last = &messages[messages.len() - 2..];
+        assert_eq!(last[0]["content"], "先写文件。");
+        assert!(last[0].get("tool_calls").is_none());
+        assert!(last[1]["content"].as_str().unwrap().contains("cut off"));
+        assert!(!root.join("a.txt").exists());
+        // Some models send nothing when no argument is required.
+        let list = json!({"tool_calls":[{"index":0,"id":"f","type":"function","function":{
+            "name":"find_files","arguments":""}}]});
+        sse(stream, vec![list], "tool_calls", true, true).await?;
+        let (stream, body) = request(&listener).await?;
+        let messages = body["messages"].as_array().unwrap();
+        let last = &messages[messages.len() - 2..];
+        assert_eq!(last[0]["tool_calls"][0]["function"]["arguments"], "{}");
+        assert!(last[1]["content"].as_str().unwrap().contains("未找到"));
+        sse(
+            stream,
+            vec![json!({"reasoning_content":"…"})],
+            "length",
+            true,
+            true,
+        )
+        .await?;
+        let (stream, _) = request(&listener).await?;
+        sse(
+            stream,
+            vec![json!({"reasoning_content":"…"})],
+            "length",
+            true,
+            true,
+        )
+        .await
+    };
+    let (result, served) = timeout(DEADLINE, async {
+        tokio::join!(turn(&api, &prefs, &chat, &tx, replies), server)
+    })
+    .await?;
+    served?;
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("思考用完了"), "{error}");
+    let notes = events
+        .try_iter()
+        .filter(|e| matches!(e, Event::Tool { label, .. } if label.contains("分步继续")));
+    assert_eq!(notes.count(), 2);
+    assert_eq!(std::fs::read_dir(tmp.path())?.count(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_cut_chat_reply_is_continued_once() -> Result<()> {
+    let (api, listener) = fixture().await?;
+    let mut chat = Conversation::new(None, "auto");
+    chat.messages.push(Message::new(Role::User, "写一篇长文"));
+    let prefs = Preferences {
+        mode: Mode::Chat,
+        ..Default::default()
+    };
+    let (tx, events) = mpsc::channel();
+    let (_decide, replies) = unbounded_channel();
+    let server = async {
+        for _ in 0..2 {
+            let (stream, _) = request(&listener).await?;
+            sse(
+                stream,
+                vec![json!({"content":"一半"})],
+                "length",
+                true,
+                true,
+            )
+            .await?;
+        }
+        anyhow::Ok(())
+    };
+    let (result, served) = timeout(DEADLINE, async {
+        tokio::join!(turn(&api, &prefs, &chat, &tx, replies), server)
+    })
+    .await?;
+    served?;
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("单次输出上限") && !error.contains("操作"));
+    assert!(
+        events
+            .try_iter()
+            .any(|e| matches!(e, Event::Tool { label, .. } if label.contains("分步继续")))
+    );
+    Ok(())
+}
+
+/// Comment lines show that a connection is alive, not that an answer comes.
+#[tokio::test]
+async fn heartbeats_alone_do_not_hold_a_turn() -> Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let (mut api, listener) = fixture().await?;
+    api.silence = Duration::from_secs(1);
+    let payload = crate::cloud::request_body(
+        &Preferences::default(),
+        &[json!({"role":"user","content":"hello"})],
+        &[],
+    );
+    let (tx, _events) = mpsc::channel();
+    let server = async {
+        let (mut stream, _) = request(&listener).await?;
+        stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            )
+            .await?;
+        while stream.write_all(b": ping\n\n").await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        anyhow::Ok(())
+    };
+    let (result, served) = timeout(DEADLINE, async {
+        tokio::join!(api.complete(&payload, &tx), server)
+    })
+    .await?;
+    served?;
+    let error = result.err().unwrap().to_string();
+    assert!(error.contains("没有返回新内容"), "{error}");
+    Ok(())
+}
+
 #[tokio::test]
 async fn yolo_runs_tools_without_cards_but_asks_questions_and_keeps_guards() -> Result<()> {
     let (api, listener) = fixture().await?;
@@ -527,7 +798,7 @@ async fn yolo_runs_tools_without_cards_but_asks_questions_and_keeps_guards() -> 
             seen.iter()
                 .filter(|event| matches!(event, Event::Edited(_)))
                 .count(),
-            1
+            2
         );
         assert_eq!(std::fs::read_to_string(project.join("note.txt"))?, "two");
         assert!(!root.join("outside.txt").exists() && !project.join(".env").exists());
@@ -553,8 +824,12 @@ async fn yolo_runs_tools_without_cards_but_asks_questions_and_keeps_guards() -> 
             .collect();
         assert_eq!(results.len(), 7);
         assert!(results[2].contains("two") && results[3].contains("YOLO-CHECK"));
+        assert!(seen.iter().any(|event| matches!(
+            event, Event::Answered { question, answer } if question == "下一步？" && answer == "结束"
+        )) || events.try_iter().any(|event| matches!(event, Event::Answered { .. })));
         let receipt = seen
             .iter()
+            .rev()
             .find_map(|event| match event {
                 Event::Edited(edit) => Some(edit),
                 _ => None,

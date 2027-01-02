@@ -139,6 +139,24 @@ fn system_faces() -> [Face; 4] {
     [regular, semibold, None, None]
 }
 
+/// Check marks, warning signs, arrows and Korean are missing from both UI
+/// fonts on Windows. Without these files a pass looks the same as a failure.
+#[cfg(windows)]
+fn symbol_faces() -> Vec<(&'static str, FontData)> {
+    let root = std::env::var("WINDIR").unwrap_or_else(|_| "C:/Windows".into());
+    [("symbols", "seguisym.ttf"), ("korean", "malgun.ttf")]
+        .into_iter()
+        .filter_map(|(name, file)| {
+            let bytes = std::fs::read(format!("{root}/Fonts/{file}")).ok()?;
+            Some((name, FontData::from_owned(bytes)))
+        })
+        .collect()
+}
+#[cfg(not(windows))]
+fn symbol_faces() -> Vec<(&'static str, FontData)> {
+    Vec::new()
+}
+
 pub fn setup_fonts(ctx: &Context) {
     let mut f = FontDefinitions::default();
     let mut normal = Vec::new();
@@ -165,6 +183,14 @@ pub fn setup_fonts(ctx: &Context) {
         bold.push("bold-cjk".into());
     }
     normal.extend(f.families[&FontFamily::Proportional].clone());
+    for (name, data) in symbol_faces() {
+        f.font_data.insert(name.into(), data.into());
+        normal.push(name.into());
+        f.families
+            .entry(FontFamily::Monospace)
+            .or_default()
+            .push(name.into());
+    }
     bold.extend(normal.clone());
     f.families.insert(FontFamily::Proportional, normal);
     f.families.insert(FontFamily::Name("heading".into()), bold);
@@ -306,6 +332,7 @@ pub enum Glyph {
     Clock,
     Refresh,
     Branch,
+    Template,
 }
 pub fn symbol(p: &Painter, g: Glyph, at: Pos2, size: f32, col: Color32) {
     let k = size / 24.;
@@ -532,6 +559,12 @@ pub fn symbol(p: &Painter, g: Glyph, at: Pos2, size: f32, col: Color32) {
             path(&[(6., 9.), (9., 12.), (6., 15.)]);
             path(&[(12., 15.), (17., 15.)])
         }
+        Template => {
+            square(4., 3., 16., 18.);
+            path(&[(8., 8.), (16., 8.)]);
+            path(&[(8., 12.), (16., 12.)]);
+            path(&[(8., 16.), (13., 16.)])
+        }
         Book => path(&[
             (12., 6.),
             (8., 4.),
@@ -611,14 +644,56 @@ pub fn symbol(p: &Painter, g: Glyph, at: Pos2, size: f32, col: Color32) {
     }
 }
 
-pub fn hit(ui: &mut Ui, r: Rect, id: impl std::hash::Hash + std::fmt::Debug) -> Response {
-    ui.interact(r, ui.scope_id().with(id), Sense::click())
-        .on_hover_cursor(CursorIcon::PointingHand)
+/// A clickable area. `name` is what a screen reader announces, because
+/// painted text is not part of the accessibility tree.
+pub fn hit(
+    ui: &mut Ui,
+    r: Rect,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    name: &str,
+) -> Response {
+    let res = ui
+        .interact(r, ui.scope_id().with(id), Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
+    named(&res, name);
+    res
+}
+pub fn named(res: &Response, name: &str) {
+    res.widget_info(|| WidgetInfo::labeled(Role::Button, true, name));
+}
+/// Whether this is the current one of several choices.
+pub fn chosen(res: &Response, on: bool) {
+    res.ctx
+        .accesskit_node_builder(res.id, |n| n.set_toggled(on.into()));
+}
+pub fn expanded(res: &Response, open: bool) {
+    res.ctx
+        .accesskit_node_builder(res.id, |n| n.set_expanded(open));
+}
+pub fn hot(res: &Response) -> bool {
+    res.hovered() || res.has_focus()
+}
+/// The text painted in `r`, for a screen reader.
+pub fn said(ui: &Ui, r: Rect, role: Role, text: &str) {
+    let res = ui.interact(r, ui.scope_id().with(("said", text)), Sense::hover());
+    res.widget_info(|| WidgetInfo::labeled(role, true, text));
+}
+/// Painted text that is read out when it changes.
+pub fn announced(ui: &Ui, r: Rect, id: &str, role: Role, text: &str) {
+    let res = ui.interact(r, ui.scope_id().with(id), Sense::hover());
+    res.widget_info(|| WidgetInfo::labeled(role, true, text));
+    ui.ctx().accesskit_node_builder(res.id, |n| {
+        n.set_live(if role == Role::Alert {
+            accesskit::Live::Assertive
+        } else {
+            accesskit::Live::Polite
+        });
+    });
 }
 pub fn icon(ui: &mut Ui, c: Palette, at: Pos2, g: Glyph, name: &str) -> bool {
     let r = Rect::from_center_size(at, vec2(32., 32.));
-    let response = hit(ui, r, name).on_hover_text(name);
-    if response.hovered() || response.has_focus() {
+    let response = hit(ui, r, name, name).on_hover_text(name);
+    if hot(&response) {
         ui.painter().rect_filled(r, 8, c.hover);
     }
     symbol(
@@ -626,7 +701,7 @@ pub fn icon(ui: &mut Ui, c: Palette, at: Pos2, g: Glyph, name: &str) -> bool {
         g,
         at,
         18.,
-        if response.hovered() { c.accent } else { c.hint },
+        if hot(&response) { c.accent } else { c.hint },
     );
     response.clicked()
 }
@@ -639,10 +714,28 @@ pub enum Kind {
     Destructive,
 }
 pub fn button(ui: &mut Ui, c: Palette, r: Rect, label: &str, g: Option<Glyph>, kind: Kind) -> bool {
-    let res = hit(ui, r, label);
-    let hot = res.hovered() || res.has_focus();
+    button_if(ui, c, r, label, g, kind, true)
+}
+pub fn button_if(
+    ui: &mut Ui,
+    c: Palette,
+    r: Rect,
+    label: &str,
+    g: Option<Glyph>,
+    kind: Kind,
+    on: bool,
+) -> bool {
+    let res = if on {
+        hit(ui, r, label, label)
+    } else {
+        let res = ui.interact(r, ui.scope_id().with(label), Sense::hover());
+        res.widget_info(|| WidgetInfo::labeled(Role::Button, false, label));
+        res
+    };
+    let hot = hot(&res);
     let clear = Color32::TRANSPARENT;
     let (bg, stroke, fg) = match kind {
+        _ if !on => (c.hover, clear, c.soft),
         Kind::Primary => (
             if hot { hex(0x5630cf) } else { c.action },
             clear,
@@ -684,7 +777,7 @@ pub fn button(ui: &mut Ui, c: Palette, r: Rect, label: &str, g: Option<Glyph>, k
         )
     }
     p.galley(r.center() - size * 0.5 + vec2(offset, 0.), galley, fg);
-    res.clicked()
+    on && res.clicked()
 }
 
 pub fn link(ui: &mut Ui, c: Palette, x: f32, y: f32, label: &str, url: &'static str) -> bool {
@@ -700,8 +793,9 @@ pub fn link(ui: &mut Ui, c: Palette, x: f32, y: f32, label: &str, url: &'static 
         ui,
         r.expand2(vec2(10., 5.)).translate(vec2(8., 0.)),
         (url, label),
+        label,
     );
-    if response.hovered() {
+    if hot(&response) {
         ui.painter().line_segment(
             [r.left_bottom(), r.right_bottom()],
             Stroke::new(1., c.accent),

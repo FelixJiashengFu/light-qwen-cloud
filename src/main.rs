@@ -13,8 +13,8 @@ fn launch(smoke: bool) -> anyhow::Result<()> {
     };
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Light QwenCloud")
-        .with_inner_size([1160., 788.])
-        .with_min_inner_size([760., 560.])
+        .with_inner_size(desktop::window::SIZE)
+        .with_min_inner_size(desktop::window::MIN_SIZE)
         .with_icon(egui::IconData {
             rgba: mark::rgba(128),
             width: 128,
@@ -42,7 +42,10 @@ fn launch(smoke: bool) -> anyhow::Result<()> {
         "Light QwenCloud",
         opts,
         Box::new(move |cc| {
-            let app = desktop::Desktop::new(&cc.egui_ctx, store, smoke)?;
+            let mut app = desktop::Desktop::new(&cc.egui_ctx, store, smoke)?;
+            if !smoke {
+                app.restore_window(cc);
+            }
             Ok(Box::new(app))
         }),
     )

@@ -8,6 +8,8 @@ pub(super) struct Capture {
     frames: usize,
     name: String,
     sent: bool,
+    /// Input time of the first frame.
+    since: f64,
     complete: Arc<AtomicBool>,
 }
 pub(super) fn configure(app: &mut Desktop, ctx: &Context) {
@@ -60,9 +62,8 @@ pub(super) fn configure(app: &mut Desktop, ctx: &Context) {
             c.usage = Usage {
                 input: 1850,
                 output: 352,
-                cached: 0,
                 requests: 2,
-                unreported: 0,
+                ..Default::default()
             };
             app.app.history.insert(0, c.summary());
         }
@@ -165,11 +166,113 @@ pub(super) fn configure(app: &mut Desktop, ctx: &Context) {
                 preview:"src/energy.rs\n第 18 行，第 5 列起  ·  原片段 1 行  →  新片段 1 行\n\n-   18  │ let energy_ev = hartree * 27.2;\n+   18  │ let energy_ev = hartree * HARTREE_TO_EV;".into(),question:false,can_run:false};
             app.app.approval = Some(proposal);
         }
+        if name.starts_with("command") || name.starts_with("question") {
+            let question = name.starts_with("question");
+            let script: String = [
+                "$ErrorActionPreference = 'Stop'",
+                "$out = Join-Path $PWD 'build'",
+                "New-Item -ItemType Directory -Force $out | Out-Null",
+                "foreach ($name in 'energy', 'orbital', 'export', 'plot') {",
+                "    $file = Join-Path $out \"$name.csv\"",
+                "    if (Test-Path $file) { Remove-Item $file }",
+                "    cargo run --release -- $name --format csv | Set-Content $file",
+                "}",
+            ]
+            .iter()
+            .cycle()
+            .take(48)
+            .map(|line| format!("{line}\n"))
+            .collect();
+            app.staged = Some(Vec::new());
+            app.app.status = "等待审批".into();
+            app.app.approval = Some(Approval {
+                id: Uuid::new_v4(),
+                tool: if question { "ask_user" } else { "run_command" }.into(),
+                label: if question {
+                    "需要确认"
+                } else {
+                    "运行 PowerShell"
+                }
+                .into(),
+                preview: if question {
+                    "导出的能量保留几位小数？现有的绘图脚本使用 4 位。".into()
+                } else {
+                    script
+                },
+                question,
+                can_run: !question,
+            });
+        }
+        if name.starts_with("template") {
+            for (title, text) in [
+                (
+                    "代码审查",
+                    "检查这次改动的正确性、边界情况和测试覆盖，按严重程度列出问题。",
+                ),
+                ("补充测试", "为当前模块补充最小的单元测试，说明如何运行。"),
+                (
+                    "整理提交说明",
+                    "根据当前 Git 改动写一段提交说明，第一行不超过 60 个字符。",
+                ),
+            ] {
+                app.app.set_template(None, title, text).unwrap();
+            }
+            app.draft = "先看 src/energy.rs 里的换算。".into();
+            app.open(Overlay::Templates);
+            if name.contains("edit") {
+                app.edit_first_template();
+            }
+        }
+        if name.starts_with("quick") {
+            let root = dunce::canonicalize(&app.app.store.root).unwrap();
+            for file in [
+                "Cargo.toml",
+                "README.md",
+                "src/main.rs",
+                "src/energy.rs",
+                "src/energy/export.rs",
+                "src/energy/units.rs",
+                "src/orbital/basis.rs",
+                "tests/energy.rs",
+                "scripts/plot_energy.py",
+            ] {
+                let file = root.join("project").join(file);
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(file, "\n").unwrap();
+            }
+            let root = root.join("project");
+            app.app.chat.project = Some(root.clone());
+            app.finder.start(&root, ctx);
+            app.open(Overlay::QuickFile);
+            app.finder.demo("energy");
+        }
+        if name.starts_with("link") {
+            app.app.chat.messages.push(Message::new(
+                light_qwen_cloud::model::Role::Assistant,
+                "换算常量可以核对 [NIST 的推荐值](https://physics.nist.gov/cgi-bin/cuu/Value?hrev)，写法见 https://doc.rust-lang.org/std/primitive.f64.html。\n\n| 来源 | 地址 |\n| --- | --- |\n| 说明 | https://docs.rs/approx/latest/approx/ |\n| 本地 | [readme](docs/readme.md) |",
+            ));
+            if name.contains("open") {
+                app.show_link("https://physics.nist.gov/cgi-bin/cuu/Value?hrev");
+            }
+        }
+        if name.starts_with("problem") {
+            app.problem(Topic::Other, "无法保存本地记录，请检查可用磁盘空间。");
+            app.problem(
+                Topic::Send,
+                "无法连接 QwenCloud。请检查网络或代理设置，然后重试。已完成的操作保留在记录中，当前草稿没有变化。",
+            );
+        }
+        if name.starts_with("running") {
+            app.staged = Some(Vec::new());
+            app.app.status = "正在回复".into();
+            app.stop_asked = Some(1e9);
+        }
     }
     app.capture = Some(Capture {
         frames: 0,
         name,
         sent: false,
+        since: 0.,
         complete: Arc::new(AtomicBool::new(false)),
     });
 }
@@ -177,12 +280,17 @@ pub(super) fn step(app: &mut Desktop, ctx: &Context) {
     let Some(capture) = app.capture.as_mut() else {
         return;
     };
+    let time = ctx.input(|i| i.time);
+    if capture.frames == 0 {
+        capture.since = time;
+    }
     capture.frames += 1;
     if capture.complete.load(Ordering::Acquire) || capture.frames > 400 {
         ctx.send_viewport_cmd(ViewportCommand::Close);
         return;
     }
-    if capture.frames >= 10 && !capture.sent {
+    // A new approval can be allowed after half a second. Show it like that.
+    if capture.frames >= 10 && time - capture.since > 1. && !capture.sent {
         capture.sent = true;
         let done = capture.complete.clone();
         let path = format!("preview-{}.png", capture.name);

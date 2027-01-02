@@ -1,0 +1,129 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  # The release workflow runs the same checks before it packs anything.
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+# Never define QWENCLOUD_TOKEN_PLAN_API_KEY here. Every test works offline.
+# RUSTFLAGS must stay unset too, because it replaces .cargo/config.toml.
+jobs:
+  check:
+    name: Check (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the toolchain from rust-toolchain.toml
+        run: |
+          rustup toolchain install --no-self-update
+          rustc --version
+
+      # A new lock file starts from an empty cache, which keeps it small.
+      - name: Cache Cargo downloads and builds
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+            harness/host/target
+            harness/client/target
+            harness/pack/target
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml', 'Cargo.lock', 'harness/*/Cargo.lock') }}
+
+      - name: One version everywhere
+        run: cargo run --locked --manifest-path harness/pack/Cargo.toml -- --check-version
+
+      - name: Formatting
+        run: |
+          cargo fmt --all --check
+          for part in host client pack; do
+            cargo fmt --check --manifest-path "harness/$part/Cargo.toml"
+          done
+
+      - name: Clippy
+        run: |
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo clippy --locked --all-targets --manifest-path harness/pack/Cargo.toml -- -D warnings
+          for part in host client; do
+            cargo clippy --locked --manifest-path "harness/$part/Cargo.toml" --target wasm32-unknown-unknown -- -D warnings
+          done
+
+      - name: Tests
+        run: |
+          cargo test --locked
+          for part in host client pack; do
+            cargo test --locked --manifest-path "harness/$part/Cargo.toml"
+          done
+
+      # The page is the same on every system, so one of them is enough. The
+      # test starts the server built here and the runner's own browser.
+      - name: Install Node.js
+        if: runner.os == 'Windows'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+
+      - name: MCP App in a browser
+        if: runner.os == 'Windows'
+        run: |
+          cargo build --locked --bin light-qwen-mcp
+          npm --prefix antigravity/app ci --ignore-scripts
+          npm --prefix antigravity/app run test:app
+
+  app-ui:
+    name: MCP App page
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+        working-directory: antigravity/app
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: antigravity/app/package-lock.json
+
+      - name: Build and verify
+        run: |
+          npm ci --ignore-scripts
+          npm run build
+          npm run verify
+
+      - name: The committed page matches its source
+        run: git diff --exit-code --stat -- dist/app.html

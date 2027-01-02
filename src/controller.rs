@@ -12,9 +12,12 @@ use crate::{
     storage::{Store, workspace},
 };
 use anyhow::{Context, Result, bail, ensure};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use std::{path::Path, sync::mpsc::TryRecvError};
 use uuid::Uuid;
+
+const CHECKPOINT: Duration = Duration::from_secs(2);
+const RETRY_SAVE: Duration = Duration::from_secs(5);
 
 pub struct Controller {
     pub store: Store,
@@ -27,6 +30,11 @@ pub struct Controller {
     pub revision: u64,
     pub warning: Option<String>,
     edit_history: Vec<crate::actions::LastEdit>,
+    git: crate::git::Watch,
+    git_seen: u64,
+    /// The last attempt to save this conversation failed.
+    unsaved: bool,
+    saved_at: Instant,
     active_turn: Option<(Instant, TurnReport)>,
     running: Option<Running>,
     streaming: bool,
@@ -35,19 +43,23 @@ pub struct Controller {
 
 impl Controller {
     pub fn open(store: Store, restore: bool) -> Result<Self> {
-        let access = Access::load(&store.root).unwrap_or_else(|_| Access::empty(&store.root));
-        Self::open_with_access(store, access, restore)
+        let access = Access::load(&store.root);
+        Self::open_or_warn(store, access, restore)
+    }
+
+    /// Start without a key when the saved one cannot be read, and say so.
+    pub fn open_or_warn(store: Store, access: Result<Access>, restore: bool) -> Result<Self> {
+        let (access, problem) = match access {
+            Ok(access) => (access, None),
+            Err(e) => (Access::empty(&store.root), Some(scrub_error(&e))),
+        };
+        let mut app = Self::open_with_access(store, access, restore)?;
+        app.warning = app.warning.take().or(problem);
+        Ok(app)
     }
 
     pub fn open_with_access(store: Store, access: Access, restore: bool) -> Result<Self> {
-        let mut warning = None;
-        let mut prefs = match store.preferences() {
-            Ok(p) => p,
-            Err(e) => {
-                warning = Some(scrub_error(&e));
-                Preferences::default()
-            }
-        };
+        let (mut prefs, warning) = store.preferences();
         prefs.projects.retain(|p| p.is_absolute());
         prefs.projects.truncate(12);
         let project = if restore && !prefs.without_project {
@@ -71,6 +83,10 @@ impl Controller {
             revision: 1,
             warning,
             edit_history: Vec::new(),
+            git: Default::default(),
+            git_seen: 0,
+            unsaved: false,
+            saved_at: Instant::now(),
             active_turn: None,
             running: None,
             streaming: false,
@@ -87,11 +103,23 @@ impl Controller {
         ensure!(!self.busy(), "请先停止当前回合，或等待本轮结束。");
         Ok(())
     }
+    /// Before another conversation replaces this one.
+    fn leave(&mut self) -> Result<()> {
+        self.idle()?;
+        if self.unsaved
+            && let Err(e) = self.persist()
+        {
+            // Report it once. The user may decide to go on without it.
+            self.unsaved = false;
+            bail!("{e} 当前对话尚未保存，可先导出。再次操作将直接切换。");
+        }
+        Ok(())
+    }
     pub fn touch(&mut self) {
         self.revision = self.revision.wrapping_add(1)
     }
     pub fn project(&mut self, p: &Path) -> Result<()> {
-        self.idle()?;
+        self.leave()?;
         let path = workspace(p)?;
         if self.chat.project.as_ref() == Some(&path) {
             return Ok(());
@@ -112,7 +140,7 @@ impl Controller {
         Ok(())
     }
     pub fn detach_project(&mut self) -> Result<()> {
-        self.idle()?;
+        self.leave()?;
         let mut prefs = self.prefs.clone();
         prefs.mode = Mode::Chat;
         prefs.without_project = true;
@@ -166,7 +194,7 @@ impl Controller {
         Ok(())
     }
     pub fn new_chat(&mut self) -> Result<()> {
-        self.idle()?;
+        self.leave()?;
         self.prefs.mode.reset_yolo();
         self.edit_history.clear();
         self.chat = Conversation::new(self.chat.project.clone(), &self.prefs.model);
@@ -190,7 +218,7 @@ impl Controller {
         Ok(())
     }
     pub fn fork(&mut self, id: Uuid, index: usize) -> Result<String> {
-        self.idle()?;
+        self.leave()?;
         ensure!(self.chat.id == id, "对话已切换，请重新选择消息。");
         let (copy, draft) = self.chat.fork_at(index, &self.prefs.model)?;
         if !copy.messages.is_empty() {
@@ -210,7 +238,17 @@ impl Controller {
         if id == self.chat.id {
             return Ok(());
         }
-        let c = self.store.get(id, self.chat.project.as_deref())?;
+        self.leave()?;
+        let mut c = self.store.get(id, self.chat.project.as_deref())?;
+        if c.unfinished {
+            // Only one instance can open this folder, so nobody else runs it.
+            c.unfinished = false;
+            c.messages.push(Message::new(
+                Role::Notice,
+                "上轮没有正常结束，之后的内容可能缺失。请核对已执行的操作。",
+            ));
+            self.store.save(&c)?;
+        }
         if MODELS.contains(&c.model.as_str()) {
             self.prefs.select_model(&c.model);
         }
@@ -221,7 +259,7 @@ impl Controller {
         Ok(())
     }
     pub fn import(&mut self, c: Conversation) -> Result<()> {
-        self.idle()?;
+        self.leave()?;
         ensure!(
             c.project == self.chat.project && c.project.is_some(),
             "记录和所选项目不匹配。"
@@ -236,6 +274,7 @@ impl Controller {
         self.idle()?;
         self.store.delete(id, self.chat.project.as_deref())?;
         if self.chat.id == id {
+            self.unsaved = false;
             self.new_chat()?
         }
         self.refresh()
@@ -261,9 +300,20 @@ impl Controller {
         self.touch();
         Ok(())
     }
+    /// Save the finished parts of a running turn now and then, so that a crash
+    /// or a power cut does not lose them.
+    fn checkpoint(&mut self) {
+        // A reply that is still arriving has not been checked for keys.
+        if self.running.is_some() && !self.streaming && self.saved_at.elapsed() > CHECKPOINT {
+            let _ = self.persist();
+        }
+    }
     fn persist(&mut self) -> Result<()> {
+        self.saved_at = Instant::now();
         self.chat.updated = now();
+        self.unsaved = true;
         self.store.save(&self.chat)?;
+        self.unsaved = false;
         self.history.retain(|s| s.id != self.chat.id);
         self.history.push(self.chat.summary());
         self.history
@@ -282,8 +332,41 @@ impl Controller {
             !has_plan_key(text),
             "请在密钥设置中输入专属密钥，不能发送到对话。"
         );
+        let prompt = redact(text);
+        let mut chat = self.chat.clone();
+        chat.heading(&prompt);
+        chat.messages.push(Message::new(Role::User, prompt));
+        self.begin(chat)
+    }
+
+    /// Ask the last question again without touching anything being drafted.
+    /// If the failed turn left only notices, they are replaced; otherwise the
+    /// partial reply and finished operations stay and the question is repeated.
+    pub fn retry_last(&mut self) -> Result<()> {
+        self.idle()?;
+        let mut chat = self.chat.clone();
+        let at = chat
+            .messages
+            .iter()
+            .rposition(Message::is_question)
+            .context("没有可重试的消息。")?;
+        let nothing_done = chat.messages[at + 1..].iter().all(|m| {
+            m.role == Role::Notice || m.role == Role::Assistant && m.text.trim().is_empty()
+        });
+        if nothing_done {
+            chat.messages.truncate(at + 1);
+            chat.messages[at].at = now();
+        } else {
+            let text = chat.messages[at].text.clone();
+            chat.messages.push(Message::new(Role::User, text));
+        }
+        self.begin(chat)
+    }
+
+    /// Start a turn. The last message of `chat` is the question to send.
+    fn begin(&mut self, mut chat: Conversation) -> Result<()> {
         self.prefs.validate()?;
-        guard(&self.prefs, self.chat.usage)?;
+        guard(&self.prefs, chat.usage)?;
         let secret = self.access.credential()?;
         if self.prefs.mode != Mode::Chat {
             let project = self
@@ -296,18 +379,19 @@ impl Controller {
                 "原项目目录已变化，请重新选择。"
             );
         }
-        let prompt = redact(text);
-        self.chat.context_info(self.chat.scope).check(&prompt)?;
-        let mut chat = self.chat.clone();
-        chat.heading(&prompt);
-        chat.messages.push(Message::new(Role::User, prompt));
+        let question = chat.messages.pop().context("请输入任务。")?;
+        chat.context_info(chat.scope).check(&question.text)?;
+        chat.messages.push(question);
         chat.model.clone_from(&self.prefs.model);
         chat.last_turn = None;
+        chat.unfinished = true;
         chat.updated = now();
         // Fail closed if we cannot keep a durable record of the user's turn.
         self.store.save(&chat)?;
         let start = Instant::now();
         let running = Running::start(self.prefs.clone(), chat.clone(), secret)?;
+        self.saved_at = start;
+        self.unsaved = false;
         self.active_turn = Some((
             start,
             TurnReport {
@@ -326,12 +410,15 @@ impl Controller {
     pub fn decide(&mut self, id: Uuid, allow: bool, answer: &str) -> Result<()> {
         let pending = self.approval.as_ref().context("当前没有待审批操作。")?;
         ensure!(id == pending.id && !self.stopping, "审批已过期。");
-        if pending.question && allow {
-            ensure!(
-                !answer.trim().is_empty() && answer.len() <= 8192 && !has_plan_key(answer),
-                "请填写简短回复，不要包含密钥。"
-            );
-        }
+        // A rejection may carry a reason, which the model receives.
+        ensure!(
+            answer.len() <= 8192 && !has_plan_key(answer),
+            "请填写简短回复，不要包含密钥。"
+        );
+        ensure!(
+            !pending.question || !allow || !answer.trim().is_empty(),
+            "请填写简短回复，不要包含密钥。"
+        );
         self.running
             .as_ref()
             .context("本轮已结束。")?
@@ -342,6 +429,17 @@ impl Controller {
             })?;
         self.approval = None;
         self.status = "正在继续".into();
+        self.touch();
+        Ok(())
+    }
+    /// The user has checked requests whose usage the service did not report.
+    /// The count is kept, but no longer pauses a conversation with a limit.
+    pub fn acknowledge_usage(&mut self) -> Result<()> {
+        self.idle()?;
+        let usage = &mut self.chat.usage;
+        usage.acknowledged = usage.acknowledged.saturating_add(usage.unreported);
+        usage.unreported = 0;
+        self.persist()?;
         self.touch();
         Ok(())
     }
@@ -358,7 +456,7 @@ impl Controller {
             .messages
             .iter()
             .rev()
-            .find(|m| m.role == Role::User && !m.text.trim().is_empty())
+            .find(|m| m.is_question())
             .map(|m| m.text.as_str())
     }
 
@@ -369,11 +467,13 @@ impl Controller {
             .and_then(crate::instructions::discover)
     }
 
-    pub fn git_summary(&self) -> Option<crate::actions::GitSummary> {
-        self.chat
-            .project
-            .as_deref()
-            .and_then(crate::actions::git_summary)
+    /// The latest known state. Never waits for Git; a newer answer raises
+    /// `revision` at the next poll.
+    pub fn git_summary(&self) -> Option<crate::git::GitSummary> {
+        self.git.read(self.chat.project.as_deref()?)
+    }
+    pub fn git_loading(&self) -> bool {
+        self.git.loading()
     }
 
     pub fn set_template(&mut self, id: Option<&str>, name: &str, text: &str) -> Result<()> {
@@ -426,6 +526,7 @@ impl Controller {
         edit.restore(project)?;
         let label = format!("已{}", edit.preview.label);
         self.edit_history.pop();
+        self.git.expire();
         self.chat.messages.push(Message::new(Role::Tool, label));
         if let Err(err) = self.persist() {
             self.warning = Some(scrub_error(&err));
@@ -479,11 +580,13 @@ impl Controller {
                 if !self.streaming {
                     self.chat.messages.push(Message::new(Role::Assistant, ""));
                     self.streaming = true;
-                    if !self.stopping {
-                        self.status = "正在回复".into();
-                    }
                 }
-                self.chat.messages.last_mut().unwrap().text.push_str(&s);
+                let last = self.chat.messages.last_mut().unwrap();
+                // The message may exist already, from the reasoning before it.
+                if last.text.is_empty() && !self.stopping {
+                    self.status = "正在回复".into();
+                }
+                last.text.push_str(&s);
             }
             Event::EndText => self.finish_text(),
             Event::Usage(u) => {
@@ -491,6 +594,19 @@ impl Controller {
                 if let Some((_, report)) = &mut self.active_turn {
                     report.usage.add(u);
                 }
+                self.checkpoint();
+            }
+            Event::Answered { question, answer } => {
+                if let Some((_, report)) = &mut self.active_turn {
+                    report.tools = report.tools.saturating_add(1);
+                }
+                self.chat
+                    .messages
+                    .push(Message::new(Role::Assistant, redact(&question)));
+                let mut reply = Message::new(Role::User, redact(&answer));
+                reply.reply = true;
+                self.chat.messages.push(reply);
+                self.checkpoint();
             }
             Event::Edited(edit) => {
                 if self.edit_history.len() >= 16 {
@@ -516,6 +632,7 @@ impl Controller {
                 let mut msg = Message::new(Role::Tool, label);
                 msg.detail = detail;
                 self.chat.messages.push(msg);
+                self.checkpoint();
             }
             Event::End(res) => {
                 if let Some((start, mut report)) = self.active_turn.take() {
@@ -525,6 +642,8 @@ impl Controller {
                     self.chat.last_turn = Some(report);
                 }
                 self.finish_text();
+                self.git.expire();
+                self.chat.unfinished = false;
                 self.running = None;
                 self.status = "就绪".into();
                 self.approval = None;
@@ -542,6 +661,14 @@ impl Controller {
     }
 
     pub fn poll(&mut self) {
+        let seen = self.git.changes();
+        if self.git_seen != seen {
+            self.git_seen = seen;
+            self.touch();
+        }
+        if self.unsaved && self.running.is_none() && self.saved_at.elapsed() > RETRY_SAVE {
+            let _ = self.persist();
+        }
         for _ in 0..512 {
             let Some(task) = &self.running else { break };
             match task.events.try_recv() {
@@ -569,9 +696,12 @@ impl Drop for Controller {
                 }
             }
             self.finish_text();
+            self.chat.unfinished = false;
             self.chat
                 .messages
                 .push(Message::new(Role::Notice, "上轮在窗口关闭时中止。"));
+            let _ = self.persist();
+        } else if self.unsaved {
             let _ = self.persist();
         }
     }
@@ -599,9 +729,8 @@ mod tests {
             app.handle(Event::Usage(Usage {
                 input: 10,
                 output: 3,
-                cached: 0,
                 requests: 1,
-                unreported: 0,
+                ..Default::default()
             }));
         }
         app.handle(Event::Tool {
@@ -629,6 +758,83 @@ mod tests {
         assert!(stopped.stopped && !stopped.completed);
         Ok(())
     }
+    /// A running turn is saved in between, without the reply that is still
+    /// arriving, and reopening the conversation says that it was cut short.
+    #[test]
+    fn a_crash_keeps_finished_steps_and_answers() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let data = temp.path().join("test");
+        let mut app = Controller::open(Store::at(data.clone())?, false)?;
+        let id = app.chat.id;
+        app.chat.messages.push(Message::new(Role::User, "整理数据"));
+        app.chat.unfinished = true;
+        app.running = Some(Running::idle());
+        app.active_turn = Some((Instant::now(), TurnReport::default()));
+        let old = Instant::now() - CHECKPOINT * 2;
+        app.saved_at = old;
+        app.handle(Event::Text("part of a reply".into()));
+        app.handle(Event::Usage(Usage {
+            input: 9,
+            requests: 1,
+            ..Default::default()
+        }));
+        assert!(app.store.get(id, None).is_err(), "saved an unchecked reply");
+        app.handle(Event::EndText);
+        app.handle(Event::Answered {
+            question: "哪种格式？".into(),
+            answer: "只用 CSV".into(),
+        });
+        let saved = app.store.get(id, None)?;
+        assert!(saved.unfinished && saved.usage.input == 9);
+        let roles: Vec<_> = saved.messages.iter().map(|m| (m.role, m.reply)).collect();
+        assert_eq!(
+            roles,
+            [
+                (Role::User, false),
+                (Role::Assistant, false),
+                (Role::Assistant, false),
+                (Role::User, true)
+            ]
+        );
+        app.saved_at = old;
+        app.handle(Event::Tool {
+            label: "修改 · a.csv".into(),
+            detail: String::new(),
+        });
+        // The process ends here without an End event.
+        let crashed = std::fs::read(data.join("sessions").join(format!("{id}.json")))?;
+        drop(app);
+        std::fs::write(data.join("sessions").join(format!("{id}.json")), crashed)?;
+        let mut app = Controller::open(Store::at(data)?, false)?;
+        app.resume(id)?;
+        let last = app.chat.messages.last().unwrap();
+        assert!(last.role == Role::Notice && last.text.contains("没有正常结束"));
+        assert!(app.chat.messages.iter().any(|m| m.text.contains("a.csv")));
+        let count = app.chat.messages.len();
+        app.new_chat()?;
+        app.resume(id)?;
+        assert_eq!(app.chat.messages.len(), count);
+        Ok(())
+    }
+
+    #[test]
+    fn unreported_usage_can_be_checked_and_accepted() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut app = Controller::open(Store::at(temp.path().join("test"))?, false)?;
+        app.chat.messages.push(Message::new(Role::User, "demo"));
+        app.chat.usage.unreported = 2;
+        let prefs = Preferences {
+            token_stop: 1000,
+            ..Default::default()
+        };
+        assert!(crate::agent::guard(&prefs, app.chat.usage).is_err());
+        app.acknowledge_usage()?;
+        assert!(crate::agent::guard(&prefs, app.chat.usage).is_ok());
+        let saved = app.store.get(app.chat.id, None)?;
+        assert_eq!((saved.usage.unreported, saved.usage.acknowledged), (0, 2));
+        Ok(())
+    }
+
     #[tokio::test]
     async fn local_undo_restores_exact_bytes_and_rejects_stale_or_foreign_changes() -> Result<()> {
         use crate::actions::Proposal;
@@ -651,7 +857,7 @@ mod tests {
         let proposal = apply()?;
         assert!(proposal.approval.preview.contains("第 2 行，第 6 列起"));
         assert!(!proposal.approval.preview.contains("unchanged content"));
-        let (_, receipt) = proposal.execute("").await?;
+        let receipt = proposal.execute("", 60).await?.undo;
         let receipt = receipt.unwrap();
         assert!(!format!("{receipt:?}").contains("27.2"));
         app.handle(Event::Edited(Box::new(receipt)));
@@ -672,7 +878,7 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(fs::metadata(&file)?.permissions().mode() & 0o777, 0o750);
         }
-        let (_, receipt) = apply()?.execute("").await?;
+        let receipt = apply()?.execute("", 60).await?.undo;
         app.handle(Event::Edited(Box::new(receipt.unwrap())));
         let id = app.undo_preview().unwrap().id;
         fs::write(&file, "user changed the file")?;
@@ -697,7 +903,7 @@ mod tests {
         fs::write(&file, "other line\ncurrent\n")?;
         let args = json!({"path":"example.txt","before":"current","after":"updated"});
         let change = Proposal::new(Mode::Review, &root, "replace_text", &args.to_string())?;
-        let (_, receipt) = change.execute("").await?;
+        let receipt = change.execute("", 60).await?.undo;
         app.handle(Event::Edited(Box::new(receipt.unwrap())));
         let mut panel = Panel::new(app);
         let state = panel.handle(&json!({"action":"state"}))?;
@@ -743,6 +949,33 @@ mod tests {
         assert_eq!(app.history[0].id, id);
         Ok(())
     }
+    /// Without a word the user would take the key for lost, or never saved.
+    #[cfg(windows)]
+    #[test]
+    fn a_saved_key_that_cannot_be_read_is_reported() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let store = Store::at(tmp.path().join("store"))?;
+        std::fs::write(store.root.join("plan.dpapi"), b"from another account")?;
+        let app = Controller::open(store, false)?;
+        assert!(!app.access.configured());
+        assert!(app.warning.as_ref().is_some_and(|s| s.contains("密钥")));
+        Ok(())
+    }
+
+    /// Some models send their reasoning first, which opens the message.
+    #[test]
+    fn the_status_follows_the_reply_after_its_reasoning() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut app = Controller::open(Store::at(tmp.path().join("store"))?, false)?;
+        app.handle(Event::Status("正在思考".into()));
+        app.handle(Event::Reasoning("先想".into()));
+        assert_eq!(app.status, "正在思考");
+        app.handle(Event::Text("答".into()));
+        assert_eq!(app.status, "正在回复");
+        assert_eq!(app.chat.messages.len(), 1);
+        Ok(())
+    }
+
     #[test]
     fn yolo_is_never_saved_or_carried_to_another_conversation() -> Result<()> {
         let tmp = tempfile::tempdir()?;

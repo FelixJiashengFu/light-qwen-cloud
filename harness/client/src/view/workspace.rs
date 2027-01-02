@@ -33,9 +33,7 @@ impl View {
             count += 1;
         }
         self.txt("find_count", &format!("当前侧栏内匹配 {count} 条问答"));
-        if let Some(list) = self.el("find_results") {
-            list.set_inner_html(&html);
-        }
+        self.fill("find_results", &html);
     }
 
     pub(super) fn render_context(&self, s: &Snapshot) {
@@ -86,9 +84,7 @@ impl View {
                 ),
             );
         }
-        if let Some(list) = self.el("context_list") {
-            list.set_inner_html(&html);
-        }
+        self.fill("context_list", &html);
     }
 
     pub(super) fn branch_or_quote(

@@ -52,7 +52,7 @@ impl HistoryScope {
             .iter()
             .enumerate()
             .rev()
-            .filter(|(_, m)| m.role == Role::User && !m.text.trim().is_empty())
+            .filter(|(_, m)| m.is_question())
             .nth(rounds - 1)
             .map_or(0, |(i, _)| i)
     }
@@ -80,6 +80,10 @@ impl ContextInfo {
 }
 
 impl Message {
+    /// A message the user sent to start a turn.
+    pub fn is_question(&self) -> bool {
+        self.role == Role::User && !self.reply && !self.text.trim().is_empty()
+    }
     pub fn is_dialogue(&self) -> bool {
         matches!(self.role, Role::User | Role::Assistant) && !self.text.trim().is_empty()
     }
@@ -128,6 +132,7 @@ impl Conversation {
                 text: redact(&m.text),
                 detail: String::new(),
                 reasoning: String::new(),
+                reply: m.reply,
             });
         }
         let draft = if include {

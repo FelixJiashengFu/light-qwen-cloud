@@ -13,9 +13,13 @@ use security_framework::passwords::{
 };
 #[cfg(target_os = "macos")]
 use security_framework_sys::base::errSecItemNotFound;
+use std::{
+    collections::HashSet,
+    path::Path,
+    sync::{LazyLock, Mutex, MutexGuard},
+};
 #[cfg(not(target_os = "macos"))]
 use std::{fs, path::PathBuf};
-use std::{path::Path, sync::LazyLock};
 
 #[cfg(target_os = "macos")]
 const SERVICE: &str = "com.JiashengFu.LightQwenCloud";
@@ -30,10 +34,101 @@ pub fn checked(value: &str) -> Result<Secret> {
     crate::plan_key::parse(value).map_err(anyhow::Error::msg)
 }
 
+/// Keys used since the program started, see `hide_pieces`.
+static KNOWN: Mutex<Vec<Secret>> = Mutex::new(Vec::new());
+fn known() -> MutexGuard<'static, Vec<Secret>> {
+    KNOWN.lock().unwrap_or_else(|e| e.into_inner())
+}
+fn remember(secret: &Secret) {
+    let mut known = known();
+    if !known.iter().any(|k| k.as_str() == secret.as_str()) {
+        known.push(secret.clone());
+        // A key may have been pasted without its end at first.
+        known.sort_by_key(|k| std::cmp::Reverse(k.len()));
+    }
+}
+
+/// Hide the parts of a key that a length limit or a line wrap has cut, which
+/// no pattern can recognise. Shorter parts could be ordinary text.
+const PIECE: usize = 12;
+fn hide_pieces(text: &str, key: &str) -> String {
+    let pieces: HashSet<&[u8]> = key.as_bytes().windows(PIECE).collect();
+    let mut used = [false; 256];
+    key.bytes().for_each(|b| used[usize::from(b)] = true);
+    let bytes = text.as_bytes();
+    let (mut out, mut copied, mut at) = (String::new(), 0, 0);
+    while let Some(next) = bytes.get(at..at + PIECE) {
+        // A byte that the key does not have rules out every piece around it.
+        if let Some(gap) = next.iter().rposition(|&b| !used[usize::from(b)]) {
+            at += gap + 1;
+        } else if !pieces.contains(next) {
+            at += 1;
+        } else {
+            out.push_str(&text[copied..at]);
+            out.push_str(HIDDEN);
+            while bytes
+                .get(at..at + PIECE)
+                .is_some_and(|b| pieces.contains(b))
+            {
+                at += 1;
+            }
+            at += PIECE - 1;
+            copied = at;
+        }
+    }
+    out.push_str(&text[copied..]);
+    out
+}
+
+const HIDDEN: &str = "[密钥已隐藏]";
 static KEY_LIKE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:sk-(?:spd?-|ws-)[a-z0-9._~+/=-]+|\bsk-[a-z0-9._~+/=-]{8,})").unwrap()
+    Regex::new(concat!(
+        r"(?i)(?-u:\b)sk-(?:(?:spd?|ws|ant|proj|or|admin|svcacct)-[a-z0-9._~+/=-]+",
+        r"|[a-z0-9]{20,}[a-z0-9._~+/=-]*)",
+    ))
+    .unwrap()
+});
+fn hide_keys(text: &str) -> String {
+    let out = KEY_LIKE
+        .replace_all(text, |found: &regex::Captures| {
+            let found = &found[0];
+            // Keys of other services are long and random. Shorter words, such
+            // as the CSS class sk-folding-cube, are ordinary project text.
+            let plan = found.get(..6).is_some_and(|s| {
+                ["sk-sp-", "sk-spd", "sk-ws-"].contains(&s.to_ascii_lowercase().as_str())
+            });
+            let random = found.len() >= 20 && found.bytes().any(|b| b.is_ascii_digit());
+            if plan || random { HIDDEN } else { found }.to_owned()
+        })
+        .into_owned();
+    known().iter().fold(out, |out, key| hide_pieces(&out, key))
+}
+/// Credentials of other services that project files and command output often
+/// contain. Patterns match documented, distinctive formats only.
+static OTHER_SECRETS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"\bgh[pousr]_[A-Za-z0-9]{30,}",
+        r"|\bgithub_pat_[A-Za-z0-9_]{30,}",
+        r"|\bglpat-[A-Za-z0-9_-]{20,}",
+        r"|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b",
+        r"|\bxox[abeoprs]-[A-Za-z0-9-]{10,}",
+        r"|\bAIza[A-Za-z0-9_-]{35}",
+        r"|\bnpm_[A-Za-z0-9]{36}",
+        r"|\bhf_[A-Za-z0-9]{30,}",
+        r"|\bLTAI[A-Za-z0-9]{12,}",
+        // Only with a body near it: code and questions often name the first
+        // line alone. Command output can put a file name before every line.
+        r"|-----BEGIN [A-Z ]*PRIVATE KEY-----(?:[^-]|-{1,4}[^-]){0,200}?[A-Za-z0-9+/=]{40,}",
+        r"(?s:.*?)(?:-----END [A-Z ]*PRIVATE KEY-----|\z)",
+    ))
+    .unwrap()
 });
 pub fn redact(s: &str) -> String {
+    OTHER_SECRETS
+        .replace_all(&redact_plan_keys(s), HIDDEN)
+        .into_owned()
+}
+fn redact_plan_keys(s: &str) -> String {
     if s.chars().any(crate::plan_key::invisible) {
         let clean = Zeroizing::new(
             s.chars()
@@ -41,10 +136,10 @@ pub fn redact(s: &str) -> String {
                 .collect::<String>(),
         );
         if KEY_LIKE.is_match(&clean) {
-            return KEY_LIKE.replace_all(&clean, "[密钥已隐藏]").into_owned();
+            return hide_keys(&clean);
         }
     }
-    KEY_LIKE.replace_all(s, "[密钥已隐藏]").into_owned()
+    hide_keys(s)
 }
 pub use crate::plan_key::contains_plan_key as has_plan_key;
 
@@ -110,17 +205,24 @@ impl Access {
         }
     }
     fn populate(&mut self) -> Result<()> {
+        // The variable can hold another key. Commands may print it, so it has
+        // to be recognised even while the saved key is in use.
+        let value = Zeroizing::new(std::env::var(TOKEN_ENV).unwrap_or_default());
+        let named = (!value.is_empty()).then(|| checked(&value));
+        if let Some(Ok(secret)) = &named {
+            remember(secret);
+        }
         if let Some(value) = self.saved()? {
-            self.secret = Some(checked(std::str::from_utf8(&value)?)?);
-            self.source = SAVED;
-        } else if let Ok(value) = std::env::var(TOKEN_ENV) {
-            let value = Zeroizing::new(value);
-            if !value.is_empty() {
-                self.secret = Some(checked(&value)?);
-                self.source = "环境变量";
-            }
+            self.keep(checked(std::str::from_utf8(&value)?)?, SAVED);
+        } else if let Some(secret) = named {
+            self.keep(secret?, "环境变量");
         }
         Ok(())
+    }
+    fn keep(&mut self, secret: Secret, source: &'static str) {
+        remember(&secret);
+        self.secret = Some(secret);
+        self.source = source;
     }
     pub fn configured(&self) -> bool {
         self.secret.is_some()
@@ -137,8 +239,7 @@ impl Access {
         } else {
             self.erase()?;
         }
-        self.secret = Some(secret);
-        self.source = if save { SAVED } else { "本次运行" };
+        self.keep(secret, if save { SAVED } else { "本次运行" });
         Ok(())
     }
     #[cfg(target_os = "macos")]
@@ -300,6 +401,74 @@ mod tests {
             assert_eq!(redact(&text), "密钥[密钥已隐藏] end");
         }
         assert_eq!(redact("task-description"), "task-description");
+        let other = format!("sk-{}", "a1B2".repeat(8));
+        assert_eq!(redact(&format!("KEY={other}")), "KEY=[密钥已隐藏]");
+    }
+    #[test]
+    fn redaction_covers_common_credentials_but_not_ordinary_code() {
+        let body = "a1B2".repeat(10);
+        for value in [
+            format!("ghp_{body}"),
+            format!("github_pat_{body}"),
+            format!("glpat-{body}"),
+            format!("AKIA{}", "A1".repeat(8)),
+            format!("xoxb-{body}"),
+            format!("npm_{}", &body[..36]),
+            format!("hf_{body}"),
+            format!("-----BEGIN RSA PRIVATE KEY-----\n{body}\n-----END RSA PRIVATE KEY-----"),
+            format!("-----BEGIN PRIVATE KEY-----\n{body}"),
+        ] {
+            assert_eq!(redact(&format!("x = {value}")), "x = [密钥已隐藏]");
+        }
+        for code in [
+            "npm_config_cache=/tmp",
+            "let hf_model = load();",
+            "-----BEGIN CERTIFICATE-----",
+            "AKIA is a prefix",
+            "const ghp_token_name = 1;",
+            ".sk-folding-cube .sk-cube1",
+            "locales/sk-SK/messages.json",
+            "locales/sk-SK/2024/messages/common.json",
+            "docs/risk-sp-500.md",
+        ] {
+            assert_eq!(redact(code), code);
+        }
+    }
+    #[test]
+    fn a_key_cut_in_two_stays_hidden() {
+        let key = "sk-sp-Cut0Qz7.Xw9vB2_mK4-tR8~pL1+yN6";
+        remember(&checked(key).unwrap());
+        for at in 0..key.len() {
+            let (a, b) = key.split_at(at);
+            let shown = redact(&format!("错误 {a}\n   {b} 结束"));
+            let parts = shown.split(|c: char| !c.is_ascii() || c.is_ascii_whitespace());
+            let most = parts.map(|s| s.trim_matches(['[', ']']).len()).max();
+            assert!(most < Some(PIECE), "{shown}");
+            assert!(shown.starts_with("错误 ") && shown.ends_with(" 结束"));
+        }
+        let code = "let mK4 = part(\"Cut0Qz7\");";
+        assert_eq!(redact(code), code);
+    }
+    #[test]
+    fn the_first_line_of_a_private_key_alone_is_no_secret() {
+        for text in [
+            "s.starts_with(\"-----BEGIN PRIVATE KEY-----\")\n}\n\nfn other() { work(); }",
+            "检查有没有 -----BEGIN PRIVATE KEY----- 开头的文件，再检查 .gitignore。",
+            "pem.replace(\"-----BEGIN RSA PRIVATE KEY-----\", \"\").trim();\nlet next = 1;",
+        ] {
+            assert_eq!(redact(text), text);
+        }
+        let body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIB";
+        for text in [
+            format!("-----BEGIN PRIVATE KEY-----\\n{body}\\n-----END PRIVATE KEY-----\\n"),
+            format!(
+                "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,00\n\n{body}"
+            ),
+            format!("keys/a.pem:1:-----BEGIN PRIVATE KEY-----\nkeys/a.pem:2:{body}"),
+            format!("12\t-----BEGIN EC PRIVATE KEY-----\n13\t{body}\n14\t{body}"),
+        ] {
+            assert!(!redact(&text).contains(body), "{text}");
+        }
     }
     #[test]
     fn ephemeral_does_not_write() {

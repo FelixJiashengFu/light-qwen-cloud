@@ -10,8 +10,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/FelixJiashengFu/light-qwen-cloud/releases/download/v0.4.0/Light-QwenCloud-v0.4.0-macOS-universal.dmg"><strong>下载 Mac 通用版</strong></a> ·
-  <a href="https://github.com/FelixJiashengFu/light-qwen-cloud/releases/download/v0.4.0/antigravity-light-qwen-cloud-v0.4.0-macOS-universal.zip"><strong>下载 Antigravity 插件</strong></a> ·
+  <a href="https://github.com/FelixJiashengFu/light-qwen-cloud/releases/download/v0.5.0/Light-QwenCloud-v0.5.0-Windows-x64.zip"><strong>下载 Windows 版</strong></a> ·
+  <a href="https://github.com/FelixJiashengFu/light-qwen-cloud/releases/download/v0.5.0/Light-QwenCloud-v0.5.0-macOS-universal.dmg"><strong>下载 Mac 通用版</strong></a> ·
   <a href="docs/antigravity.md">Antigravity 指南</a> ·
   <a href="docs/user-guide.md">使用指南</a> ·
   <a href="docs/protocol.md">开发与验证</a>
@@ -29,17 +29,24 @@
 <a id="downloads"></a>
 ## 下载与产物
 
-**v0.4.0** 新增原生 **Antigravity 插件 + 离线 MCP App**（侧栏 `aux_pane` 与全屏 `global`），并全面增强核心引擎与桌面端：新增 **`读自动 · 写确认`（AutoRead）** 模式、`find_files` / `git_inspect` / `multi_replace_text` 工具、正则与上下文 `search_text`、自动加载项目规则文件（`AGENTS.md` / `GEMINI.md` / `CLAUDE.md` / `.qwen/rules.md`）、可折叠 `思考过程`、多步 LIFO 撤销栈（最多 16 步）、`近 8 轮` 上下文、桌面 **⌘ P 快速找文件**、缓存命中 tokens 统计、失败重试、命令超时可配（30–600s）及大输出头尾保留。
+**v0.5.0** 让 Windows 版用起来更可靠，也更适合长时间的任务。
 
-请核对[v0.4.0 发布页](https://github.com/FelixJiashengFu/light-qwen-cloud/releases/tag/v0.4.0)与 [SHA256SUMS.txt](https://github.com/FelixJiashengFu/light-qwen-cloud/releases/download/v0.4.0/SHA256SUMS.txt)。
+- **Windows**　命令输出不再乱码，`npm`、`npx` 可以直接运行，不需要另装 Visual C++ 组件。桌面版、Antigravity 插件和 Harness 侧栏都提供 Windows 安装包。
+- **长任务**　推理超过 15 分钟不会被中断，回合运行中会定期存盘。回复被输出上限截断时自动接着写一次。
+- **文件**　可以读取和修改 GBK、UTF-16 编码的文件，保存时保持原编码。新建的文件也能撤销。
+- **网络**　使用系统代理。服务繁忙或限流时按倒计时重试，错误提示会说明具体原因。
 
-| 入口 | v0.4.0 下载 / 状态 |
-| --- | --- |
-| **独立桌面版（macOS 13+ · Apple Silicon & Intel）** | [Light-QwenCloud-v0.4.0-macOS-universal.dmg](https://github.com/FelixJiashengFu/light-qwen-cloud/releases/download/v0.4.0/Light-QwenCloud-v0.4.0-macOS-universal.dmg) |
-| **Antigravity 插件 + MCP App（macOS 通用）** | [antigravity-light-qwen-cloud-v0.4.0-macOS-universal.zip](https://github.com/FelixJiashengFu/light-qwen-cloud/releases/download/v0.4.0/antigravity-light-qwen-cloud-v0.4.0-macOS-universal.zip) |
-| **Windows x64 / DeepSeek Harness 0.4.x 预构建包** | 本次 macOS 发布环境未预构建（无 `mingw` / `wasm-bindgen-cli 0.2.130`）；v0.4.0 源码已合并并通过单测与 `wasm32` Clippy，可从源码构建。历史预构建包保留在 [v0.3.0 Releases](https://github.com/FelixJiashengFu/light-qwen-cloud/releases/tag/v0.3.0)。 |
+[完整改动与验证范围](docs/protocol.md#v050)
 
-**Mac** 打开 DMG，将 `Light QwenCloud.app` 拖入「应用程序」。**Antigravity 插件** 解压后按 [Antigravity 安装指南](docs/antigravity.md) 校验并安装到 `~/.gemini/config/plugins/light-qwen-cloud`。桌面版与 Antigravity 原生插件均无需安装 Qwen Code、Node.js、Electron 或 Harness。
+| 入口 | Windows x64 | macOS 13+ 通用 |
+| --- | --- | --- |
+| **桌面版** | [ZIP](https://github.com/FelixJiashengFu/light-qwen-cloud/releases/download/v0.5.0/Light-QwenCloud-v0.5.0-Windows-x64.zip) | [DMG](https://github.com/FelixJiashengFu/light-qwen-cloud/releases/download/v0.5.0/Light-QwenCloud-v0.5.0-macOS-universal.dmg) |
+| **Antigravity 插件** | [ZIP](https://github.com/FelixJiashengFu/light-qwen-cloud/releases/download/v0.5.0/antigravity-light-qwen-cloud-v0.5.0-Windows-x64.zip) | [ZIP](https://github.com/FelixJiashengFu/light-qwen-cloud/releases/download/v0.5.0/antigravity-light-qwen-cloud-v0.5.0-macOS-universal.zip) |
+| **DeepSeek Harness 侧栏** | [ZIP](https://github.com/FelixJiashengFu/light-qwen-cloud/releases/download/v0.5.0/dsh-light-qwen-cloud-v0.5.0-Windows-x64.zip) | [ZIP](https://github.com/FelixJiashengFu/light-qwen-cloud/releases/download/v0.5.0/dsh-light-qwen-cloud-v0.5.0-macOS-universal.zip) |
+
+下载后请核对 [SHA256SUMS.txt](https://github.com/FelixJiashengFu/light-qwen-cloud/releases/download/v0.5.0/SHA256SUMS.txt)。旧版本见 [Releases](https://github.com/FelixJiashengFu/light-qwen-cloud/releases)。
+
+**Windows** 完整解压 ZIP，运行 `Light QwenCloud.exe`。**Mac** 打开 DMG，将 `Light QwenCloud.app` 拖入「应用程序」。**Antigravity 插件** 解压后按 [Antigravity 安装指南](docs/antigravity.md) 校验并安装到 `~/.gemini/config/plugins/light-qwen-cloud`。桌面版与 Antigravity 原生插件均无需安装 Qwen Code、Node.js、Electron 或 Harness。
 
 Mac 程序、助手和 MCP 服务使用 ad-hoc 签名，未经 Apple 公证。Windows 文件没有发布者签名。遇到安全提示时，请先核对来源和校验值，参阅 [Apple 说明](https://support.apple.com/zh-cn/guide/mac-help/mh40616/mac)。
 
@@ -55,7 +62,7 @@ Mac 程序、助手和 MCP 服务使用 ad-hoc 签名，未经 Apple 公证。Wi
 | <img src="docs/images/find.png" alt="在长会话中定位关键词" width="490"> | <img src="docs/images/branch.png" alt="选择旧问题后确认分支起点" width="490"> |
 | 按 ⌘ F 或 Ctrl + F 搜索消息和代码，点击结果跳转。代码块支持语法高亮、折行和复制。 | 点旧问题的「编辑」再改写，或从任意回复继续。原对话保留，新分支单独计量，清空 YOLO 和共享权限。 |
 
-**多步撤销文本替换**　内置单次或批量文本替换（`replace_text` / `multi_replace_text`）完成后，从桌面顶部、Antigravity 或侧栏查看反向差异，核对后按 LIFO 顺序逐步恢复（最多保留 16 步）。文件变化时停止，切换对话或退出后清空。新建文件和命令产生的改动不在此范围。
+**多步撤销**　内置工具替换文本或新建文件后，从桌面顶部、Antigravity 或侧栏查看反向差异，核对后从最近一步开始恢复（最多保留 16 步）。文件变化时停止，切换对话或退出后清空。命令产生的改动不在此范围。
 
 **长对话与性能**　桌面按页绘制长记录，跨页搜索仍覆盖完整对话。侧栏和 MCP App 空闲时只交换状态回执，历史切换复用未更改的会话摘要。[本机对照测试与复现步骤](docs/performance.md)
 
@@ -102,7 +109,7 @@ Mac 程序、助手和 MCP 服务使用 ad-hoc 签名，未经 Apple 公证。Wi
 
 ## 在 Antigravity 中使用
 
-v0.4.0 提供原生 Rust **Antigravity 插件 + MCP App**，包含 `light-qwen-mcp` 通用二进制与离线内嵌单文件界面（无外部网络脚本、无浏览器持久存储）。支持在 Antigravity 侧栏（`aux_pane`，隐藏底部悬浮输入框）和全屏页（`global`）中管理对话、文件预览/引用、Git 差异、历史会话、用量与高级设置，并通过 6 个受控工具（`qwen_open`、`qwen_draft`、`qwen_status`、`qwen_models`、`qwen_read`、`qwen_interrupt`）与宿主协作。[查看安装与安全说明](docs/antigravity.md)
+原生 Rust **Antigravity 插件 + MCP App** 支持 Windows 和 macOS，包含 `light-qwen-mcp` 程序与离线内嵌单文件界面（无外部网络脚本、无浏览器持久存储）。支持在 Antigravity 侧栏（`aux_pane`，隐藏底部悬浮输入框）和全屏页（`global`）中管理对话、文件预览/引用、Git 差异、历史会话、用量与高级设置，并通过 6 个受控工具（`qwen_open`、`qwen_draft`、`qwen_status`、`qwen_models`、`qwen_read`、`qwen_interrupt`）与宿主协作。[查看安装与安全说明](docs/antigravity.md)
 
 ## 在 DeepSeek Harness 中使用
 
@@ -112,7 +119,7 @@ v0.4.0 提供原生 Rust **Antigravity 插件 + MCP App**，包含 `light-qwen-m
 | --- | --- | --- |
 | <img src="docs/images/panel-mac.png" width="275" alt="Harness 侧栏中的模型、权限和推理强度选择"> | <img src="docs/images/panel-yolo.png" width="275" alt="侧栏红色 YOLO 标记和自动执行提示"> | `qwen_open` 打开面板<br><br>`qwen_draft` 把任务放到草稿，等本人发送<br><br>`qwen_status` 查看状态<br><br>`qwen_read` 在主动开启共享后读取最近正文<br><br>`qwen_interrupt` 停止当前回合 |
 
-插件按本机单人使用设计。v0.3.0 在 macOS 的 Harness 0.4.0-rc.1 Web 版验证了侧栏交互，保留原有桌面连接修复。桌面和侧栏各自保存记录与设置，同一订阅共享 Credits。主聊天不能代你开启 YOLO、发送任务或批准操作。[插件安装与操作](harness/package/README.md)
+插件按本机单人使用设计。桌面和侧栏各自保存记录与设置，同一订阅共享 Credits。主聊天不能代你开启 YOLO、发送任务或批准操作。[插件安装与操作](harness/package/README.md)
 
 ## 从源码构建
 
@@ -133,4 +140,4 @@ cargo run --locked --manifest-path harness/pack/Cargo.toml -- --desktop
 
 [构建插件与完整发行包](harness/pack/README.md) · [测试范围与限制](docs/protocol.md) · [报告问题](https://github.com/FelixJiashengFu/light-qwen-cloud/issues) · [MIT 许可](LICENSE)
 
-界面截图来自实际应用，任务、项目和回复使用演示数据。[早期 Windows 浅色界面](docs/images/desktop.png) · [早期 Windows 深色界面](docs/images/desktop-dark.png)。本项目从 [light-muse-code](https://github.com/FelixJiashengFu/light-muse-code) 的桌面与侧栏工作方式出发，针对 QwenCloud 个人套餐独立实现。
+界面截图来自实际应用，任务、项目和回复使用演示数据。[Windows 浅色界面](docs/images/desktop.png) · [Windows 深色界面](docs/images/desktop-dark.png)。本项目从 [light-muse-code](https://github.com/FelixJiashengFu/light-muse-code) 的桌面与侧栏工作方式出发，针对 QwenCloud 个人套餐独立实现。

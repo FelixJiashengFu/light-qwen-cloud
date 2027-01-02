@@ -8,6 +8,19 @@ use anyhow::{Context, Result, ensure};
 use std::path::{Component, Path, PathBuf};
 use zeroize::Zeroizing;
 
+/// Every project file a local finder can offer, and whether some were left
+/// out. May take a few seconds on a slow drive.
+pub fn index(root: &Path) -> Result<(Vec<String>, bool)> {
+    let base = dunce::canonicalize(root).context("找不到项目文件夹。")?;
+    std::fs::read_dir(&base).context("无法读取项目文件夹。")?;
+    Ok(super::find_files(&base, &base, "", super::MAX_SCAN))
+}
+
+/// The same rules as the search the model uses.
+pub fn matches(query: &str, file: &str) -> bool {
+    super::matches_pattern(query, file)
+}
+
 pub struct Excerpt {
     root: PathBuf,
     relative: String,

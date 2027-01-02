@@ -1,5 +1,6 @@
 //! The panel and the chat tools intentionally have disjoint capabilities.
 //! No HTTP request can supply an executable path, directory, RPC id or tool.
+//! File names are relative to the project that the host itself resolved.
 use serde_json::{Value, json};
 use std::net::IpAddr;
 
@@ -136,11 +137,108 @@ pub fn guard(info: &RequestInfo<'_>) -> Check<()> {
     Ok(())
 }
 
+/// The environment of the helper. Other provider credentials, plugin settings,
+/// debug hooks and injected Node options are not inherited. Both spellings of
+/// the proxy names are in use; the helper does not pass them on to commands.
+pub const HELPER_ENV: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USERPROFILE",
+    "USER",
+    "USERNAME",
+    "LANG",
+    "LC_ALL",
+    "TEMP",
+    "TMP",
+    "TMPDIR",
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "PROGRAMDATA",
+    "NUMBER_OF_PROCESSORS",
+    "PROCESSOR_ARCHITECTURE",
+    "OS",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+    "HTTPS_PROXY",
+    "HTTP_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "https_proxy",
+    "http_proxy",
+    "all_proxy",
+    "no_proxy",
+    // Where Qwen Code keeps its sessions when the user has moved them.
+    "QWEN_HOME",
+    "QWENCLOUD_TOKEN_PLAN_API_KEY",
+];
+
+/// Largest draft the helper keeps, equal to its own message limit.
+const DRAFT_LIMIT: usize = 64 * 1024;
+/// Largest integer that survives a round trip through JavaScript.
+const SAFE_INTEGER: u64 = (1 << 53) - 1;
+
 fn valid_string(value: &Value, max: usize) -> bool {
     value
         .as_str()
         .is_some_and(|s| s.len() <= max && !s.contains('\0'))
 }
+fn valid_count(value: &Value, least: u64, most: u64) -> bool {
+    value.as_u64().is_some_and(|n| (least..=most).contains(&n))
+}
+/// A name inside the project. The helper resolves it again and also refuses
+/// links and protected files.
+fn valid_path(value: &Value) -> bool {
+    value.as_str().is_some_and(|s| {
+        !s.is_empty()
+            && s.len() <= 1024
+            && !s.chars().any(char::is_control)
+            && !s.starts_with(['/', '\\'])
+            && s.as_bytes().get(1) != Some(&b':')
+            && !s.split(['/', '\\']).any(|part| part == "..")
+    })
+}
+
+/// Exact types and lengths. Ranges that depend on settings are left to the
+/// helper, which explains them to the user.
+fn valid_field(action: &str, field: &str, data: &Value) -> bool {
+    match field {
+        "ifVersion" | "expectedVersion" => valid_string(data, 64),
+        "index" => valid_count(data, 0, u32::MAX.into()),
+        "first" | "last" => valid_count(data, 1, u32::MAX.into()),
+        "limit" => valid_count(data, 1, 500),
+        "allow" | "share" | "save" | "staged" | "autoRetry" | "loadProjectInstructions" => {
+            data.is_boolean()
+        }
+        "confirmed" => data == true,
+        "maxRounds" | "maxOutput" | "tokenStop" | "commandTimeoutSecs" | "creditLimit" => {
+            valid_count(data, 0, SAFE_INTEGER)
+        }
+        // Null clears the note about used Credits.
+        "creditUsed" => data.is_null() || valid_count(data, 0, SAFE_INTEGER),
+        "customInstructions" => valid_string(data, 8192),
+        "path" => valid_path(data),
+        "query" => valid_string(data, 256),
+        "draft" => valid_string(data, DRAFT_LIMIT),
+        "id" => valid_string(data, 64) && data != "",
+        "name" => valid_string(data, 160) && data != "",
+        "text" if action == "template_save" => valid_string(data, 8192) && data != "",
+        "text" if action == "save_draft" => valid_string(data, DRAFT_LIMIT),
+        "text" => valid_string(data, BODY_LIMIT),
+        "answer" => valid_string(data, 8192),
+        "value" => valid_string(data, 4096),
+        _ => valid_string(data, 512),
+    }
+}
+
 pub fn body(raw: &[u8]) -> Check<Value> {
     if raw.len() > BODY_LIMIT {
         return Err(TOO_BIG);
@@ -148,23 +246,56 @@ pub fn body(raw: &[u8]) -> Check<Value> {
     let value: Value = serde_json::from_slice(raw).map_err(|_| INVALID)?;
     let map = value.as_object().ok_or(INVALID)?;
     let action = value["action"].as_str().ok_or(INVALID)?;
-    let fields: &[&str] = match action {
-        "state" => &["ifVersion"],
-        "new" | "interrupt" => &[],
-        "workspace" => &["sessionId"],
-        "key" => &["value"],
-        "configure" => &["model", "mode", "thinking", "share"],
-        "resume" => &["conversationId"],
-        "send" => &["text", "expectedMode", "expectedScope", "expectedVersion"],
-        "scope" => &["scope"],
-        "favorite" => &["model"],
-        "fork" => &["index", "expectedVersion"],
-        "pin" => &["conversationId"],
-        "rename" => &["conversationId", "title"],
-        "enable_yolo" => &["confirmed"],
-        "undo_edit" => &["editId", "confirmed"],
-        "decide" => &["approvalId", "allow", "answer"],
-        "clear_draft" => &["draftId"],
+    // Required fields, then fields that may be left out. Anything else is an
+    // error, including `browse_dirs`: the project always comes from the host.
+    let (required, optional): (&[&str], &[&str]) = match action {
+        "state" => (&[], &["ifVersion"]),
+        "new" | "interrupt" | "detach_project" | "import_list" | "acknowledge_usage" => (&[], &[]),
+        "workspace" => (&["sessionId"], &[]),
+        "key" => (&["value"], &["save"]),
+        "configure" => (
+            &[],
+            &[
+                "model",
+                "mode",
+                "thinking",
+                "share",
+                "maxRounds",
+                "maxOutput",
+                "tokenStop",
+                "commandTimeoutSecs",
+                "autoRetry",
+                "loadProjectInstructions",
+                "customInstructions",
+                "creditUsed",
+                "creditLimit",
+            ],
+        ),
+        "resume" | "pin" | "delete" => (&["conversationId"], &[]),
+        "export_markdown" => (&[], &["conversationId"]),
+        "rename" => (&["conversationId", "title"], &[]),
+        "send" => (
+            &["text"],
+            &["expectedMode", "expectedScope", "expectedVersion"],
+        ),
+        // A retry carries no text to compare, so it always names the state
+        // that was on screen when the button was pressed.
+        "retry" => (&["expectedMode", "expectedScope", "expectedVersion"], &[]),
+        "scope" => (&["scope"], &[]),
+        "favorite" => (&["model"], &[]),
+        "fork" => (&["index", "expectedVersion"], &[]),
+        "enable_yolo" => (&["confirmed"], &[]),
+        "undo_edit" => (&["editId", "confirmed"], &[]),
+        "decide" => (&["approvalId", "allow"], &["answer"]),
+        "clear_draft" => (&["draftId"], &[]),
+        "import_run" => (&["index"], &[]),
+        "browse_files" => (&[], &["query", "limit"]),
+        "file_preview" => (&["path"], &["first", "last"]),
+        "file_excerpt" => (&["path"], &["first", "last", "draft"]),
+        "git_status" => (&[], &["path", "staged"]),
+        "save_draft" => (&["text"], &[]),
+        "template_save" => (&["name", "text"], &["id"]),
+        "template_delete" => (&["id"], &[]),
         _ => return Err(INVALID),
     };
     let guarded = !matches!(action, "workspace" | "state");
@@ -175,44 +306,45 @@ pub fn body(raw: &[u8]) -> Check<Value> {
     {
         return Err(INVALID);
     }
-    if map.keys().any(|k| {
-        k != "action"
-            && !fields.contains(&k.as_str())
-            && !(guarded && matches!(k.as_str(), "expectedConversationId" | "expectedSessionId"))
-    }) {
-        return Err(INVALID);
-    }
-    for &field in fields {
-        let Some(data) = map.get(field) else {
-            if action == "configure"
-                || (action == "send" && field == "expectedVersion")
-                || matches!(
-                    field,
-                    "answer" | "expectedMode" | "expectedScope" | "ifVersion"
-                )
-            {
-                continue;
-            }
-            return Err(INVALID);
-        };
-        let valid = match field {
-            "ifVersion" | "expectedVersion" => valid_string(data, 64),
-            "index" => data.as_u64().is_some_and(|n| n <= u32::MAX.into()),
-            "allow" | "share" => data.is_boolean(),
-            "confirmed" => data == true,
-            "text" => valid_string(data, BODY_LIMIT),
-            "answer" => valid_string(data, 8192),
-            "value" => valid_string(data, 4096),
-            _ => valid_string(data, 512),
-        };
-        if !valid {
+    for (key, data) in map {
+        let key = key.as_str();
+        let known = key == "action"
+            || guarded && matches!(key, "expectedConversationId" | "expectedSessionId")
+            || (required.contains(&key) || optional.contains(&key))
+                && valid_field(action, key, data);
+        if !known {
             return Err(INVALID);
         }
     }
-    if action == "configure" && !fields.iter().any(|key| map.contains_key(*key)) {
+    if required.iter().any(|key| !map.contains_key(*key))
+        || action == "configure" && !optional.iter().any(|key| map.contains_key(*key))
+    {
         return Err(INVALID);
     }
     Ok(value)
+}
+
+/// Saving a key needs protected storage. Only the helper knows whether this
+/// system has it, so the host asks instead of trusting the page.
+pub fn wants_saved_key(request: &Value) -> bool {
+    request["action"] == "key" && request["save"] == true
+}
+pub fn may_save_key(state: &Value) -> Check<()> {
+    if state["ok"] == true && state["snapshot"]["canPersistKey"] == true {
+        Ok(())
+    } else {
+        Err(Failure(409, "当前系统不支持保存密钥，请改为仅本次使用。"))
+    }
+}
+
+/// One line for the helper. `id` pairs it with its reply, so the id of a
+/// template travels as `templateId` and the helper puts it back.
+pub fn frame(mut request: Value, id: u32) -> String {
+    if let Some(own) = request.get_mut("id").map(Value::take) {
+        request["templateId"] = own;
+    }
+    request["id"] = json!(id);
+    format!("{request}\n")
 }
 
 pub fn tool_request(name: &str, session: &str, text: &str) -> Check<Value> {
@@ -457,8 +589,34 @@ mod tests {
             json!({"action":"enable_yolo","confirmed":true}),
             json!({"action":"undo_edit","editId":"demo","confirmed":true}),
             json!({"action":"interrupt"}),
+            json!({"action":"acknowledge_usage"}),
             json!({"action":"decide","approvalId":"a","allow":false}),
+            json!({"action":"decide","approvalId":"a","allow":false,"answer":"请先改测试"}),
             json!({"action":"clear_draft","draftId":"b"}),
+            json!({"action":"key","value":"","save":false}),
+            json!({"action":"retry","expectedMode":"Review","expectedScope":"All","expectedVersion":"instance-5"}),
+            json!({"action":"delete","conversationId":"abc"}),
+            json!({"action":"export_markdown"}),
+            json!({"action":"export_markdown","conversationId":"abc"}),
+            json!({"action":"detach_project"}),
+            json!({"action":"import_list"}),
+            json!({"action":"import_run","index":0}),
+            json!({"action":"browse_files"}),
+            json!({"action":"browse_files","query":"*.rs","limit":200}),
+            json!({"action":"file_preview","path":"src/能量.rs"}),
+            json!({"action":"file_preview","path":"src\\main.rs","first":1,"last":120}),
+            json!({"action":"file_excerpt","path":"a..b/main.rs","first":2,"last":2,"draft":""}),
+            json!({"action":"git_status"}),
+            json!({"action":"git_status","path":"src/main.rs","staged":true}),
+            json!({"action":"save_draft","text":""}),
+            json!({"action":"template_save","name":"审查","text":"请审查改动"}),
+            json!({"action":"template_save","id":"t1","name":"审查","text":"请审查改动"}),
+            json!({"action":"template_delete","id":"t1"}),
+            json!({"action":"configure","maxRounds":12,"maxOutput":8192,"tokenStop":0}),
+            json!({"action":"configure","commandTimeoutSecs":240,"autoRetry":false,
+                "loadProjectInstructions":true,"customInstructions":""}),
+            json!({"action":"configure","creditUsed":null,"creditLimit":200000}),
+            json!({"action":"configure","creditUsed":1500}),
         ] {
             if !matches!(item["action"].as_str(), Some("workspace" | "state")) {
                 assert_eq!(body(item.to_string().as_bytes()), Err(INVALID));
@@ -496,10 +654,125 @@ mod tests {
             json!({"action":"decide","approvalId":"A","allow":"false"}),
             json!({"action":"workspace","sessionId":"A"}),
             json!({"action":"state"}),
+            json!({"action":"retry"}),
+            json!({"action":"retry","expectedMode":"Review","expectedScope":"All"}),
+            json!({"action":"retry","expectedMode":"Yolo","expectedScope":"All","expectedVersion":"a","text":"new"}),
+            json!({"action":"delete"}),
+            json!({"action":"delete","conversationId":7}),
+            json!({"action":"export_markdown","path":"C:/out.md"}),
+            json!({"action":"detach_project","path":"C:/dir"}),
+            json!({"action":"import_list","path":"C:/dir"}),
+            json!({"action":"import_run","index":"0"}),
+            json!({"action":"browse_files","query":"x".repeat(257)}),
+            json!({"action":"browse_files","limit":0}),
+            json!({"action":"browse_files","limit":501}),
+            json!({"action":"file_preview"}),
+            json!({"action":"file_preview","path":"a.rs","first":0}),
+            json!({"action":"file_preview","path":"a.rs","last":"9"}),
+            json!({"action":"file_excerpt","path":"a.rs","draft":"x".repeat(DRAFT_LIMIT + 1)}),
+            json!({"action":"git_status","staged":"true"}),
+            json!({"action":"git_status","kind":"log"}),
+            json!({"action":"browse_dirs"}),
+            json!({"action":"browse_dirs","path":"C:/"}),
+            json!({"action":"save_draft"}),
+            json!({"action":"save_draft","text":"x".repeat(DRAFT_LIMIT + 1)}),
+            json!({"action":"template_save","name":"","text":"x"}),
+            json!({"action":"template_save","name":"x","text":""}),
+            json!({"action":"template_save","name":"x","text":"y".repeat(8193)}),
+            json!({"action":"template_save","name":"x","text":"y","id":4}),
+            json!({"action":"template_delete"}),
+            json!({"action":"template_delete","id":""}),
+            json!({"action":"configure","maxRounds":"12"}),
+            json!({"action":"configure","maxOutput":-1}),
+            json!({"action":"configure","tokenStop":1.5}),
+            json!({"action":"configure","tokenStop":SAFE_INTEGER + 1}),
+            json!({"action":"configure","commandTimeoutSecs":null}),
+            json!({"action":"configure","autoRetry":1}),
+            json!({"action":"configure","loadProjectInstructions":"yes"}),
+            json!({"action":"configure","customInstructions":"x".repeat(8193)}),
+            json!({"action":"configure","creditUsed":"10"}),
+            json!({"action":"configure","creditLimit":null}),
+            json!({"action":"configure","templates":[]}),
+            json!({"action":"key","value":"x","save":"true"}),
+            json!({"action":"decide","approvalId":"a","allow":false,"answer":"x".repeat(8193)}),
         ] {
             v["expectedConversationId"] = json!("current");
             v["expectedSessionId"] = json!("owner");
             assert_eq!(body(v.to_string().as_bytes()), Err(INVALID));
         }
+    }
+    #[test]
+    fn file_names_stay_inside_the_project() {
+        for path in [
+            "",
+            "/etc/hosts",
+            "\\\\server\\share",
+            "C:\\Windows\\win.ini",
+            "c:notes.txt",
+            "../other/a.rs",
+            "src/../../a.rs",
+            "src\\..\\..\\a.rs",
+            "a\nb",
+            "a\0b",
+        ] {
+            for action in ["file_preview", "file_excerpt", "git_status"] {
+                let v = json!({"action":action,"path":path,
+                    "expectedConversationId":"a","expectedSessionId":"b"});
+                assert_eq!(body(v.to_string().as_bytes()), Err(INVALID), "{path}");
+            }
+        }
+    }
+    #[test]
+    fn a_key_is_saved_only_where_the_helper_offers_storage() {
+        let save = json!({"action":"key","value":"x","save":true,
+            "expectedConversationId":"a","expectedSessionId":"b"});
+        assert!(wants_saved_key(&body(save.to_string().as_bytes()).unwrap()));
+        for v in [
+            json!({"action":"key","value":"x"}),
+            json!({"action":"key","value":"x","save":false}),
+            json!({"action":"template_save","save":true}),
+        ] {
+            assert!(!wants_saved_key(&v));
+        }
+        may_save_key(&json!({"ok":true,"snapshot":{"canPersistKey":true}})).unwrap();
+        for v in [
+            json!({"ok":true,"snapshot":{"canPersistKey":false}}),
+            json!({"ok":true,"snapshot":{"canPersistKey":"true"}}),
+            json!({"ok":true,"snapshot":{}}),
+            json!({"ok":true,"unchanged":true}),
+            json!({"ok":false,"snapshot":{"canPersistKey":true}}),
+        ] {
+            assert_eq!(may_save_key(&v).unwrap_err().0, 409);
+        }
+    }
+    #[test]
+    fn frames_keep_the_rpc_id_apart_from_template_ids() {
+        let line = frame(json!({"action":"template_delete","id":"t1"}), 7);
+        assert!(line.ends_with("}\n") && line.matches('\n').count() == 1);
+        let sent: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(
+            sent,
+            json!({"action":"template_delete","templateId":"t1","id":7})
+        );
+        let plain: Value = serde_json::from_str(&frame(json!({"action":"state"}), 8)).unwrap();
+        assert_eq!(plain, json!({"action":"state","id":8}));
+    }
+    #[test]
+    fn the_helper_sees_the_proxy_but_no_other_settings() {
+        for name in ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY"] {
+            assert!(HELPER_ENV.contains(&name));
+            assert!(HELPER_ENV.contains(&name.to_lowercase().as_str()));
+        }
+        // The import reads it, and would otherwise find nothing.
+        assert!(HELPER_ENV.contains(&"QWEN_HOME"));
+        let secrets = HELPER_ENV
+            .iter()
+            .filter(|n| {
+                ["KEY", "TOKEN", "SECRET", "NODE"]
+                    .iter()
+                    .any(|s| n.contains(s))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(secrets, [&"QWENCLOUD_TOKEN_PLAN_API_KEY"]);
     }
 }

@@ -1,4 +1,4 @@
-use crate::model::{Conversation, Preferences, Summary, now};
+use crate::model::{Conversation, Preferences, Role, Summary, now};
 use anyhow::{Context, Result, bail, ensure};
 use directories::ProjectDirs;
 use std::{
@@ -27,8 +27,20 @@ pub fn atomic_write(file: &Path, bytes: &[u8]) -> Result<()> {
     let mut pending = tempfile::NamedTempFile::new_in(file.parent().context("本地目录无效")?)?;
     pending.write_all(bytes)?;
     pending.as_file().sync_all()?;
-    pending.persist(file)?;
-    Ok(())
+    let pending = pending.into_temp_path();
+    // On Windows a backup or virus scanner that has the old file open blocks
+    // the replacement for a moment.
+    let mut tries = if cfg!(windows) { 8 } else { 0 };
+    loop {
+        match fs::rename(&pending, file) {
+            Ok(()) => return Ok(()),
+            Err(e) if tries > 0 && matches!(e.raw_os_error(), Some(5 | 32 | 33)) => {
+                tries -= 1;
+                std::thread::sleep(std::time::Duration::from_millis(60));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
 }
 
 pub fn export_new(path: &Path, text: &str) -> Result<()> {
@@ -149,16 +161,27 @@ impl Store {
             _exclusive: lock,
         })
     }
-    pub fn preferences(&self) -> Result<Preferences> {
+    /// Always returns usable settings. If some could not be read, the original
+    /// file is kept next to the new one and the message says so.
+    pub fn preferences(&self) -> (Preferences, Option<String>) {
         let path = self.root.join("settings.json");
-        if !path.try_exists()? {
-            return Ok(Preferences::default());
+        if matches!(path.try_exists(), Ok(false)) {
+            return Default::default();
         }
-        let mut p: Preferences =
-            serde_json::from_slice(&bounded_read(&path, 256 * 1024)?).context("本地设置损坏。")?;
-        p.normalize_loaded();
-        p.validate()?;
-        Ok(p)
+        let (prefs, lost) = match bounded_read(&path, 1024 * 1024) {
+            Ok(bytes) => Preferences::recover(&bytes),
+            Err(_) => (Preferences::default(), true),
+        };
+        if !lost {
+            return (prefs, None);
+        }
+        const BACKUP: &str = "settings.backup.json";
+        let note = if fs::copy(&path, self.root.join(BACKUP)).is_ok() {
+            format!("部分本地设置无法识别，已改用默认值。原文件保留为 {BACKUP}。")
+        } else {
+            "部分本地设置无法识别，已改用默认值。".into()
+        };
+        (prefs, Some(note))
     }
     pub fn save_preferences(&self, p: &Preferences) -> Result<()> {
         p.validate()?;
@@ -178,12 +201,20 @@ impl Store {
             m.detail.clear();
             m.reasoning.clear();
         }
+        // Rounds with only reasoning and operations leave an empty reply.
+        clean
+            .messages
+            .retain(|m| m.role != Role::Assistant || !m.text.trim().is_empty());
         let data = serde_json::to_vec(&clean)?;
         ensure!(
             data.len() <= MAX_TRANSCRIPT,
             "记录达到 12 MiB，请先导出并新建对话。"
         );
-        atomic_write(&self.path(c.id), &data).context("无法保存本地记录，请检查可用磁盘空间。")?;
+        atomic_write(&self.path(c.id), &data).map_err(|e| {
+            anyhow::anyhow!(
+                "无法保存本地记录。请检查磁盘空间，以及是否有其他程序占用记录文件。（{e}）"
+            )
+        })?;
         self.summaries.borrow_mut().remove(&c.id);
         Ok(())
     }
@@ -330,6 +361,56 @@ mod tests {
         assert_eq!(fs::read_to_string(path)?, "old");
         store.delete(a.id, a.project.as_deref())?;
         assert!(store.list(a.project.as_deref())?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn one_bad_setting_does_not_reset_the_others() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let store = Store::at(tmp.path().into())?;
+        let file = tmp.path().join("settings.json");
+        let good = r#"{"id":"t1","name":"单位","text":"检查单位"}"#;
+        let saved = format!(
+            r#"{{"model":"qwen9-future","mode":"Sometimes","dark":true,"max_output":900000,
+            "max_rounds":0,"custom_instructions":"用中文","templates":[{good},{{"id":"","name":"","text":""}}]}}"#
+        );
+        fs::write(&file, &saved)?;
+        let (p, note) = store.preferences();
+        p.validate()?;
+        assert_eq!((p.model.as_str(), p.max_rounds), ("auto", 1));
+        assert!(p.dark && p.custom_instructions == "用中文" && p.templates.len() == 1);
+        assert!(note.unwrap().contains("settings.backup.json"));
+        assert_eq!(
+            fs::read_to_string(tmp.path().join("settings.backup.json"))?,
+            saved
+        );
+        store.save_preferences(&p)?;
+        assert!(store.preferences().1.is_none());
+        for broken in ["", "{", "[]"] {
+            fs::write(&file, broken)?;
+            let (p, note) = store.preferences();
+            assert!(p == Preferences::default() && note.is_some());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_statistics_do_not_hide_a_conversation() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let store = Store::at(tmp.path().into())?;
+        let mut c = Conversation::new(None, "auto");
+        c.messages
+            .push(crate::model::Message::new(Role::User, "问题"));
+        c.messages
+            .push(crate::model::Message::new(Role::Assistant, " "));
+        store.save(&c)?;
+        let mut v: serde_json::Value = serde_json::from_slice(&fs::read(store.path(c.id))?)?;
+        assert_eq!(v["messages"].as_array().unwrap().len(), 1);
+        v["last_turn"] = serde_json::json!({"thinking":"Galactic"});
+        v["scope"] = serde_json::json!("LastCentury");
+        fs::write(store.path(c.id), v.to_string())?;
+        assert_eq!(store.list(None)?.len(), 1);
+        assert!(store.get(c.id, None)?.last_turn.is_none());
         Ok(())
     }
 }

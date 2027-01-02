@@ -1,18 +1,22 @@
 //! Keep editable fields in the DOM while the model streams. Controls are
 //! attached once at the root. Every user mutation carries its displayed id.
+mod keep;
+mod library;
+mod project;
+mod settings;
 mod workspace;
 use crate::{
     binding,
-    model::{Message, Snapshot},
+    model::{Message, PROMPT_LIMIT, Snapshot, joined, storable},
     runtime::Runtime,
     template::{self as tpl, grouped},
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{
     cell::{Cell, RefCell},
-    collections::hash_map::DefaultHasher,
+    collections::{HashMap, hash_map::DefaultHasher},
     hash::{Hash, Hasher},
-    rc::Rc,
+    rc::{Rc, Weak},
 };
 use wasm_bindgen::{JsCast, prelude::*};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
@@ -38,10 +42,63 @@ enum Page {
     Rename,
     Undo,
     Yolo,
+    Confirm,
+    Export,
+    Import,
+    Files,
+    File,
+    Git,
+    Templates,
+    Template,
+}
+impl Page {
+    const SCREENS: [(&str, Self); 17] = [
+        ("chat", Self::Chat),
+        ("settings", Self::Settings),
+        ("records", Self::Records),
+        ("find", Self::Find),
+        ("branch", Self::Branch),
+        ("context", Self::Context),
+        ("rename", Self::Rename),
+        ("undo_page", Self::Undo),
+        ("yolo", Self::Yolo),
+        ("confirm", Self::Confirm),
+        ("export", Self::Export),
+        ("import", Self::Import),
+        ("files_page", Self::Files),
+        ("file_page", Self::File),
+        ("git_page", Self::Git),
+        ("templates", Self::Templates),
+        ("template", Self::Template),
+    ];
+    /// The control that takes focus when the page opens.
+    fn landing(self) -> &'static str {
+        match self {
+            Self::Chat => "prompt",
+            Self::Settings => "secret",
+            Self::Records => "search",
+            Self::Context => "scope",
+            Self::Find => "find_text",
+            Self::Branch => "branch_cancel",
+            Self::Rename => "rename_text",
+            Self::Yolo => "yolo_cancel",
+            Self::Undo => "undo_cancel",
+            Self::Confirm => "confirm_cancel",
+            Self::Export => "export_text",
+            Self::Import => "import_list",
+            Self::Files => "file_query",
+            Self::File => "file_source",
+            Self::Git => "git_scroll",
+            Self::Templates => "template_list",
+            Self::Template => "template_name",
+        }
+    }
 }
 #[derive(Default)]
 struct Cache {
     current: String,
+    /// The conversation on screen has no project.
+    unbound: bool,
     models: Vec<String>,
     favorites: Vec<String>,
     branch: Option<(usize, String)>,
@@ -54,6 +111,16 @@ struct Cache {
     approval: String,
     page: Page,
     last_insert: String,
+    removal: Option<library::Removal>,
+    export: Option<library::Export>,
+    template: Option<String>,
+    file: Option<project::Opened>,
+    git: Option<(String, usize)>,
+    git_path: Option<String>,
+    git_staged: bool,
+    note: String,
+    /// Saved settings as last shown in their fields.
+    fields: HashMap<&'static str, String>,
 }
 // Focusing a dialog may synchronously commit a previously edited textarea.
 // Browser change callbacks must allow this nested dispatch.
@@ -65,8 +132,18 @@ pub struct View {
     pub tab_id: String,
     pub binding_attempted: Cell<bool>,
     last: RefCell<Cache>,
+    filled: RefCell<HashMap<&'static str, u64>>,
+    held: RefCell<Option<keep::Mark>>,
+    /// Times of the last edits that still wait for a pause in typing.
+    edited: Cell<f64>,
+    query_at: Cell<f64>,
     listeners: RefCell<Vec<Listener>>,
 }
+
+const DRAFT_PAUSE: f64 = 600.;
+/// Further wait after a draft could not be stored.
+const DRAFT_RETRY: f64 = 5_000.;
+const QUERY_PAUSE: f64 = 200.;
 
 fn hash(value: impl Hash) -> u64 {
     let mut h = DefaultHasher::new();
@@ -117,6 +194,10 @@ impl View {
             tab_id: tab_id.into(),
             binding_attempted: Cell::new(false),
             last: RefCell::default(),
+            filled: RefCell::default(),
+            held: RefCell::default(),
+            edited: Cell::new(0.),
+            query_at: Cell::new(0.),
             listeners: RefCell::default(),
         });
         for event_type in ["click", "keydown", "input", "change"] {
@@ -147,17 +228,67 @@ impl View {
     pub fn retain_draft(&self, app: &Runtime) {
         if self.kind == Kind::Panel {
             self.remember(app, self.current());
+            let draft = app
+                .snapshot
+                .borrow()
+                .as_deref()
+                .and_then(|s| self.unsaved_draft(s));
+            if let Some(draft) = draft {
+                app.store_draft(draft, Weak::new());
+            }
+        }
+    }
+    fn key(&self, s: &Snapshot) -> String {
+        format!("{}\n{}\n{}", self.session, s.project, s.conversation_id)
+    }
+    /// The request that stores text typed since the last one. The helper
+    /// keeps it while the sidebar is closed. A pasted key is never sent.
+    pub fn unsaved_draft(&self, s: &Snapshot) -> Option<Value> {
+        if self.edited.get() == 0. || self.current() != self.key(s) {
+            return None;
+        }
+        self.edited.set(0.);
+        let text = self.text("prompt");
+        let mut request = json!({"action":"save_draft","text":storable(&text)});
+        s.bind(&mut request);
+        Some(request)
+    }
+    /// The text still counts as unsaved, also when the conversation is left.
+    pub fn draft_missed(&self) {
+        if self.edited.get() == 0. {
+            self.edited.set(js_sys::Date::now() + DRAFT_RETRY);
+        }
+    }
+    /// Work that waits for a pause in typing.
+    pub fn pulse(self: &Rc<Self>, app: &Rc<Runtime>) {
+        if self.kind != Kind::Panel || app.waiting.get() {
+            return;
+        }
+        let now = js_sys::Date::now();
+        let due = |at: &Cell<f64>, pause: f64| at.get() > 0. && now - at.get() >= pause;
+        if due(&self.edited, DRAFT_PAUSE)
+            && let Some(s) = app.snapshot.borrow().as_deref()
+            && let Some(draft) = self.unsaved_draft(s)
+        {
+            app.store_draft(draft, Rc::downgrade(self));
+        }
+        if due(&self.query_at, QUERY_PAUSE) {
+            self.query_at.set(0.);
+            if self.last.borrow().page == Page::Files {
+                self.search_files(app);
+            }
         }
     }
     fn remember(&self, app: &Runtime, key: String) {
         if key.is_empty() {
             return;
         }
-        let text = self.text("prompt");
+        let mut text = self.text("prompt");
+        if crate::plan_key::contains_plan_key(&text) {
+            text.clear();
+        }
         let mut drafts = app.drafts.borrow_mut();
-        if text.is_empty() || crate::plan_key::contains_plan_key(&text) {
-            drafts.remove(&key);
-        } else if drafts.len() < 64 || drafts.contains_key(&key) {
+        if drafts.len() < 64 || drafts.contains_key(&key) {
             drafts.insert(key, text);
         }
     }
@@ -204,6 +335,22 @@ impl View {
     fn value(&self, key: &str) -> String {
         self.input(key).map(|a| a.value()).unwrap_or_default()
     }
+    /// Text of a field, whether it has one line or several.
+    fn field(&self, key: &str) -> String {
+        self.input(key)
+            .map_or_else(|| self.text(key), |input| input.value())
+    }
+    fn set_value(&self, key: &str, value: &str) {
+        if let Some(input) = self.input(key) {
+            input.set_value(value)
+        } else if let Some(area) = self.area(key) {
+            area.set_value(value)
+        }
+    }
+    fn set_draft(&self, text: &str) {
+        self.set_value("prompt", text);
+        self.edited.set(js_sys::Date::now());
+    }
     fn focus(&self, key: &str) {
         if let Some(el) = self
             .el(key)
@@ -232,7 +379,7 @@ impl View {
                 draft.push('\n')
             }
             draft.push_str(prompt);
-            input.set_value(&draft);
+            self.set_draft(&draft);
             let _ = input.focus();
         }
     }
@@ -242,19 +389,27 @@ impl View {
         {
             secret.set_value("")
         }
+        app.stop_looking();
         self.last.borrow_mut().page = page;
         app.paint();
-        self.focus(match page {
-            Page::Chat => "prompt",
-            Page::Settings => "secret",
-            Page::Records => "search",
-            Page::Context => "scope",
-            Page::Find => "find_text",
-            Page::Branch => "branch_cancel",
-            Page::Rename => "rename_text",
-            Page::Yolo => "yolo_cancel",
-            Page::Undo => "undo_cancel",
-        });
+        self.focus(page.landing());
+    }
+    /// Pages opened from a list go back to it.
+    fn back(self: &Rc<Self>, app: &Rc<Runtime>) {
+        let page = self.last.borrow().page;
+        let removal = self.last.borrow().removal.clone();
+        let target = match (page, removal) {
+            (Page::Confirm, Some(library::Removal::Template(_))) | (Page::Template, _) => {
+                Page::Templates
+            }
+            (Page::Confirm | Page::Rename | Page::Export | Page::Import, _) => Page::Records,
+            (Page::File, _) => Page::Files,
+            _ => Page::Chat,
+        };
+        self.page(app, target);
+        if target == Page::Files {
+            self.search_files(app);
+        }
     }
 
     fn render_messages(&self, s: &Snapshot, cache: &mut Cache) {
@@ -275,8 +430,13 @@ impl View {
         let stick = flow.scroll_height() - flow.scroll_top() - flow.client_height() < 70
             || same == 0
             || s.messages.get(same).is_some_and(|m| m.role == "user");
+        let top = flow.scroll_top();
+        let mut kept = Vec::new();
         for _ in same..cache.messages.len() {
             if let Some(last) = stream.last_element_child() {
+                if let Some(key) = last.get_attribute("data-message") {
+                    kept.push((key, keep::Kept::of(&last)));
+                }
                 last.remove()
             }
         }
@@ -287,10 +447,13 @@ impl View {
         if !html.is_empty() {
             let _ = stream.insert_adjacent_html("beforeend", &html);
         }
-        cache.messages = hashes;
-        if stick {
-            flow.set_scroll_top(flow.scroll_height())
+        for (key, state) in kept {
+            if let Ok(Some(el)) = stream.query_selector(&format!("[data-message=\"{key}\"]")) {
+                state.apply(&el);
+            }
         }
+        cache.messages = hashes;
+        flow.set_scroll_top(if stick { flow.scroll_height() } else { top });
     }
     fn render_records(&self, s: &Snapshot, cache: &mut Cache) {
         let filter = self.value("search").trim().to_lowercase();
@@ -332,6 +495,13 @@ impl View {
         cache.history = Some(mark);
     }
     pub fn render(&self, snapshot: Option<&Snapshot>, app: &Runtime) {
+        let mark = self.focused();
+        self.draw(snapshot, app);
+        if self.kind == Kind::Panel {
+            self.refocus(app, mark);
+        }
+    }
+    fn draw(&self, snapshot: Option<&Snapshot>, app: &Runtime) {
         let waiting = app.waiting.get();
         if self.kind == Kind::Toggle {
             if let Some(button) = self.button("toggle") {
@@ -354,36 +524,67 @@ impl View {
             }
             return;
         }
-        let error = app.error.borrow();
+        let notice = app.notice.borrow();
+        let error = notice.text();
         self.hide("error", error.is_empty());
-        self.txt("error_text", &error);
+        self.txt("error_text", error);
         let Some(s) = snapshot else {
-            for k in ["new", "records", "settings", "connect", "send", "bind"] {
+            for k in [
+                "new",
+                "records",
+                "settings",
+                "connect",
+                "send",
+                "bind",
+                "files",
+                "templates",
+            ] {
                 self.btn(k, true)
             }
             return;
         };
         let other = s.foreign(&self.session);
         let mut cache = self.last.borrow_mut();
-        let key = format!("{}\n{}\n{}", self.session, s.project, s.conversation_id);
+        let key = self.key(s);
         if cache.current != key || other {
             let previous = std::mem::take(&mut cache.current);
+            // While the sidebar connects, and when an empty chat is given its
+            // project, the user may already be typing. That text goes along.
+            let opening = previous.is_empty()
+                || cache.unbound && cache.messages.is_empty() && !s.project.is_empty();
+            let typed = if opening && !other {
+                self.text("prompt")
+            } else {
+                String::new()
+            };
             if !previous.is_empty() {
                 self.remember(app, previous);
             }
-            if let Some(input) = self.area("prompt") {
-                input.set_value(&if other {
-                    String::new()
-                } else {
-                    cache
-                        .fork_draft
-                        .take()
-                        .or_else(|| app.drafts.borrow_mut().remove(&key))
-                        .unwrap_or_default()
-                });
+            let draft = if other {
+                String::new()
+            } else {
+                // A conversation seen before is newer here than in a snapshot,
+                // which does not change when only a draft was stored.
+                let seen = app.drafts.borrow().get(&key).cloned();
+                let stored = cache
+                    .fork_draft
+                    .take()
+                    .or(seen)
+                    .unwrap_or_else(|| s.saved_draft.clone());
+                joined(stored, &typed)
+            };
+            // Setting the same text would move the caret and end composition.
+            if self.text("prompt") != draft {
+                self.set_value("prompt", &draft);
             }
+            self.edited.set(if other || draft == s.saved_draft {
+                0.
+            } else {
+                js_sys::Date::now()
+            });
             if !other {
-                cache.current = key
+                cache.current = key;
+                cache.unbound = s.project.is_empty();
             }
             cache.messages.clear();
             cache.approval.clear();
@@ -393,6 +594,12 @@ impl View {
             self.txt("undo_label", "");
             self.txt("undo_preview", "");
             cache.fork_draft = None;
+            cache.removal = None;
+            cache.export = None;
+            cache.template = None;
+            cache.file = None;
+            cache.git = None;
+            cache.git_path = None;
             cache.history = None;
             cache.last_insert.clear();
             cache.page = Page::Chat;
@@ -400,18 +607,26 @@ impl View {
                 "messages",
                 "pending",
                 "list",
-                "find_results",
                 "branch_sample",
-                "context_list",
+                "export_text",
             ] {
                 if let Some(el) = self.el(id) {
                     el.set_inner_html("")
                 }
             }
-            for id in ["secret", "find_text", "rename_text", "search"] {
-                if let Some(el) = self.input(id) {
-                    el.set_value("")
-                }
+            for id in [
+                "find_results",
+                "context_list",
+                "files",
+                "file_source",
+                "git_files",
+                "git_diff",
+                "import_list",
+            ] {
+                self.fill(id, "")
+            }
+            for id in ["secret", "find_text", "rename_text", "search", "file_query"] {
+                self.set_value(id, "")
             }
         }
         if s.busy || s.approval.is_some() {
@@ -419,20 +634,15 @@ impl View {
         }
         let blocked = s.busy || waiting || other;
         let page = cache.page;
-        self.hide("chat", other || page != Page::Chat);
-        self.hide("records", other || page != Page::Records);
-        self.hide("settings", other || page != Page::Settings);
-        self.hide("yolo", other || page != Page::Yolo);
-        self.hide("context", other || page != Page::Context);
-        self.hide("branch", other || page != Page::Branch);
-        self.hide("rename", other || page != Page::Rename);
-        self.hide("undo_page", other || page != Page::Undo);
+        for (key, screen) in Page::SCREENS {
+            self.hide(key, other || page != screen);
+        }
         self.hide_btn("undo", s.undo.is_none() || s.busy || other);
         if let Some(btn) = self.button("undo") {
             let text = if s.undo_count > 1 {
-                format!("撤销最近一次文本替换（共 {} 步）", s.undo_count)
+                format!("撤销最近一次文件修改（共 {} 步）", s.undo_count)
             } else {
-                "撤销最近一次文本替换".to_owned()
+                "撤销最近一次文件修改".to_owned()
             };
             if btn.text_content().as_deref() != Some(text.as_str()) {
                 btn.set_text_content(Some(&text));
@@ -455,19 +665,26 @@ impl View {
                 },
             );
         }
-        self.hide("find", other || page != Page::Find);
         self.hide_btn("find", s.messages.is_empty() || other);
         self.hide("branch_badge", s.branch_of.is_none());
-        self.btn(
-            "create_branch",
-            blocked
-                || cache
-                    .branch
-                    .as_ref()
-                    .is_none_or(|(_, version)| version != &s.version),
-        );
+        // The helper refuses a branch of a conversation that has changed. Git
+        // and similar background news must not take the button away.
+        self.btn("create_branch", blocked || cache.branch.is_none());
         self.btn("save_title", blocked);
         self.btn("context", blocked);
+        self.btn("templates", blocked);
+        self.hide_btn("files", !s.can_reference());
+        self.btn("files", blocked);
+        self.btn("git", blocked);
+        self.btn("imports", blocked || s.project.is_empty());
+        self.btn("confirm_delete", blocked);
+        self.hide("retry_row", other || !s.can_retry());
+        self.btn("retry", blocked);
+        if let Some(btn) = self.button("retry") {
+            let prompt = s.last_prompt.as_deref().unwrap_or_default();
+            let start = prompt.chars().take(80).collect::<String>();
+            attr(&btn, "title", &format!("重新发送：{start}"));
+        }
         self.btn(
             "yolo_on",
             blocked || s.project.is_empty() || s.session_id.is_empty(),
@@ -539,6 +756,7 @@ impl View {
         if let Some(el) = self.query("[data-ui=chat] [data-act=bind]") {
             attr(&el, "title", &format!("跟随当前项目\n{}", s.project));
         }
+        self.render_git_label(s, &mut cache);
         self.txt("tokens", &format!("本机 {} tokens", grouped(s.total())));
         let mut usage = if s.usage.cached > 0 {
             format!(
@@ -556,8 +774,17 @@ impl View {
                 s.usage.requests
             )
         };
+        self.hide("unreported_row", s.usage.unreported == 0);
+        self.btn("acknowledge", blocked);
         if s.usage.unreported > 0 {
-            usage.push_str(&format!(" · {} 次未返回用量", s.usage.unreported))
+            usage.push_str(&format!(" · {} 次未返回用量", s.usage.unreported));
+            self.txt(
+                "unreported",
+                &format!(
+                    "{} 次请求缺少完整用量，实际消耗可能更高。设有会话阈值时，核对后才能继续。",
+                    s.usage.unreported
+                ),
+            );
         }
         if let Some(el) = self.el("tokens") {
             attr(&el, "title", &usage)
@@ -718,33 +945,46 @@ impl View {
         self.hide_btn("send", s.busy);
         self.btn("stop", waiting);
         self.btn("send", blocked || self.text("prompt").trim().is_empty());
+        self.gate_template(blocked);
+        self.render_settings(s, &mut cache, blocked);
         self.render_messages(s, &mut cache);
         match page {
             Page::Records => self.render_records(s, &mut cache),
             Page::Find => self.render_find(s),
             Page::Context => self.render_context(s),
-            _ => {}
+            Page::Templates => self.render_templates(s),
+            _ => self.render_lookups(app, page, &cache),
         }
     }
+    fn gate_template(&self, blocked: bool) {
+        self.btn(
+            "save_template",
+            blocked
+                || self.value("template_name").trim().is_empty()
+                || self.text("template_text").trim().is_empty(),
+        );
+    }
 
-    pub fn accepted(&self, action: &str, sent: &str, editor_text: Option<String>) {
+    pub fn accepted(&self, sent: &Value, editor_text: Option<String>) {
+        let action = sent["action"].as_str().unwrap_or_default();
+        if action == "send" && sent["text"] == self.text("prompt").as_str() {
+            // Also store the empty text. A draft request that left just before
+            // the task may arrive after it.
+            self.set_draft("");
+        }
+        if action == "configure" {
+            self.saved_settings(sent);
+        }
+        let mut cache = self.last.borrow_mut();
         if action == "fork" {
-            self.last.borrow_mut().fork_draft = editor_text;
+            cache.fork_draft = editor_text;
         }
-        if action == "rename" {
-            self.last.borrow_mut().page = Page::Records;
-        }
-        if action == "send"
-            && let Some(input) = self.area("prompt")
-            && input.value() == sent
-        {
-            input.set_value("")
-        }
-        if matches!(
-            action,
-            "key" | "new" | "resume" | "workspace" | "enable_yolo" | "fork" | "undo_edit"
-        ) {
-            self.last.borrow_mut().page = Page::Chat;
+        match action {
+            "rename" | "delete" => cache.page = Page::Records,
+            "template_save" | "template_delete" => cache.page = Page::Templates,
+            "key" | "new" | "resume" | "workspace" | "detach_project" | "enable_yolo" | "fork"
+            | "undo_edit" | "import_run" => cache.page = Page::Chat,
+            _ => {}
         }
     }
 
@@ -773,6 +1013,9 @@ impl View {
             return;
         };
         let snap = app.snapshot.borrow().clone();
+        if matches!(e.type_().as_str(), "click" | "keydown") {
+            self.held.take();
+        }
         if e.type_() == "keydown" {
             let Some(evt) = e.dyn_ref::<KeyboardEvent>() else {
                 return;
@@ -783,7 +1026,7 @@ impl View {
             if evt.key() == "Escape" && self.last.borrow().page != Page::Chat {
                 evt.prevent_default();
                 evt.stop_propagation();
-                self.page(app, Page::Chat);
+                self.back(app);
             } else if (evt.ctrl_key() || evt.meta_key())
                 && evt.key().eq_ignore_ascii_case("f")
                 && snap
@@ -802,15 +1045,24 @@ impl View {
                 );
             } else if evt.key() == "Enter" && !evt.shift_key() && !evt.repeat() {
                 let key = target.get_attribute("data-ui").unwrap_or_default();
-                if matches!(key.as_str(), "prompt" | "secret") {
-                    evt.prevent_default();
-                    evt.stop_propagation();
-                    if let Some(btn) = self.button(if key == "prompt" { "send" } else { "save" })
-                        && !btn.has_attribute("disabled")
-                        && !btn.has_attribute("hidden")
-                    {
-                        self.action(app, btn);
-                    }
+                let submit = match key.as_str() {
+                    "prompt" => "send",
+                    "secret" => "save",
+                    "rename_text" => "save_title",
+                    "max_rounds" | "max_output" | "token_stop" | "timeout" => "save_limits",
+                    "credit_used" | "credit_limit" => "save_credits",
+                    "file_first" | "file_last" => "",
+                    _ => return,
+                };
+                evt.prevent_default();
+                evt.stop_propagation();
+                if submit.is_empty() {
+                    self.change_range(app);
+                } else if let Some(btn) = self.button(submit)
+                    && !btn.has_attribute("disabled")
+                    && !btn.has_attribute("hidden")
+                {
+                    self.action(app, btn);
                 }
             }
             return;
@@ -831,11 +1083,34 @@ impl View {
                     "save",
                     self.value("secret").trim().is_empty() || app.waiting.get(),
                 ),
-                Some("prompt") => self.btn(
-                    "send",
-                    self.text("prompt").trim().is_empty()
-                        || app.waiting.get()
-                        || snap.as_ref().is_none_or(|s| s.busy),
+                Some("prompt") => {
+                    self.edited.set(js_sys::Date::now());
+                    self.btn(
+                        "send",
+                        self.text("prompt").trim().is_empty()
+                            || app.waiting.get()
+                            || snap.as_ref().is_none_or(|s| s.busy),
+                    )
+                }
+                Some("file_query") => self.query_at.set(js_sys::Date::now()),
+                Some("reason") => {
+                    if let Some(btn) = self.button("deny") {
+                        btn.set_text_content(Some(if self.text("reason").trim().is_empty() {
+                            "拒绝"
+                        } else {
+                            "拒绝并说明"
+                        }));
+                    }
+                }
+                Some("template_name" | "template_text") => {
+                    self.gate_template(app.waiting.get() || snap.as_ref().is_none_or(|s| s.busy))
+                }
+                Some(
+                    "max_rounds" | "max_output" | "token_stop" | "timeout" | "custom"
+                    | "credit_used" | "credit_limit" | "save_key",
+                ) => self.gate_settings(
+                    &self.last.borrow(),
+                    app.waiting.get() || snap.as_ref().is_none_or(|s| s.busy),
                 ),
                 Some("answer") => self.btn(
                     "allow",
@@ -851,6 +1126,10 @@ impl View {
                 .as_ref()
                 .is_some_and(|s| !s.foreign(&self.session) && !s.busy)
             {
+                return;
+            }
+            if matches!(key.as_str(), "file_first" | "file_last") {
+                self.change_range(app);
                 return;
             }
             if key == "scope"
@@ -876,10 +1155,14 @@ impl View {
                 }
                 let field = if key == "effort" { "thinking" } else { &key };
                 app.act(self, json!({"action":"configure",(field):sel.value()}))
-            } else if key == "share"
-                && let Some(el) = target.dyn_ref::<HtmlInputElement>()
+            } else if let Some(field) = match key.as_str() {
+                "share" => Some("share"),
+                "auto_retry" => Some("autoRetry"),
+                "load_rules" => Some("loadProjectInstructions"),
+                _ => None,
+            } && let Some(el) = target.dyn_ref::<HtmlInputElement>()
             {
-                app.act(self, json!({"action":"configure","share":el.checked()}))
+                app.act(self, json!({"action":"configure",(field):el.checked()}))
             }
             return;
         }
@@ -911,7 +1194,7 @@ impl View {
             return;
         }
         if action == "back" {
-            self.page(app, Page::Chat);
+            self.back(app);
             return;
         }
         let Some(s) = app.snapshot.borrow().clone() else {
@@ -928,7 +1211,73 @@ impl View {
         if s.foreign(&self.session) {
             return;
         }
+        let id = || btn.get_attribute("data-id");
+        let path = || btn.get_attribute("data-path");
         match action.as_str() {
+            "retry" if s.can_retry() => app.act(self, json!({"action":"retry"})),
+            "acknowledge" => app.act(self, json!({"action":"acknowledge_usage"})),
+            "files" if s.can_reference() => self.open_files(app),
+            "open_file" => {
+                if let Some(path) = path() {
+                    self.open_file(app, &path);
+                }
+            }
+            "add_file" => self.add_file(app),
+            "git" | "git_all" | "git_unstaged" | "git_staged" | "git_refresh" | "git_file" => {
+                let (old, staged) = {
+                    let cache = self.last.borrow();
+                    (cache.git_path.clone(), cache.git_staged)
+                };
+                let (path, staged) = match action.as_str() {
+                    "git" => (None, false),
+                    "git_all" => (None, staged),
+                    "git_unstaged" => (old, false),
+                    "git_staged" => (old, true),
+                    "git_file" => (path(), staged),
+                    _ => (old, staged),
+                };
+                self.open_git(app, path, staged);
+            }
+            "delete" => {
+                if let Some(id) = id() {
+                    self.ask_removal(app, &s, library::Removal::Conversation(id));
+                }
+            }
+            "drop_template" => {
+                if let Some(id) = id() {
+                    self.ask_removal(app, &s, library::Removal::Template(id));
+                }
+            }
+            "confirm_delete" if self.last.borrow().page == Page::Confirm => {
+                self.remove_confirmed(app)
+            }
+            "export" => {
+                if let Some(id) = id() {
+                    self.open_export(app, &id);
+                }
+            }
+            "copy_export" | "save_export" => self.use_export(app, btn, action == "copy_export"),
+            "imports" if !s.project.is_empty() => self.open_imports(app),
+            "import_run" => {
+                if let Some(index) = btn
+                    .get_attribute("data-index")
+                    .and_then(|n| n.parse::<u64>().ok())
+                {
+                    app.act(self, json!({"action":"import_run","index":index}));
+                }
+            }
+            "templates" => self.page(app, Page::Templates),
+            "new_template" => self.edit_template(app, &s, None),
+            "edit_template" => self.edit_template(app, &s, id()),
+            "save_template" => self.save_template(app),
+            "use_template" => {
+                if let Some(item) = id().and_then(|id| s.templates.iter().find(|t| t.id == id)) {
+                    self.insert(&item.text);
+                    self.page(app, Page::Chat);
+                }
+            }
+            "save_limits" | "save_custom" | "save_credits" => self.save_settings(app, &action),
+            "detach" if !s.project.is_empty() => app.act(self, json!({"action":"detach_project"})),
             "settings" | "connect" => self.page(app, Page::Settings),
             "yolo_on" if self.last.borrow().page == Page::Yolo => {
                 app.act(self, json!({"action":"enable_yolo","confirmed":true}))
@@ -1016,8 +1365,12 @@ impl View {
                         return;
                     }
                 };
+                let mut request = json!({"action":"key","value":value.as_str()});
+                if self.keeps_key() {
+                    request["save"] = json!(true);
+                }
                 secret.set_value("");
-                app.act(self, json!({"action":"key","value":value.as_str()}))
+                app.act(self, request)
             }
             "forget" => app.act(self, json!({"action":"key","value":""})),
             "send" => {
@@ -1029,7 +1382,7 @@ impl View {
                     self.page(app, Page::Settings);
                     return;
                 }
-                if draft.len() > 60_000 {
+                if draft.len() > PROMPT_LIMIT {
                     app.fail("任务超过 60,000 字节，请分段提交。");
                     return;
                 }
@@ -1055,16 +1408,20 @@ impl View {
                     return;
                 }
                 let allow = action == "allow";
-                let answer = if a.question && allow {
-                    self.text("answer")
-                } else {
-                    String::new()
+                let answer = match (a.question, allow) {
+                    (true, true) => self.text("answer"),
+                    (false, false) => self.text("reason").trim().to_owned(),
+                    _ => String::new(),
                 };
                 if allow && a.question && answer.trim().is_empty() {
                     return;
                 }
                 if crate::plan_key::contains_plan_key(&answer) {
                     app.fail("请勿在回答中发送套餐密钥。");
+                    return;
+                }
+                if answer.len() > 8192 {
+                    app.fail("内容超过 8 KiB，请精简后再提交。");
                     return;
                 }
                 app.act(
@@ -1099,10 +1456,7 @@ impl View {
             }
             "wrap" => {
                 if let Ok(Some(block)) = btn.closest(".lqc-fence") {
-                    let enabled = !block.has_attribute("data-wrapped");
-                    flag(&block, "data-wrapped", enabled);
-                    attr(&btn, "aria-pressed", if enabled { "true" } else { "false" });
-                    btn.set_text_content(Some(if enabled { "横滚" } else { "折行" }));
+                    keep::wrap(&block, !block.has_attribute("data-wrapped"));
                 }
             }
             "copycode" => {

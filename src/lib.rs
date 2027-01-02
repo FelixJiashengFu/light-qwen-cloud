@@ -7,6 +7,8 @@ pub mod code_color;
 mod command;
 pub mod context;
 pub mod controller;
+mod encoding;
+pub mod git;
 pub mod import;
 pub mod instructions;
 pub mod mcp;

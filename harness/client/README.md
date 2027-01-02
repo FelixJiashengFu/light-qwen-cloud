@@ -4,11 +4,13 @@
 
 - [binding.rs](src/binding.rs) 注册 `conversation.input.left` 和 `sidebar.right.pane.tab`，卸载时释放面板和主题样式。
 - [runtime.rs](src/runtime.rs) 仅访问同源的 Harness [本机消息接口](../../docs/harness-rpc.md)。浏览器只与插件宿主通信，不直接请求模型。
-- [view.rs](src/view.rs) 处理用户操作。草稿保留在内存里，按主聊天、项目和会话隔离。加入主聊天提供的草稿不会发送任务。
+- [view.rs](src/view.rs) 处理用户操作。草稿按主聊天、项目和会话隔离，停顿片刻后交给助手在内存中保存，关闭侧栏不会丢失。含密钥的文字不会保存。加入主聊天提供的草稿不会发送任务。
 - [model.rs](src/model.rs) 绑定写入动作的会话编号。打开其他窗口后，旧窗口仍在显示的按钮不能直接操作已经切换的会话。
 - [template.rs](src/template.rs) 对会话与工具文本做转义，支持代码块和复制操作。远程内容不会作为 HTML 运行。
-
 - [workspace.rs](src/view/workspace.rs) 负责侧栏内搜索、跳转、引用、分支与上下文摘要。分支操作使用助手提供的原始索引和版本号，避免从截断的显示列表推断位置。
+- [project.rs](src/view/project.rs) 显示项目文件和 Git 改动，[library.rs](src/view/library.rs) 管理会话导出、导入、删除和提示模板，[settings.rs](src/view/settings.rs) 处理需要点按钮保存的设置。用户改过的字段不会被轮询覆盖。
+- [keep.rs](src/view/keep.rs) 在重绘后恢复焦点、展开状态、代码折行和滚动位置。焦点不会从一张审批卡转到下一张，避免连续按键误批准。
+- 文件预览、Git 差异等查询与轮询并行，不阻塞操作，只采用最近一次的结果。
 - 客户端在状态轮询时带上上一次的版本。没有变化时省略完整快照，不重绘消息区。输入框失焦可能同步触发另一个事件，事件处理器允许嵌套调用。
 
 ## 从仓库根目录构建

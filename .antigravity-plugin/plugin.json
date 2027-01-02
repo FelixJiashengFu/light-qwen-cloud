@@ -1,7 +1,7 @@
 {
   "name": "light-qwen-cloud",
   "displayName": "Light QwenCloud",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "QwenCloud Individual Token Plan 原生 Rust 编程工作台，支持 Antigravity 侧栏与全屏 MCP App、自动只读/逐项确认/YOLO 权限、多步撤销、Git 差异与文件引用。",
   "logo": "assets/logo.svg",
   "author": {

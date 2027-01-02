@@ -1,7 +1,7 @@
 //! One local helper per plugin instance. All communication uses inherited
 //! pipes. No shell, network listener, user-supplied binary, or RPC replay.
 use super::interop::*;
-use crate::protocol::{Check, Failure, UNAVAILABLE};
+use crate::protocol::{Check, Failure, HELPER_ENV, UNAVAILABLE, frame};
 use futures_channel::oneshot;
 use js_sys::{Array, Uint8Array};
 use serde_json::{Value, json};
@@ -86,38 +86,7 @@ impl Bridge {
         )?;
         let env = get(&options, "env");
         let source = PROCESS.with(|p| get(p, "env"));
-        // Keep a small, explicit set. Other provider credentials, plugin
-        // settings, debug hooks and injected Node options are not inherited.
-        for name in [
-            "PATH",
-            "HOME",
-            "USERPROFILE",
-            "USER",
-            "USERNAME",
-            "LANG",
-            "LC_ALL",
-            "TEMP",
-            "TMP",
-            "TMPDIR",
-            "SYSTEMROOT",
-            "WINDIR",
-            "COMSPEC",
-            "PATHEXT",
-            "APPDATA",
-            "LOCALAPPDATA",
-            "PROGRAMFILES",
-            "PROGRAMFILES(X86)",
-            "PROGRAMDATA",
-            "NUMBER_OF_PROCESSORS",
-            "PROCESSOR_ARCHITECTURE",
-            "OS",
-            "CARGO_HOME",
-            "RUSTUP_HOME",
-            "XDG_CONFIG_HOME",
-            "XDG_DATA_HOME",
-            "XDG_STATE_HOME",
-            "QWENCLOUD_TOKEN_PLAN_API_KEY",
-        ] {
+        for name in HELPER_ENV {
             let v = get(&source, name);
             if v.is_string() {
                 set(&env, name, &v)?;
@@ -199,7 +168,7 @@ impl Bridge {
         }
         Ok(())
     }
-    pub async fn send(self: &Rc<Self>, mut payload: Value) -> Check<Value> {
+    pub async fn send(self: &Rc<Self>, payload: Value) -> Check<Value> {
         if self.disposed.get() {
             return Err(UNAVAILABLE);
         }
@@ -209,7 +178,6 @@ impl Bridge {
         let input = self.connect().map_err(|_| UNAVAILABLE)?;
         let id = self.sequence.get().wrapping_add(1);
         self.sequence.set(id);
-        payload["id"] = json!(id);
         let (sender, receiver) = oneshot::channel();
         self.waiting.borrow_mut().insert(id, sender);
         let weak = Rc::downgrade(self);
@@ -221,7 +189,7 @@ impl Bridge {
             }
         });
         let timer = timeout(fail.as_ref(), 15_000);
-        let written = call(&input, "write", &[format!("{payload}\n").into()]);
+        let written = call(&input, "write", &[frame(payload, id).into()]);
         if written.is_err() {
             self.reset(true)
         }
