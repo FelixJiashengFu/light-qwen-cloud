@@ -4,7 +4,7 @@ use crate::{
     access::{Secret, redact},
     actions::{Proposal, schemas},
     cloud::{Cloud, request_body, scrub_error},
-    model::{Conversation, Decision, Event, Mode, Preferences, Role, Usage},
+    model::{Conversation, Decision, Event, MAX_OUTPUT, Mode, Preferences, Role, Usage},
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
@@ -256,10 +256,13 @@ pub(crate) async fn turn(
             } else {
                 "，未完成的操作没有执行"
             };
-            ensure!(
-                !cut && round < p.max_rounds,
-                "{cause}{undone}。可以提高单次输出上限、降低推理强度，或发送「继续」。"
-            );
+            let limit = |answer| p.thinking.output_limit(&p.model, answer);
+            let advice = if limit(MAX_OUTPUT) > limit(p.max_output) {
+                "可以提高单次输出上限、降低推理强度，或发送「继续」。"
+            } else {
+                "已是此模型的最大输出，可以降低推理强度，或发送「继续」。"
+            };
+            ensure!(!cut && round < p.max_rounds, "{cause}{undone}。{advice}");
             guard(p, usage)?;
             cut = true;
             history.extend(answer.spoken());

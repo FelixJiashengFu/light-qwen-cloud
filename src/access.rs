@@ -43,6 +43,8 @@ fn remember(secret: &Secret) {
     let mut known = known();
     if !known.iter().any(|k| k.as_str() == secret.as_str()) {
         known.push(secret.clone());
+        // A key may have been pasted without its end at first.
+        known.sort_by_key(|k| std::cmp::Reverse(k.len()));
     }
 }
 

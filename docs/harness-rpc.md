@@ -63,7 +63,7 @@ v0.4.0 快照新增字段：`projects`、`canPersistKey`、`thinkingByModel`、`
 
 Antigravity MCP App 通过 `_meta.ui.visibility = ["app"]` 专用工具 `qwen_panel_rpc` 复用同一套协议，详见 [docs/antigravity.md](antigravity.md)。
 
-v0.5.0 快照新增 `autoRetry`、`maxOutputLimit`（单次输出上限的最大值）、`plans`（套餐名称与每月 Credits），消息新增 `reply`（回合中对提问的回答）。Harness 侧栏开始使用上述字段和对应动作。`savedDraft` 是当前会话保存的草稿，仅在侧栏首次打开该会话时填入输入框。`git` 来自后台查询，任务进行中为 null。`lastPrompt` 为最近一条问题，至多 4,000 个字符，可供 retry 前核对。
+v0.5.0 快照新增 `autoRetry`、`maxOutputLimit`（单次输出上限的最大值）、`plans`（套餐名称与每月 Credits），消息新增 `reply`（回合中对提问的回答）。Harness 侧栏开始使用上述字段和对应动作。`savedDraft` 是当前会话保存的草稿，仅在侧栏首次打开该会话时填入输入框。`git` 来自后台查询，尚未查到或项目不在仓库中时为 null。`lastPrompt` 为最近一条问题，至多 4,000 个字符，可供 retry 前核对。
 
 宿主只把固定名单内的环境变量交给助手，其中包括 `HTTPS_PROXY`、`HTTP_PROXY`、`ALL_PROXY`、`NO_PROXY` 及其小写形式，以及导入 Qwen Code 会话时使用的 `QWEN_HOME`。助手运行的命令使用单独的名单，不会得到代理设置和密钥。
 
