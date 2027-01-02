@@ -154,15 +154,8 @@ impl Runtime {
             self.act(v, json!({"action":"workspace","sessionId":v.session}));
             return;
         }
-        let interval = if !self.notice.borrow().text().is_empty() {
-            3_000.
-        } else if panel.is_some() && snap.as_ref().is_some_and(|s| s.busy) {
-            280.
-        } else if panel.is_some() {
-            950.
-        } else {
-            2450.
-        };
+        let busy = snap.as_ref().is_some_and(|s| s.busy);
+        let interval = self.notice.borrow().pause(panel.is_some(), busy);
         if js_sys::Date::now() - self.last_poll.get() >= interval {
             let mut request = json!({"action":"state"});
             if let Some(s) = snap.as_deref()
@@ -251,14 +244,22 @@ impl Runtime {
         }
     }
     /// Store a draft in passing. The text also stays in the editor, so a
-    /// failure needs no message.
-    pub fn store_draft(&self, draft: Value) {
+    /// failure needs no message, only another attempt.
+    pub fn store_draft(&self, draft: Value, view: Weak<View>) {
         if self.closed.get() {
             return;
         }
+        let key = view.upgrade().map(|v| v.current());
         spawn_local(async move {
-            if let Ok(controller) = AbortController::new() {
-                let _ = rpc(&draft, &controller).await;
+            let Ok(controller) = AbortController::new() else {
+                return;
+            };
+            let stored = rpc(&draft, &controller).await.is_ok_and(|reply| reply.ok);
+            if !stored
+                && let Some(view) = view.upgrade()
+                && Some(view.current()) == key
+            {
+                view.draft_missed();
             }
         });
     }

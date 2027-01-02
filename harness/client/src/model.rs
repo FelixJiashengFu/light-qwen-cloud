@@ -1,4 +1,5 @@
 use serde::Deserialize;
+use serde_json::Value;
 
 /// This is the public UI subset of docs/harness-rpc.md. No raw key is
 /// present in this structure, not even when a key is loaded.
@@ -260,6 +261,16 @@ impl Notice {
     pub fn recover(&mut self) {
         self.poll.clear();
     }
+    /// Milliseconds between polls. Only trouble with polling itself slows it
+    /// down: a message about a failed copy must not hold back an approval.
+    pub fn pause(&self, visible: bool, busy: bool) -> f64 {
+        match (self.offline(), visible, busy) {
+            (true, ..) => 3_000.,
+            (_, true, true) => 280.,
+            (_, true, false) => 950.,
+            _ => 2_450.,
+        }
+    }
 }
 
 /// Longest task the sidebar sends, in bytes.
@@ -279,6 +290,17 @@ pub fn storable(text: &str) -> &str {
     }
 }
 
+/// The text of a conversation that opens while something is being typed.
+pub fn joined(stored: String, typed: &str) -> String {
+    if typed.is_empty() || stored == typed {
+        stored
+    } else if stored.is_empty() {
+        typed.to_owned()
+    } else {
+        format!("{stored}\n{typed}")
+    }
+}
+
 /// Put a block below whatever is already being written, unless the result
 /// could no longer be sent.
 pub fn append(draft: &str, block: &str) -> Option<String> {
@@ -293,10 +315,18 @@ pub fn append(draft: &str, block: &str) -> Option<String> {
     (text.len() <= PROMPT_LIMIT).then_some(text)
 }
 
+/// Lines shown when a file opens.
+pub const OPENING_LINES: (usize, usize) = (1, 120);
+
 /// The range to show after one end was edited. Typing a later first line
-/// moves the window along instead of leaving an empty range.
-pub fn line_range(shown: (usize, usize), typed: (usize, usize), total: usize) -> (usize, usize) {
-    let total = total.max(1);
+/// moves the window along instead of leaving an empty range. The length of a
+/// file is unknown until a part of it could be shown.
+pub fn line_range(
+    shown: (usize, usize),
+    typed: (usize, usize),
+    total: Option<usize>,
+) -> (usize, usize) {
+    let total = total.unwrap_or(u32::MAX as usize).max(1);
     let first = typed.0.clamp(1, total);
     let mut last = typed.1;
     if last < first {
@@ -320,6 +350,18 @@ pub fn count(text: &str, label: &str) -> Result<u64, String> {
 /// A settings field follows the helper until the user types in it.
 pub fn follows(known: Option<&str>, typed: &str) -> bool {
     known.is_none_or(|old| old == typed)
+}
+
+/// What a settings field counts as known once `sent` was stored. None lets it
+/// show the stored value. Text typed while the request was under way is newer
+/// and has to stay, so it is then compared with what was sent.
+pub fn after_saving(sent: &Value, typed: &str) -> Option<String> {
+    let (same, known) = match sent {
+        Value::String(text) => (text == typed, text.clone()),
+        Value::Null => (typed.trim().is_empty(), String::new()),
+        number => (count(typed, "").ok() == number.as_u64(), number.to_string()),
+    };
+    (!same).then_some(known)
 }
 
 #[cfg(test)]
@@ -468,11 +510,32 @@ mod tests {
         assert!(notice.text().is_empty());
     }
     #[test]
+    fn only_failed_polls_slow_polling_down() {
+        let mut notice = Notice::default();
+        assert_eq!(notice.pause(true, true), 280.);
+        notice.act("复制失败");
+        assert_eq!(notice.pause(true, true), 280.);
+        assert_eq!(notice.pause(true, false), 950.);
+        assert_eq!(notice.pause(false, true), 2_450.);
+        notice.lose("正在重试");
+        assert_eq!(notice.pause(true, true), 3_000.);
+        notice.recover();
+        assert_eq!(notice.pause(true, true), 280.);
+    }
+    #[test]
     fn stored_drafts_never_hold_a_key() {
         assert_eq!(storable("修一下 <b>"), "修一下 <b>");
         assert_eq!(storable("用 sk-sp-Demo_A7.r-z 试试"), "");
         assert_eq!(storable(&"x".repeat(DRAFT_LIMIT)).len(), DRAFT_LIMIT);
         assert_eq!(storable(&"x".repeat(DRAFT_LIMIT + 1)), "");
+    }
+    #[test]
+    fn typed_text_joins_the_draft_that_opens() {
+        assert_eq!(joined(String::new(), ""), "");
+        assert_eq!(joined("已保存".into(), ""), "已保存");
+        assert_eq!(joined(String::new(), "刚输入"), "刚输入");
+        assert_eq!(joined("同一句".into(), "同一句"), "同一句");
+        assert_eq!(joined("已保存".into(), "刚输入"), "已保存\n刚输入");
     }
     #[test]
     fn references_and_numbers_are_checked_before_they_are_sent() {
@@ -482,13 +545,16 @@ mod tests {
         }
         assert!(append("", &"a".repeat(PROMPT_LIMIT)).is_some());
         assert!(append("x", &"a".repeat(PROMPT_LIMIT - 2)).is_none());
-        assert_eq!(line_range((1, 120), (1, 120), 40), (1, 40));
-        assert_eq!(line_range((1, 120), (300, 120), 2000), (300, 419));
-        assert_eq!(line_range((1, 120), (1990, 120), 2000), (1990, 2000));
-        assert_eq!(line_range((300, 419), (300, 5), 2000), (300, 300));
-        assert_eq!(line_range((1, 120), (1, 2000), 2000), (1, 500));
-        assert_eq!(line_range((1, 120), (0, 0), 2000), (1, 120));
-        assert_eq!(line_range((1, 1), (5, 5), 0), (1, 1));
+        let long = Some(2000);
+        assert_eq!(line_range((1, 120), (1, 120), Some(40)), (1, 40));
+        assert_eq!(line_range((1, 120), (300, 120), long), (300, 419));
+        assert_eq!(line_range((1, 120), (1990, 120), long), (1990, 2000));
+        assert_eq!(line_range((300, 419), (300, 5), long), (300, 300));
+        assert_eq!(line_range((1, 120), (1, 2000), long), (1, 500));
+        assert_eq!(line_range((1, 120), (0, 0), long), (1, 120));
+        assert_eq!(line_range((1, 1), (5, 5), Some(0)), (1, 1));
+        assert_eq!(line_range(OPENING_LINES, (300, 120), None), (300, 419));
+        assert_eq!(line_range(OPENING_LINES, (10, 12), None), (10, 12));
         assert_eq!(count(" 200,000 ", "总额度"), Ok(200_000));
         for bad in ["", "-1", "1.5", "abc", "99999999999999999999999"] {
             assert!(count(bad, "总额度").unwrap_err().starts_with("总额度"));
@@ -496,5 +562,24 @@ mod tests {
         assert!(follows(None, "typed"));
         assert!(follows(Some("12"), "12"));
         assert!(!follows(Some("12"), "1"));
+    }
+    #[test]
+    fn text_typed_while_saving_is_kept() {
+        let sent = serde_json::json!({"text":"先说结论","used":1500,"none":null});
+        // Untouched fields show the stored form, such as 1500 for 1,500.
+        assert_eq!(after_saving(&sent["text"], "先说结论"), None);
+        assert_eq!(after_saving(&sent["used"], " 1,500 "), None);
+        assert_eq!(after_saving(&sent["none"], " "), None);
+        for (key, typed, stored) in [
+            ("text", "先说结论，再补充", "先说结论"),
+            ("text", "", "先说结论"),
+            ("used", "15001", "1500"),
+            ("used", "x", "1500"),
+            ("none", "7", ""),
+        ] {
+            let known = after_saving(&sent[key], typed);
+            assert_eq!(known.as_deref(), Some(stored));
+            assert!(!follows(known.as_deref(), typed));
+        }
     }
 }

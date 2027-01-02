@@ -176,6 +176,8 @@ pub const HELPER_ENV: &[&str] = &[
     "http_proxy",
     "all_proxy",
     "no_proxy",
+    // Where Qwen Code keeps its sessions when the user has moved them.
+    "QWEN_HOME",
     "QWENCLOUD_TOKEN_PLAN_API_KEY",
 ];
 
@@ -761,6 +763,8 @@ mod tests {
             assert!(HELPER_ENV.contains(&name));
             assert!(HELPER_ENV.contains(&name.to_lowercase().as_str()));
         }
+        // The import reads it, and would otherwise find nothing.
+        assert!(HELPER_ENV.contains(&"QWEN_HOME"));
         let secrets = HELPER_ENV
             .iter()
             .filter(|n| {
